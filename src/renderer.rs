@@ -1,0 +1,1575 @@
+//! A low-level wgpu renderer for the QML scene graph.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::mem::size_of;
+use std::sync::mpsc;
+use std::time::Instant;
+
+use bytemuck::{Pod, Zeroable};
+use cosmic_text::{
+    Align, Attrs, Buffer, Color as CosmicColor, Family, FontSystem, Metrics, Shaping, Style,
+    SwashCache, Weight,
+};
+use glyphon::{
+    Cache, ColorMode, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
+};
+use wgpu::util::DeviceExt;
+
+use crate::error::{Error, Result};
+use crate::scene::{GradientData, GradientStopData, ImageData, Rect, Scene, SceneItem, SceneText};
+
+const RECT_SHADER: &str = r#"
+struct Globals {
+    resolution: vec2<f32>,
+    padding: vec2<f32>,
+};
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(1) @binding(0) var gradient_texture: texture_2d<f32>;
+@group(1) @binding(1) var gradient_sampler: sampler;
+
+struct Instance {
+    @location(1) rect: vec4<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) params: vec4<f32>, // radius, opacity, clip-enabled, unused
+    @location(4) clip: vec4<f32>,
+    @location(5) transform0: vec4<f32>, // a, b, c, d
+    @location(6) transform1: vec4<f32>, // e, f, gradient-v, horizontal
+};
+
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) params: vec4<f32>,
+    @location(3) clip: vec4<f32>,
+    @location(4) rect: vec4<f32>,
+    @location(5) local: vec2<f32>,
+    @location(6) gradient_row: f32,
+    @location(7) gradient_horizontal: f32,
+};
+
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>, instance: Instance) -> VsOut {
+    var out: VsOut;
+    let local = instance.rect.xy + pos * instance.rect.zw;
+    let world = vec2<f32>(
+        instance.transform0.x * local.x + instance.transform0.z * local.y + instance.transform1.x,
+        instance.transform0.y * local.x + instance.transform0.w * local.y + instance.transform1.y
+    );
+    let ndc = vec2<f32>(
+        world.x / globals.resolution.x * 2.0 - 1.0,
+        1.0 - world.y / globals.resolution.y * 2.0
+    );
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.world = world;
+    out.color = instance.color;
+    out.params = instance.params;
+    out.clip = instance.clip;
+    out.rect = instance.rect;
+    out.local = local;
+    out.gradient_row = instance.transform1.z;
+    out.gradient_horizontal = instance.transform1.w;
+    return out;
+}
+
+fn rounded_box(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
+    let q = abs(p) - half_size + vec2<f32>(radius);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - radius;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.params.z > 0.5) {
+        if (in.world.x < in.clip.x || in.world.y < in.clip.y ||
+            in.world.x > in.clip.x + in.clip.z || in.world.y > in.clip.y + in.clip.w) {
+            discard;
+        }
+    }
+    let center = in.rect.xy + in.rect.zw * 0.5;
+    let half_size = in.rect.zw * 0.5;
+    let radius = min(in.params.x, min(half_size.x, half_size.y));
+    let d = rounded_box(in.local - center, half_size, radius);
+    if (d > 0.0) {
+        discard;
+    }
+    let t = select(
+        (in.local.y - in.rect.y) / max(in.rect.w, 0.0001),
+        (in.local.x - in.rect.x) / max(in.rect.z, 0.0001),
+        in.gradient_horizontal > 0.5
+    );
+    let sampled = textureSample(
+        gradient_texture,
+        gradient_sampler,
+        vec2<f32>(clamp(t, 0.0, 1.0), in.gradient_row)
+    );
+    let fill = select(in.color, sampled, in.params.w > 0.5);
+    return vec4<f32>(fill.rgb, fill.a * in.params.y);
+}
+"#;
+
+const SHADER_EFFECT_PRELUDE: &str = r#"
+struct ShaderGlobals {
+    resolution: vec4<f32>,
+    time: f32,
+    padding0: f32,
+    padding1: f32,
+    padding2: f32,
+};
+@group(0) @binding(0) var<uniform> u: ShaderGlobals;
+
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(
+    @location(0) position: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>
+) -> VsOut {
+    var out: VsOut;
+    let ndc = vec2<f32>(
+        position.x / u.resolution.x * 2.0 - 1.0,
+        1.0 - position.y / u.resolution.y * 2.0
+    );
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = uv;
+    out.color = color;
+    return out;
+}
+"#;
+
+const IMAGE_SHADER: &str = r#"
+struct Globals {
+    resolution: vec2<f32>,
+    padding: vec2<f32>,
+};
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(1) @binding(0) var image_texture: texture_2d<f32>;
+@group(1) @binding(1) var image_sampler: sampler;
+
+struct VsIn {
+    @location(0) pos: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) clip: vec4<f32>,
+    @location(3) opacity: f32,
+};
+
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) world: vec2<f32>,
+    @location(2) clip: vec4<f32>,
+    @location(3) opacity: f32,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    let ndc = vec2<f32>(
+        in.pos.x / globals.resolution.x * 2.0 - 1.0,
+        1.0 - in.pos.y / globals.resolution.y * 2.0
+    );
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = in.uv;
+    out.world = in.pos;
+    out.clip = in.clip;
+    out.opacity = in.opacity;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.clip.z > 0.0) {
+        if (in.world.x < in.clip.x || in.world.y < in.clip.y ||
+            in.world.x > in.clip.x + in.clip.z || in.world.y > in.clip.y + in.clip.w) {
+            discard;
+        }
+    }
+    let color = textureSample(image_texture, image_sampler, in.uv);
+    return vec4<f32>(color.rgb, color.a * in.opacity);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable, Default)]
+struct Globals {
+    resolution: [f32; 2],
+    padding: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable, Default)]
+struct ShaderGlobals {
+    resolution: [f32; 4],
+    time: f32,
+    padding: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ShaderEffectVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable, Default)]
+struct RectInstance {
+    rect: [f32; 4],
+    color: [f32; 4],
+    params: [f32; 4],
+    clip: [f32; 4],
+    transform: [f32; 4],
+    translation: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ImageVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    clip: [f32; 4],
+    opacity: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextShapeKey {
+    text: String,
+    font_size: u32,
+    family: String,
+    bold: bool,
+    italic: bool,
+    wrap_width: u32,
+    alignment: i32,
+}
+
+struct PreparedText {
+    key: TextShapeKey,
+    buffer: Buffer,
+    left: f32,
+    top: f32,
+    bounds: TextBounds,
+    color: CosmicColor,
+}
+
+/// A renderer for QML scenes.  It owns pipelines and glyph atlases but not a
+/// window or surface, so it can be embedded in any wgpu application.
+pub struct WgpuRenderer {
+    rect_pipeline: wgpu::RenderPipeline,
+    rect_instance_buffer: wgpu::Buffer,
+    rect_instance_capacity: usize,
+    image_pipeline: wgpu::RenderPipeline,
+    image_vertex_buffer: wgpu::Buffer,
+    image_vertex_capacity: usize,
+    uniform_buffer: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
+    image_bind_group_layout: wgpu::BindGroupLayout,
+    image_sampler: wgpu::Sampler,
+    gradient_bind_group_layout: wgpu::BindGroupLayout,
+    gradient_sampler: wgpu::Sampler,
+    gradient_texture: wgpu::Texture,
+    gradient_view: wgpu::TextureView,
+    gradient_bind_group: wgpu::BindGroup,
+    gradient_capacity: u32,
+    shader_bind_group_layout: wgpu::BindGroupLayout,
+    shader_uniform_buffer: wgpu::Buffer,
+    shader_bind_group: wgpu::BindGroup,
+    shader_vertex_buffer: wgpu::Buffer,
+    shader_vertex_capacity: usize,
+    shader_pipelines: HashMap<u64, wgpu::RenderPipeline>,
+    shader_start: Instant,
+    quad_buffer: wgpu::Buffer,
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+    atlas: TextAtlas,
+    text_renderer: TextRenderer,
+    viewport: Viewport,
+    _cache: Cache,
+    text_cache: HashMap<TextShapeKey, Buffer>,
+    format: wgpu::TextureFormat,
+}
+
+impl WgpuRenderer {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self> {
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("qmlrs globals"),
+            size: size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("qmlrs globals layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("qmlrs globals bind group"),
+            layout: &uniform_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let gradient_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("qmlrs gradient texture layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let gradient_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("qmlrs gradient sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let gradient_capacity = 1u32;
+        let (gradient_texture, gradient_view, gradient_bind_group) = create_gradient_texture(
+            device,
+            queue,
+            &gradient_bind_group_layout,
+            &gradient_sampler,
+            gradient_capacity,
+        );
+        let rect_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("qmlrs rect shader"),
+            source: wgpu::ShaderSource::Wgsl(RECT_SHADER.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("qmlrs rect pipeline layout"),
+            bind_group_layouts: &[&uniform_bind_group_layout, &gradient_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let vertex_attributes = wgpu::vertex_attr_array![0 => Float32x2];
+        let instance_attributes = wgpu::vertex_attr_array![
+            1 => Float32x4,
+            2 => Float32x4,
+            3 => Float32x4,
+            4 => Float32x4,
+            5 => Float32x4,
+            6 => Float32x4
+        ];
+        let rect_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("qmlrs rect pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &rect_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    wgpu::VertexBufferLayout {
+                        array_stride: 8,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &vertex_attributes,
+                    },
+                    wgpu::VertexBufferLayout {
+                        array_stride: size_of::<RectInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &instance_attributes,
+                    },
+                ],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &rect_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+
+        let image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("qmlrs image shader"),
+            source: wgpu::ShaderSource::Wgsl(IMAGE_SHADER.into()),
+        });
+        let image_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("qmlrs image texture layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let image_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("qmlrs image pipeline layout"),
+                bind_group_layouts: &[&uniform_bind_group_layout, &image_bind_group_layout],
+                push_constant_ranges: &[],
+            });
+        let image_attributes = wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Float32x2,
+            2 => Float32x4,
+            3 => Float32
+        ];
+        let image_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("qmlrs image pipeline"),
+            layout: Some(&image_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &image_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: size_of::<ImageVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &image_attributes,
+                }],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &image_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+
+        let quad_vertices: [[f32; 2]; 6] = [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+        ];
+        let quad_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("qmlrs quad"),
+            contents: bytemuck::cast_slice(&quad_vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
+        let rect_instance_capacity = 4096;
+        let rect_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("qmlrs rect instances"),
+            size: (rect_instance_capacity * size_of::<RectInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let image_vertex_capacity = 4096;
+        let image_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("qmlrs image vertices"),
+            size: (image_vertex_capacity * size_of::<ImageVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let shader_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("qmlrs shader effect globals layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let shader_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("qmlrs shader effect globals"),
+            size: size_of::<ShaderGlobals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shader_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("qmlrs shader effect globals bind group"),
+            layout: &shader_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shader_uniform_buffer.as_entire_binding(),
+            }],
+        });
+        let shader_vertex_capacity = 4096;
+        let shader_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("qmlrs shader effect vertices"),
+            size: (shader_vertex_capacity * size_of::<ShaderEffectVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("qmlrs image sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let cache = Cache::new(device);
+        let mut atlas = TextAtlas::with_color_mode(device, queue, &cache, format, ColorMode::Web);
+        let mut text_renderer =
+            TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        let viewport = Viewport::new(device, &cache);
+        let mut font_system = FontSystem::new();
+        let swash_cache = SwashCache::new();
+        let _ = (&mut text_renderer, &mut font_system);
+
+        Ok(Self {
+            rect_pipeline,
+            rect_instance_buffer,
+            rect_instance_capacity,
+            image_pipeline,
+            image_vertex_buffer,
+            image_vertex_capacity,
+            uniform_buffer,
+            uniform_bind_group,
+            image_bind_group_layout,
+            image_sampler,
+            gradient_bind_group_layout,
+            gradient_sampler,
+            gradient_texture,
+            gradient_view,
+            gradient_bind_group,
+            gradient_capacity,
+            shader_bind_group_layout,
+            shader_uniform_buffer,
+            shader_bind_group,
+            shader_vertex_buffer,
+            shader_vertex_capacity,
+            shader_pipelines: HashMap::new(),
+            shader_start: Instant::now(),
+            quad_buffer,
+            font_system,
+            swash_cache,
+            atlas,
+            text_renderer,
+            viewport,
+            _cache: cache,
+            text_cache: HashMap::new(),
+            format,
+        })
+    }
+
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        scene: &Scene,
+    ) -> Result<()> {
+        let globals = Globals {
+            resolution: [width as f32, height as f32],
+            padding: [0.0; 2],
+        };
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&globals));
+
+        let mut rect_instances = Vec::new();
+        let mut gradients = Vec::new();
+        let mut image_vertices = Vec::new();
+        let mut shader_vertices = Vec::new();
+        let mut shader_batches: Vec<(usize, usize, u64, String)> = Vec::new();
+        let mut image_batches: Vec<(usize, usize, wgpu::BindGroup)> = Vec::new();
+        let mut image_textures = Vec::new();
+        let mut text_items = Vec::new();
+
+        for item in &scene.items {
+            match item {
+                SceneItem::Rect {
+                    bounds,
+                    color,
+                    radius,
+                    clip,
+                    opacity,
+                    transform,
+                    gradient,
+                    ..
+                } => {
+                    let color = color.to_linear();
+                    let (gradient_enabled, gradient_row, horizontal) =
+                        if let Some(gradient) = gradient {
+                            gradients.push(gradient.clone());
+                            (1.0, gradients.len() as f32, gradient.horizontal)
+                        } else {
+                            (0.0, 0.0, false)
+                        };
+                    rect_instances.push(RectInstance {
+                        rect: bounds_array(*bounds),
+                        color,
+                        params: [*radius, *opacity, 0.0, gradient_enabled],
+                        clip: [0.0; 4],
+                        transform: [
+                            transform.m[0],
+                            transform.m[1],
+                            transform.m[2],
+                            transform.m[3],
+                        ],
+                        translation: [
+                            transform.m[4],
+                            transform.m[5],
+                            gradient_row,
+                            if horizontal { 1.0 } else { 0.0 },
+                        ],
+                    });
+                    if let Some(clip) = clip {
+                        if let Some(last) = rect_instances.last_mut() {
+                            last.params[2] = 1.0;
+                            last.clip = clip_array(*clip);
+                        }
+                    }
+                }
+                SceneItem::Image {
+                    bounds,
+                    image,
+                    fill_mode,
+                    clip,
+                    opacity,
+                    transform,
+                    ..
+                } => {
+                    let start = image_vertices.len();
+                    push_image_vertices(
+                        &mut image_vertices,
+                        *bounds,
+                        *fill_mode,
+                        image,
+                        *clip,
+                        *opacity,
+                        *transform,
+                    );
+                    let texture = create_image_texture(device, queue, image);
+                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("qmlrs image bind group"),
+                        layout: &self.image_bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&texture.1),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                            },
+                        ],
+                    });
+                    image_textures.push(texture);
+                    image_batches.push((start, image_vertices.len() - start, bind_group));
+                }
+                SceneItem::ShaderEffect {
+                    bounds,
+                    fragment_shader,
+                    color,
+                    opacity,
+                    transform,
+                    ..
+                } => {
+                    let start = shader_vertices.len();
+                    push_shader_effect_vertices(
+                        &mut shader_vertices,
+                        *bounds,
+                        *transform,
+                        *color,
+                        *opacity,
+                    );
+                    let mut hasher = DefaultHasher::new();
+                    fragment_shader.hash(&mut hasher);
+                    shader_batches.push((
+                        start,
+                        shader_vertices.len() - start,
+                        hasher.finish(),
+                        fragment_shader.clone(),
+                    ));
+                }
+                SceneItem::Text { text, .. } => text_items.push(text),
+            }
+        }
+
+        for (_, _, hash, source) in &shader_batches {
+            self.ensure_shader_pipeline(device, *hash, source)?;
+        }
+        let shader_globals = ShaderGlobals {
+            resolution: [width as f32, height as f32, 0.0, 0.0],
+            time: self.shader_start.elapsed().as_secs_f32(),
+            padding: [0.0; 3],
+        };
+        queue.write_buffer(
+            &self.shader_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&shader_globals),
+        );
+        if shader_vertices.len() > self.shader_vertex_capacity {
+            self.shader_vertex_capacity = shader_vertices.len().next_power_of_two();
+            self.shader_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("qmlrs shader effect vertices"),
+                size: (self.shader_vertex_capacity * size_of::<ShaderEffectVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !shader_vertices.is_empty() {
+            queue.write_buffer(
+                &self.shader_vertex_buffer,
+                0,
+                bytemuck::cast_slice(&shader_vertices),
+            );
+        }
+
+        let gradient_height = gradients.len() as u32 + 1;
+        if gradient_height > self.gradient_capacity {
+            self.gradient_capacity = gradient_height.next_power_of_two();
+            let (texture, view, bind_group) = create_gradient_texture(
+                device,
+                queue,
+                &self.gradient_bind_group_layout,
+                &self.gradient_sampler,
+                self.gradient_capacity,
+            );
+            self.gradient_texture = texture;
+            self.gradient_view = view;
+            self.gradient_bind_group = bind_group;
+        }
+        if !gradients.is_empty() {
+            let gradient_pixels = build_gradient_atlas(&gradients);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.gradient_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &gradient_pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256 * 4),
+                    rows_per_image: Some(gradient_height),
+                },
+                wgpu::Extent3d {
+                    width: 256,
+                    height: gradient_height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let gradient_height_f = self.gradient_capacity as f32;
+        for instance in &mut rect_instances {
+            if instance.params[3] > 0.5 {
+                instance.translation[2] = (instance.translation[2] + 0.5) / gradient_height_f;
+            }
+        }
+
+        if rect_instances.len() > self.rect_instance_capacity {
+            self.rect_instance_capacity = rect_instances.len().next_power_of_two();
+            self.rect_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("qmlrs rect instances"),
+                size: (self.rect_instance_capacity * size_of::<RectInstance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !rect_instances.is_empty() {
+            queue.write_buffer(
+                &self.rect_instance_buffer,
+                0,
+                bytemuck::cast_slice(&rect_instances),
+            );
+        }
+        if image_vertices.len() > self.image_vertex_capacity {
+            self.image_vertex_capacity = image_vertices.len().next_power_of_two();
+            self.image_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("qmlrs image vertices"),
+                size: (self.image_vertex_capacity * size_of::<ImageVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !image_vertices.is_empty() {
+            queue.write_buffer(
+                &self.image_vertex_buffer,
+                0,
+                bytemuck::cast_slice(&image_vertices),
+            );
+        }
+
+        self.viewport.update(
+            queue,
+            Resolution {
+                width: width.max(1),
+                height: height.max(1),
+            },
+        );
+
+        let (mut prepared, mut text_cache) = self.prepare_text(text_items, width, height)?;
+        {
+            let text_areas: Vec<TextArea<'_>> = prepared
+                .iter()
+                .map(|prepared| TextArea {
+                    buffer: &prepared.buffer,
+                    left: prepared.left,
+                    top: prepared.top,
+                    scale: 1.0,
+                    bounds: prepared.bounds,
+                    default_color: prepared.color,
+                    custom_glyphs: &[],
+                })
+                .collect();
+            self.text_renderer
+                .prepare(
+                    device,
+                    queue,
+                    &mut self.font_system,
+                    &mut self.atlas,
+                    &self.viewport,
+                    text_areas,
+                    &mut self.swash_cache,
+                )
+                .map_err(|error| Error::Renderer(error.to_string()))?;
+        }
+        if text_cache.len() + prepared.len() > 512 {
+            text_cache.clear();
+        }
+        for prepared in prepared.drain(..) {
+            text_cache.insert(prepared.key, prepared.buffer);
+        }
+        self.text_cache = text_cache;
+
+        let background = scene.background.to_linear();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("qmlrs frame"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("qmlrs scene pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: background[0] as f64,
+                            g: background[1] as f64,
+                            b: background[2] as f64,
+                            a: background[3] as f64,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            if !rect_instances.is_empty() {
+                pass.set_pipeline(&self.rect_pipeline);
+                pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                pass.set_bind_group(1, &self.gradient_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.quad_buffer.slice(..));
+                pass.set_vertex_buffer(1, self.rect_instance_buffer.slice(..));
+                pass.draw(0..6, 0..rect_instances.len() as u32);
+            }
+            if !image_batches.is_empty() {
+                pass.set_pipeline(&self.image_pipeline);
+                pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.image_vertex_buffer.slice(..));
+                for (start, count, bind_group) in &image_batches {
+                    pass.set_bind_group(1, bind_group, &[]);
+                    pass.draw(*start as u32..(*start + *count) as u32, 0..1);
+                }
+            }
+            if !shader_batches.is_empty() {
+                pass.set_bind_group(0, &self.shader_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.shader_vertex_buffer.slice(..));
+                for (start, count, hash, _) in &shader_batches {
+                    if let Some(pipeline) = self.shader_pipelines.get(hash) {
+                        pass.set_pipeline(pipeline);
+                        pass.draw(*start as u32..(*start + *count) as u32, 0..1);
+                    }
+                }
+            }
+            self.text_renderer
+                .render(&self.atlas, &self.viewport, &mut pass)
+                .map_err(|error| Error::Renderer(error.to_string()))?;
+        }
+        queue.submit(Some(encoder.finish()));
+        self.atlas.trim();
+        drop(image_textures);
+        Ok(())
+    }
+
+    fn ensure_shader_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        hash: u64,
+        source: &str,
+    ) -> Result<()> {
+        if self.shader_pipelines.contains_key(&hash) {
+            return Ok(());
+        }
+        let source = format!("{SHADER_EFFECT_PRELUDE}\n{source}");
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("qmlrs shader effect"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("qmlrs shader effect layout"),
+            bind_group_layouts: &[&self.shader_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let attributes = wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Float32x2,
+            2 => Float32x4
+        ];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("qmlrs shader effect pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: size_of::<ShaderEffectVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &attributes,
+                }],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+        self.shader_pipelines.insert(hash, pipeline);
+        Ok(())
+    }
+
+    fn prepare_text(
+        &mut self,
+        text_items: Vec<&SceneText>,
+        width: u32,
+        height: u32,
+    ) -> Result<(Vec<PreparedText>, HashMap<TextShapeKey, Buffer>)> {
+        let mut prepared = Vec::new();
+        let mut cache = std::mem::take(&mut self.text_cache);
+        for text in text_items {
+            if text.text.is_empty() {
+                continue;
+            }
+            let font_size = text.font_size.max(1.0);
+            let line_height = (font_size * 1.25).max(1.0);
+            let wrap_width = if text.wrap_mode != 0 && text.bounds.width > 0.0 {
+                Some(text.bounds.width)
+            } else {
+                None
+            };
+            let key = TextShapeKey {
+                text: text.text.clone(),
+                font_size: font_size.to_bits(),
+                family: text.font_family.clone(),
+                bold: text.bold,
+                italic: text.italic,
+                wrap_width: wrap_width.map(f32::to_bits).unwrap_or(0),
+                alignment: text.horizontal_alignment,
+            };
+            let buffer = if let Some(buffer) = cache.remove(&key) {
+                buffer
+            } else {
+                let metrics = Metrics::new(font_size, line_height);
+                let mut buffer = Buffer::new(&mut self.font_system, metrics);
+                buffer.set_size(&mut self.font_system, wrap_width, None);
+                let family = match text.font_family.as_str() {
+                    "" | "sans-serif" | "Sans" => Family::SansSerif,
+                    "serif" => Family::Serif,
+                    "monospace" => Family::Monospace,
+                    other => Family::Name(other),
+                };
+                let mut attrs = Attrs::new().family(family);
+                if text.bold {
+                    attrs = attrs.weight(Weight::BOLD);
+                }
+                if text.italic {
+                    attrs = attrs.style(Style::Italic);
+                }
+                let align = match text.horizontal_alignment & 0xF {
+                    2 => Some(Align::Right),
+                    4 => Some(Align::Center),
+                    8 => Some(Align::Justified),
+                    _ => Some(Align::Left),
+                };
+                buffer.set_rich_text(
+                    &mut self.font_system,
+                    [(text.text.as_str(), attrs.clone())],
+                    &attrs,
+                    Shaping::Advanced,
+                    align,
+                );
+                buffer.shape_until_scroll(&mut self.font_system, false);
+                buffer
+            };
+            let mut text_width: f32 = 0.0;
+            let mut lines = 0usize;
+            for run in buffer.layout_runs() {
+                text_width = text_width.max(run.line_w);
+                lines += 1;
+            }
+            if lines == 0 {
+                lines = 1;
+            }
+            let text_height = lines as f32 * line_height;
+            let horizontal_shift = if wrap_width.is_none() {
+                match text.horizontal_alignment & 0xF {
+                    2 => (text.bounds.width - text_width).max(0.0),
+                    4 => ((text.bounds.width - text_width) / 2.0).max(0.0),
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
+            let vertical_shift = if text.vertical_alignment & 0x40 != 0 {
+                (text.bounds.height - text_height).max(0.0)
+            } else if text.vertical_alignment & 0x80 != 0 {
+                ((text.bounds.height - text_height) / 2.0).max(0.0)
+            } else {
+                0.0
+            };
+            let bounds = match text.clip {
+                Some(clip) => TextBounds {
+                    left: clip.x.max(0.0) as i32,
+                    top: clip.y.max(0.0) as i32,
+                    right: clip.right().min(width as f32) as i32,
+                    bottom: clip.bottom().min(height as f32) as i32,
+                },
+                None => TextBounds {
+                    left: 0,
+                    top: 0,
+                    right: width as i32,
+                    bottom: height as i32,
+                },
+            };
+            let [r, g, b, a] = text.color.to_rgba8();
+            prepared.push(PreparedText {
+                key,
+                buffer,
+                left: text.bounds.x + horizontal_shift,
+                top: text.bounds.y + vertical_shift,
+                bounds,
+                color: CosmicColor::rgba(r, g, b, a),
+            });
+        }
+        Ok((prepared, cache))
+    }
+}
+
+fn push_shader_effect_vertices(
+    vertices: &mut Vec<ShaderEffectVertex>,
+    bounds: Rect,
+    transform: crate::scene::Transform2D,
+    color: crate::Color,
+    opacity: f32,
+) {
+    let [r, g, b, a] = color.to_linear();
+    let color = [r, g, b, a * opacity];
+    let point = |lx: f32, ly: f32, u: f32, v: f32| {
+        let (x, y) = transform.apply(bounds.x + lx * bounds.width, bounds.y + ly * bounds.height);
+        ShaderEffectVertex {
+            pos: [x, y],
+            uv: [u, v],
+            color,
+        }
+    };
+    vertices.extend_from_slice(&[
+        point(0.0, 0.0, 0.0, 0.0),
+        point(1.0, 0.0, 1.0, 0.0),
+        point(0.0, 1.0, 0.0, 1.0),
+        point(1.0, 0.0, 1.0, 0.0),
+        point(1.0, 1.0, 1.0, 1.0),
+        point(0.0, 1.0, 0.0, 1.0),
+    ]);
+}
+
+fn create_gradient_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    rows: u32,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("qmlrs gradient atlas"),
+        size: wgpu::Extent3d {
+            width: 256,
+            height: rows.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let white_row = [255u8; 256 * 4];
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &white_row,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(256 * 4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 256,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("qmlrs gradient atlas bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (texture, view, bind_group)
+}
+
+fn build_gradient_atlas(gradients: &[GradientData]) -> Vec<u8> {
+    const WIDTH: usize = 256;
+    let height = gradients.len() + 1;
+    let mut pixels = vec![0u8; WIDTH * height * 4];
+    for x in 0..WIDTH {
+        let offset = x * 4;
+        pixels[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
+    }
+    for (row, gradient) in gradients.iter().enumerate() {
+        for x in 0..WIDTH {
+            let t = x as f32 / (WIDTH - 1) as f32;
+            let color = sample_gradient(&gradient.stops, t);
+            let [r, g, b, a] = color.to_rgba8();
+            let offset = ((row + 1) * WIDTH + x) * 4;
+            pixels[offset..offset + 4].copy_from_slice(&[r, g, b, a]);
+        }
+    }
+    pixels
+}
+
+fn sample_gradient(stops: &[GradientStopData], t: f32) -> crate::Color {
+    let Some(first) = stops.first() else {
+        return crate::Color::TRANSPARENT;
+    };
+    if t <= first.position {
+        return first.color;
+    }
+    let Some(last) = stops.last() else {
+        return first.color;
+    };
+    if t >= last.position {
+        return last.color;
+    }
+    for pair in stops.windows(2) {
+        let [a, b] = pair else {
+            continue;
+        };
+        if t >= a.position && t <= b.position {
+            let span = (b.position - a.position).max(f32::EPSILON);
+            let local = (t - a.position) / span;
+            return crate::Color::rgba(
+                a.color.r + (b.color.r - a.color.r) * local,
+                a.color.g + (b.color.g - a.color.g) * local,
+                a.color.b + (b.color.b - a.color.b) * local,
+                a.color.a + (b.color.a - a.color.a) * local,
+            );
+        }
+    }
+    last.color
+}
+
+fn bounds_array(rect: Rect) -> [f32; 4] {
+    [rect.x, rect.y, rect.width, rect.height]
+}
+
+fn clip_array(rect: Rect) -> [f32; 4] {
+    [rect.x, rect.y, rect.width, rect.height]
+}
+
+fn create_image_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    image: &ImageData,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("qmlrs image"),
+        size: wgpu::Extent3d {
+            width: image.width.max(1),
+            height: image.height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let width = image.width.max(1);
+    let height = image.height.max(1);
+    let bytes_per_row = align_to(width * 4, 256);
+    let pixels = if bytes_per_row == width * 4 {
+        image.pixels.clone()
+    } else {
+        let mut padded = vec![0u8; bytes_per_row as usize * height as usize];
+        for row in 0..height as usize {
+            let source = &image.pixels[row * width as usize * 4..(row + 1) * width as usize * 4];
+            let target = &mut padded
+                [row * bytes_per_row as usize..row * bytes_per_row as usize + source.len()];
+            target.copy_from_slice(source);
+        }
+        padded
+    };
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(bytes_per_row),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+fn push_image_vertices(
+    vertices: &mut Vec<ImageVertex>,
+    bounds: Rect,
+    fill_mode: i32,
+    image: &ImageData,
+    clip: Option<Rect>,
+    opacity: f32,
+    transform: crate::scene::Transform2D,
+) {
+    let image_aspect = image.width.max(1) as f32 / image.height.max(1) as f32;
+    let bounds_aspect = if bounds.height > 0.0 {
+        bounds.width / bounds.height
+    } else {
+        1.0
+    };
+    let (mut x, mut y, mut width, mut height) = (bounds.x, bounds.y, bounds.width, bounds.height);
+    let mut u0 = 0.0;
+    let mut v0 = 0.0;
+    let mut u1 = 1.0;
+    let mut v1 = 1.0;
+    if fill_mode == 1 {
+        if image_aspect > bounds_aspect {
+            height = bounds.width / image_aspect;
+            y = bounds.y + (bounds.height - height) / 2.0;
+        } else {
+            width = bounds.height * image_aspect;
+            x = bounds.x + (bounds.width - width) / 2.0;
+        }
+    } else if fill_mode == 2 {
+        if image_aspect > bounds_aspect {
+            width = bounds.height * image_aspect;
+            x = bounds.x + (bounds.width - width) / 2.0;
+            let visible = (bounds.width / width).clamp(0.0, 1.0);
+            u0 = (1.0 - visible) / 2.0;
+            u1 = 1.0 - u0;
+        } else {
+            height = bounds.width / image_aspect;
+            y = bounds.y + (bounds.height - height) / 2.0;
+            let visible = (bounds.height / height).clamp(0.0, 1.0);
+            v0 = (1.0 - visible) / 2.0;
+            v1 = 1.0 - v0;
+        }
+    }
+    let clip = clip.map(clip_array).unwrap_or([0.0; 4]);
+    let p = |lx: f32, ly: f32, u: f32, v: f32| {
+        let (px, py) = transform.apply(x + lx * width, y + ly * height);
+        ImageVertex {
+            pos: [px, py],
+            uv: [u, v],
+            clip,
+            opacity,
+        }
+    };
+    vertices.extend_from_slice(&[
+        p(0.0, 0.0, u0, v0),
+        p(1.0, 0.0, u1, v0),
+        p(0.0, 1.0, u0, v1),
+        p(1.0, 0.0, u1, v0),
+        p(1.0, 1.0, u1, v1),
+        p(0.0, 1.0, u0, v1),
+    ]);
+}
+
+/// A headless wgpu renderer that renders a [`Scene`] to an RGBA image.
+pub struct HeadlessRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    readback: wgpu::Buffer,
+    renderer: WgpuRenderer,
+    width: u32,
+    height: u32,
+}
+
+impl HeadlessRenderer {
+    pub fn new(width: u32, height: u32) -> Result<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .map_err(|error| Error::Renderer(format!("no wgpu adapter: {error}")))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("qmlrs headless device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .map_err(|error| Error::Renderer(format!("no wgpu device: {error}")))?;
+
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("qmlrs headless target"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let padded_bytes_per_row = align_to(width.max(1) * 4, 256);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("qmlrs readback"),
+            size: padded_bytes_per_row as u64 * height.max(1) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let renderer = WgpuRenderer::new(&device, &queue, format)?;
+        Ok(Self {
+            device,
+            queue,
+            texture,
+            view,
+            readback,
+            renderer,
+            width,
+            height,
+        })
+    }
+
+    /// Render a frame without reading it back.  This is the path used by the
+    /// window host and is suitable for latency benchmarks.
+    pub fn render_frame(&mut self, scene: &Scene) -> Result<()> {
+        self.renderer.render(
+            &self.device,
+            &self.queue,
+            &self.view,
+            self.width,
+            self.height,
+            scene,
+        )
+    }
+
+    /// Block until submitted GPU work has completed.
+    pub fn synchronize(&self) -> Result<()> {
+        self.device
+            .poll(wgpu::PollType::Wait)
+            .map_err(|error| Error::Renderer(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn render(&mut self, scene: &Scene) -> Result<Vec<u8>> {
+        self.renderer.render(
+            &self.device,
+            &self.queue,
+            &self.view,
+            self.width,
+            self.height,
+            scene,
+        )?;
+        let padded_bytes_per_row = align_to(self.width.max(1) * 4, 256);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("qmlrs readback encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(self.height.max(1)),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width.max(1),
+                height: self.height.max(1),
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let (sender, receiver) = mpsc::channel();
+        self.readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        self.device
+            .poll(wgpu::PollType::Wait)
+            .map_err(|error| Error::Renderer(error.to_string()))?;
+        receiver
+            .recv()
+            .map_err(|_| Error::Renderer("readback callback failed".to_string()))?
+            .map_err(|error| Error::Renderer(error.to_string()))?;
+
+        let mapped = self.readback.slice(..).get_mapped_range();
+        let mut pixels = Vec::with_capacity((self.width * self.height * 4) as usize);
+        for row in 0..self.height {
+            let start = (row * padded_bytes_per_row) as usize;
+            let end = start + (self.width * 4) as usize;
+            pixels.extend_from_slice(&mapped[start..end]);
+        }
+        drop(mapped);
+        self.readback.unmap();
+        Ok(pixels)
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+fn align_to(value: u32, alignment: u32) -> u32 {
+    value.div_ceil(alignment) * alignment
+}
+
+// Keep these types referenced for documentation and feature-gated builds.
+#[allow(dead_code)]
+fn _unused(_: HashMap<u8, u8>, _: wgpu::Extent3d) {}

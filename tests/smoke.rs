@@ -1,0 +1,68 @@
+use qmlrs::{QmlEngine, Value};
+
+#[test]
+fn simple_bindings_and_tree() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            import QtQuick 2.15
+            Rectangle {
+                id: root
+                width: 200
+                height: 100
+                color: "red"
+                property int count: 2
+                Rectangle {
+                    id: child
+                    width: root.width / 2
+                    height: parent.height
+                    color: "#00ff00"
+                    Text {
+                        id: label
+                        text: "Count: " + root.count
+                        color: "blue"
+                        anchors.centerIn: parent
+                    }
+                }
+            }
+            "##,
+        )
+        .expect("QML loads");
+
+    assert_eq!(engine.get_property(&root, "width"), Value::Number(200.0));
+    let child = root.children()[0].clone();
+    assert_eq!(engine.get_property(&child, "width"), Value::Number(100.0));
+    let label = child.children()[0].clone();
+    assert_eq!(
+        engine.get_property(&label, "text"),
+        Value::String("Count: 2".into())
+    );
+
+    engine.set_property(&root, "count", 5).unwrap();
+    assert_eq!(
+        engine.get_property(&label, "text"),
+        Value::String("Count: 5".into())
+    );
+}
+
+#[test]
+fn signal_handler_updates_property() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r#"
+            Rectangle {
+                id: root
+                property int count: 0
+                signal increment()
+                onIncrement: count += 1
+                Component.onCompleted: increment()
+            }
+            "#,
+        )
+        .expect("QML loads");
+    assert_eq!(engine.get_property(&root, "count"), Value::Number(1.0));
+    engine.emit_signal(&root, "increment", vec![]).unwrap();
+    assert_eq!(engine.get_property(&root, "count"), Value::Number(2.0));
+}

@@ -1,0 +1,92 @@
+[package]
+name = "qmlrs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+description = "A pure-Rust QML runtime with a wgpu renderer"
+license = "MIT"
+readme = "README.md"
+keywords = ["qml", "qt", "wgpu", "gui", "ui"]
+categories = ["gui", "rendering"]
+
+[features]
+default = ["renderer", "window"]
+renderer = ["dep:wgpu", "dep:glyphon", "dep:pollster", "dep:bytemuck"]
+window = ["dep:winit"]
+
+[dependencies]
+boa_engine = { version = "0.22", default-features = false, features = [
+    "annex-b",
+] }
+boa_gc = "0.22"
+bytemuck = { version = "1.21", features = ["derive"], optional = true }
+cosmic-text = "0.14"
+glyphon = { version = "0.9", optional = true }
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+] }
+indexmap = "2.7"
+pollster = { version = "0.4", optional = true }
+thiserror = "2"
+wgpu = { version = "25", optional = true }
+winit = { version = "0.30", optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = [
+    "cargo_bench_support",
+] }
+tempfile = "3"
+
+[[example]]
+name = "counter"
+path = "examples/counter.rs"
+required-features = ["window"]
+
+[[example]]
+name = "todo"
+path = "examples/todo.rs"
+required-features = ["window"]
+
+[[example]]
+name = "gallery"
+path = "examples/gallery.rs"
+required-features = ["window"]
+
+[[example]]
+name = "animations"
+path = "examples/animations.rs"
+required-features = ["window"]
+
+[[example]]
+name = "transforms"
+path = "examples/transforms.rs"
+required-features = ["window"]
+
+[[example]]
+name = "gradients"
+path = "examples/gradients.rs"
+required-features = ["window"]
+
+[[example]]
+name = "shaders"
+path = "examples/shaders.rs"
+required-features = ["window"]
+
+[[example]]
+name = "states"
+path = "examples/states.rs"
+required-features = ["window"]
+
+[[example]]
+name = "jsimport"
+path = "examples/jsimport.rs"
+required-features = ["window"]
+
+[[bench]]
+name = "frame"
+harness = false
+required-features = ["renderer"]
+
+[profile.release]
+lto = "thin"

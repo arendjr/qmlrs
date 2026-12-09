@@ -1,0 +1,3165 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use boa_engine::{Context, JsObject};
+use indexmap::IndexMap;
+
+use crate::builtins;
+use crate::component::Component;
+use crate::error::{Error, Result};
+use crate::js;
+use crate::model::{model_from_value, ModelHandle, QmlListModel};
+use crate::object::{
+    Binding, ComponentInstance, Dependency, ExternalObject, ExtraScope, Handler, ObjectData,
+    PropertySlot, QObject, QmlFunction, QmlObject, RustObject,
+};
+use crate::parser::{self, Assignment, ObjectDecl, PropertyDeclaration, PropertyKind, ValueExpr};
+use crate::value::{coerce, Color, Value};
+
+#[derive(Debug, Clone)]
+pub(crate) struct SignalCall {
+    pub node: u64,
+    pub signal: String,
+    pub args: Vec<Value>,
+}
+
+#[derive(Default, Clone)]
+struct AnimationState {
+    elapsed_ms: f64,
+    cycle: u64,
+    started: bool,
+}
+
+#[derive(Clone)]
+struct PendingBehavior {
+    node: u64,
+    property: String,
+    value: Value,
+    from_binding: bool,
+}
+
+enum DynamicEvent {
+    StateChange(u64),
+    Behavior(PendingBehavior),
+}
+
+#[derive(Clone)]
+struct StateRestore {
+    target: QmlObject,
+    property: String,
+    value: Value,
+    binding: Option<Binding>,
+}
+
+struct StateEntry {
+    target: QmlObject,
+    property: String,
+    value: Value,
+    restore_entry_values: bool,
+}
+
+struct PropertyTween {
+    target: QmlObject,
+    property: String,
+    from: Value,
+    to: Value,
+    elapsed_ms: f64,
+    delay_ms: f64,
+    duration_ms: f64,
+    easing: i32,
+    from_binding: bool,
+    restore_binding: Option<Binding>,
+}
+
+enum TransitionAnimation {
+    Default,
+    Animated {
+        duration: f64,
+        delay: f64,
+        easing: i32,
+    },
+    None,
+}
+
+#[derive(Clone)]
+pub(crate) struct Tracking {
+    pub target: (u64, String),
+    pub dependencies: Vec<Dependency>,
+}
+
+pub(crate) struct EngineState {
+    pub nodes: HashMap<u64, QmlObject>,
+    pub context_values: IndexMap<String, Value>,
+    pub externals: HashMap<u64, ExternalObject>,
+    pub models: HashMap<u64, ModelHandle>,
+    pub components: HashMap<u64, Component>,
+    next_node_id: u64,
+    next_external_id: u64,
+    next_model_id: u64,
+    dirty_bindings: VecDeque<(u64, String)>,
+    dirty_set: HashSet<(u64, String)>,
+    reverse_dependencies: HashMap<(u64, String), HashSet<(u64, String)>>,
+    pub tracking: Option<Tracking>,
+    pub pending_signals: VecDeque<SignalCall>,
+    pending_dynamic: VecDeque<DynamicEvent>,
+    pub suppress_animation: bool,
+    pub repeaters_dirty: bool,
+    pub quit_requested: bool,
+    revision: u64,
+}
+
+impl Default for EngineState {
+    fn default() -> Self {
+        Self {
+            nodes: HashMap::new(),
+            context_values: IndexMap::new(),
+            externals: HashMap::new(),
+            models: HashMap::new(),
+            components: HashMap::new(),
+            next_node_id: 1,
+            next_external_id: 1,
+            next_model_id: 1,
+            dirty_bindings: VecDeque::new(),
+            dirty_set: HashSet::new(),
+            reverse_dependencies: HashMap::new(),
+            tracking: None,
+            pending_signals: VecDeque::new(),
+            pending_dynamic: VecDeque::new(),
+            suppress_animation: false,
+            repeaters_dirty: false,
+            quit_requested: false,
+            revision: 0,
+        }
+    }
+}
+
+impl EngineState {
+    #[cfg(feature = "renderer")]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+    pub fn allocate_node_id(&mut self) -> u64 {
+        let id = self.next_node_id;
+        self.next_node_id += 1;
+        id
+    }
+
+    pub fn allocate_external_id(&mut self) -> u64 {
+        let id = self.next_external_id;
+        self.next_external_id += 1;
+        id
+    }
+
+    pub fn allocate_model_id(&mut self) -> u64 {
+        let id = self.next_model_id;
+        self.next_model_id += 1;
+        id
+    }
+
+    pub fn node(&self, id: u64) -> Option<QmlObject> {
+        self.nodes.get(&id).cloned()
+    }
+
+    pub fn mark_dirty(&mut self, node: u64, property: impl Into<String>) {
+        let key = (node, property.into());
+        if self.dirty_set.insert(key.clone()) {
+            self.dirty_bindings.push_back(key);
+        }
+    }
+
+    pub fn pop_dirty(&mut self) -> Option<(u64, String)> {
+        let key = self.dirty_bindings.pop_front()?;
+        self.dirty_set.remove(&key);
+        Some(key)
+    }
+
+    pub fn mark_all_bindings_dirty(&mut self) {
+        let keys: Vec<_> = self
+            .nodes
+            .values()
+            .flat_map(|node| {
+                let data = node.data();
+                data.bindings
+                    .keys()
+                    .map(|property| (data.id, property.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for key in keys {
+            self.mark_dirty(key.0, key.1);
+        }
+    }
+
+    pub fn record_dependency(&mut self, node: u64, property: impl Into<String>) {
+        let Some(tracking) = self.tracking.as_mut() else {
+            return;
+        };
+        let property = property.into();
+        let dependency = (node, property.clone());
+        if dependency == tracking.target {
+            return;
+        }
+        if !tracking
+            .dependencies
+            .iter()
+            .any(|d| d.node == node && d.property == property)
+        {
+            tracking.dependencies.push(Dependency { node, property });
+        }
+    }
+
+    pub fn replace_dependencies(&mut self, target: (u64, String), dependencies: Vec<Dependency>) {
+        // The key `(node, property)` in `reverse_dependencies` identifies
+        // properties that were read.  Its value is the set of bindings that
+        // consume that property.  To replace a binding's dependencies we must
+        // remove only the edges originating from *this* binding, never the
+        // edges of unrelated bindings that read the same target property.
+        let old_dependencies = self
+            .nodes
+            .get(&target.0)
+            .and_then(|node| {
+                node.data()
+                    .bindings
+                    .get(&target.1)
+                    .map(|binding| binding.dependencies.clone())
+            })
+            .unwrap_or_default();
+        for dependency in old_dependencies {
+            let key = (dependency.node, dependency.property);
+            if let Some(set) = self.reverse_dependencies.get_mut(&key) {
+                set.remove(&target);
+            }
+        }
+        for dependency in &dependencies {
+            self.reverse_dependencies
+                .entry((dependency.node, dependency.property.clone()))
+                .or_default()
+                .insert(target.clone());
+        }
+
+        if let Some(node) = self.node(target.0) {
+            if let Some(binding) = node.data_mut().bindings.get_mut(&target.1) {
+                binding.dependencies = dependencies;
+            }
+        }
+    }
+
+    pub fn mark_dependents_dirty(&mut self, node: u64, property: &str) {
+        let key = (node, property.to_string());
+        if let Some(dependents) = self.reverse_dependencies.remove(&key) {
+            for dependent in dependents {
+                self.mark_dirty(dependent.0, dependent.1);
+            }
+        }
+    }
+
+    pub fn set_property_value(
+        &mut self,
+        object: &QmlObject,
+        name: &str,
+        value: Value,
+        from_binding: bool,
+        notify: bool,
+    ) -> Result<()> {
+        self.set_property_value_impl(object, name, value, from_binding, notify, false)
+    }
+
+    /// Write a property without letting a `Behavior` intercept it.  Used by
+    /// animations and state transitions, which own the property while active.
+    pub(crate) fn write_property_value(
+        &mut self,
+        object: &QmlObject,
+        name: &str,
+        value: Value,
+        from_binding: bool,
+        notify: bool,
+    ) -> Result<()> {
+        self.set_property_value_impl(object, name, value, from_binding, notify, true)
+    }
+
+    fn set_property_value_impl(
+        &mut self,
+        object: &QmlObject,
+        name: &str,
+        value: Value,
+        from_binding: bool,
+        notify: bool,
+        bypass_behavior: bool,
+    ) -> Result<()> {
+        let (node_id, readonly, old_value, had_binding, old_deps) = {
+            let data = object.inner.borrow();
+            let Some(slot) = data.properties.get(name) else {
+                return Err(Error::runtime(format!(
+                    "{} has no property '{name}'",
+                    data.type_name
+                )));
+            };
+            (
+                data.id,
+                slot.readonly,
+                slot.value.clone(),
+                data.bindings.contains_key(name),
+                data.bindings
+                    .get(name)
+                    .map(|binding| binding.dependencies.clone())
+                    .unwrap_or_default(),
+            )
+        };
+        if readonly && !from_binding {
+            return Err(Error::runtime(format!("property '{name}' is read-only")));
+        }
+
+        let value = coerce(value, &old_value);
+        if value == old_value && (from_binding || !had_binding) {
+            return Ok(());
+        }
+
+        if !bypass_behavior
+            && name != "state"
+            && !self.suppress_animation
+            && self.has_behavior(node_id, name)
+        {
+            if !from_binding {
+                self.detach_binding(object, name);
+            }
+            if value != old_value {
+                self.pending_dynamic
+                    .push_back(DynamicEvent::Behavior(PendingBehavior {
+                        node: node_id,
+                        property: name.to_string(),
+                        value,
+                        from_binding,
+                    }));
+            }
+            return Ok(());
+        }
+
+        {
+            let mut data = object.inner.borrow_mut();
+            if !from_binding {
+                data.bindings.remove(name);
+            }
+            data.properties
+                .get_mut(name)
+                .expect("property checked above")
+                .value = value.clone();
+        }
+
+        if had_binding && !from_binding {
+            for dependency in old_deps {
+                if let Some(set) = self
+                    .reverse_dependencies
+                    .get_mut(&(dependency.node, dependency.property))
+                {
+                    set.remove(&(node_id, name.to_string()));
+                }
+            }
+        }
+
+        self.bump_revision();
+        self.mark_dependents_dirty(node_id, name);
+        if name == "model" || name == "delegate" || name == "sourceComponent" {
+            self.repeaters_dirty = true;
+        }
+        if !bypass_behavior && name == "state" {
+            self.pending_dynamic
+                .push_back(DynamicEvent::StateChange(node_id));
+        }
+        if notify {
+            self.pending_signals.push_back(SignalCall {
+                node: node_id,
+                signal: format!("{name}Changed"),
+                args: vec![value],
+            });
+        }
+        Ok(())
+    }
+
+    fn has_behavior(&self, node_id: u64, property: &str) -> bool {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        node.children().iter().any(|child| {
+            child.type_name() == "Behavior"
+                && child.property("property").as_str() == Some(property)
+                && child.property("enabled").as_bool().unwrap_or(true)
+        })
+    }
+
+    fn detach_binding(&mut self, object: &QmlObject, name: &str) {
+        let (node_id, dependencies) = {
+            let mut data = object.inner.borrow_mut();
+            let Some(binding) = data.bindings.remove(name) else {
+                return;
+            };
+            (data.id, binding.dependencies)
+        };
+        for dependency in dependencies {
+            if let Some(set) = self
+                .reverse_dependencies
+                .get_mut(&(dependency.node, dependency.property))
+            {
+                set.remove(&(node_id, name.to_string()));
+            }
+        }
+    }
+
+    pub fn queue_signal(&mut self, node: u64, signal: impl Into<String>, args: Vec<Value>) {
+        self.pending_signals.push_back(SignalCall {
+            node,
+            signal: signal.into(),
+            args,
+        });
+    }
+
+    fn pop_dynamic(&mut self) -> Option<DynamicEvent> {
+        self.pending_dynamic.pop_front()
+    }
+
+    pub fn remove_subtree(&mut self, node: &QmlObject) {
+        let children = node.children();
+        for child in children {
+            self.remove_subtree(&child);
+        }
+        let data = node.inner.borrow();
+        let id = data.id;
+        for property in data.bindings.keys() {
+            self.reverse_dependencies.remove(&(id, property.clone()));
+        }
+        self.reverse_dependencies
+            .retain(|_, dependents| !dependents.iter().any(|dep| dep.0 == id));
+        drop(data);
+        if let Some(parent) = node.parent() {
+            parent
+                .inner
+                .borrow_mut()
+                .children
+                .retain(|child| child != node);
+        }
+        self.nodes.remove(&id);
+    }
+}
+
+#[cfg(feature = "renderer")]
+struct SceneCache {
+    revision: u64,
+    width: f32,
+    height: f32,
+    scene: Rc<crate::scene::Scene>,
+}
+
+struct ComponentFile {
+    decl: Rc<ObjectDecl>,
+    imports: Vec<parser::Import>,
+}
+
+/// The QML engine.  It owns a Boa JavaScript context and the QML object tree.
+///
+/// A `QmlEngine` is intentionally single-threaded.  Load a component, bind
+/// Rust state through context properties, render frames with [`QmlEngine::scene`]
+/// (or call [`QmlEngine::run`] to open a window), and optionally emit signals or
+/// mutate properties through the returned object handles.
+pub struct QmlEngine {
+    pub(crate) state: Rc<RefCell<EngineState>>,
+    root: Option<QmlObject>,
+    base_dir: PathBuf,
+    source_file: Option<PathBuf>,
+    search_paths: Vec<PathBuf>,
+    component_cache: HashMap<PathBuf, Rc<ComponentFile>>,
+    js_module_cache: HashMap<PathBuf, JsObject>,
+    timer_elapsed: HashMap<u64, f64>,
+    timer_started: HashMap<u64, bool>,
+    animation_states: HashMap<u64, AnimationState>,
+    animation_from: HashMap<(u64, String), Value>,
+    property_tweens: Vec<PropertyTween>,
+    active_states: HashMap<u64, String>,
+    state_restores: HashMap<u64, Vec<StateRestore>>,
+    frame_counters: HashMap<u64, (f64, u32)>,
+    #[cfg(feature = "renderer")]
+    pub(crate) pointer_target: Option<u64>,
+    #[cfg(feature = "renderer")]
+    pub(crate) keyboard_focus: Option<u64>,
+    pub(crate) status_message: Option<String>,
+    initializing_tree: bool,
+    #[cfg(feature = "renderer")]
+    pub(crate) text_measurer: crate::scene::TextMeasurer,
+    #[cfg(feature = "renderer")]
+    scene_cache: Option<SceneCache>,
+    // Dropped last: JS module namespaces and component instances can hold Boa
+    // GC handles, so the context must outlive them.
+    pub(crate) context: Context,
+}
+
+impl Default for QmlEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QmlEngine {
+    pub fn new() -> Self {
+        let mut context = Context::default();
+        js::install_prelude(&mut context).expect("QML JavaScript prelude is valid");
+        let state = Rc::new(RefCell::new(EngineState::default()));
+        js::install_globals(&mut context, state.clone());
+        Self {
+            context,
+            state,
+            root: None,
+            base_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            source_file: None,
+            search_paths: Vec::new(),
+            component_cache: HashMap::new(),
+            js_module_cache: HashMap::new(),
+            timer_elapsed: HashMap::new(),
+            timer_started: HashMap::new(),
+            animation_states: HashMap::new(),
+            animation_from: HashMap::new(),
+            property_tweens: Vec::new(),
+            active_states: HashMap::new(),
+            state_restores: HashMap::new(),
+            frame_counters: HashMap::new(),
+            #[cfg(feature = "renderer")]
+            pointer_target: None,
+            #[cfg(feature = "renderer")]
+            keyboard_focus: None,
+            status_message: None,
+            initializing_tree: false,
+            #[cfg(feature = "renderer")]
+            text_measurer: crate::scene::TextMeasurer::new(),
+            #[cfg(feature = "renderer")]
+            scene_cache: None,
+        }
+    }
+
+    /// Build (or reuse) the current scene.
+    ///
+    /// Scenes are cached by the runtime revision, so a static UI does not
+    /// repeat layout and text measurement on every frame.  Prefer
+    /// [`QmlEngine::scene_shared`] in render loops to avoid cloning the scene.
+    #[cfg(feature = "renderer")]
+    pub fn scene(&mut self) -> crate::scene::Scene {
+        (*self.scene_shared()).clone()
+    }
+
+    /// Return a shared scene, rebuilding only after a QML property, model, or
+    /// structural change.
+    #[cfg(feature = "renderer")]
+    pub fn scene_shared(&mut self) -> Rc<crate::scene::Scene> {
+        let _ = self.flush();
+        let (width, height) = self.root_visual_size();
+        let width = width as f32;
+        let height = height as f32;
+        let revision = self.state.borrow().revision();
+        if let Some(cache) = &self.scene_cache {
+            if cache.revision == revision && cache.width == width && cache.height == height {
+                return cache.scene.clone();
+            }
+        }
+        let mut scene = Rc::new(crate::scene::build(
+            self.root.as_ref(),
+            &mut self.text_measurer,
+            width,
+            height,
+        ));
+
+        // Anchors are geometry constraints in QtQuick, not purely visual
+        // offsets.  Resolve them back into the QML width/height properties so
+        // child bindings such as `width: parent.width` observe the anchored
+        // size.  Most scenes need one pass; nested anchored containers can
+        // take a few.
+        for _ in 0..8 {
+            let mut changed = false;
+            for geometry in scene.anchor_geometry.clone() {
+                let node = self.state.borrow().node(geometry.node_id);
+                let Some(node) = node else {
+                    continue;
+                };
+                if geometry.constrain_width {
+                    let current = node.property("width").as_f64().unwrap_or(0.0) as f32;
+                    if (current - geometry.width).abs() > 0.01 {
+                        let _ = self.state.borrow_mut().set_property_value(
+                            &node,
+                            "width",
+                            Value::Number(geometry.width as f64),
+                            false,
+                            true,
+                        );
+                        changed = true;
+                    }
+                }
+                if geometry.constrain_height {
+                    let current = node.property("height").as_f64().unwrap_or(0.0) as f32;
+                    if (current - geometry.height).abs() > 0.01 {
+                        let _ = self.state.borrow_mut().set_property_value(
+                            &node,
+                            "height",
+                            Value::Number(geometry.height as f64),
+                            false,
+                            true,
+                        );
+                        changed = true;
+                    }
+                }
+            }
+            if !changed || self.flush().is_err() {
+                break;
+            }
+            scene = Rc::new(crate::scene::build(
+                self.root.as_ref(),
+                &mut self.text_measurer,
+                width,
+                height,
+            ));
+        }
+
+        let revision = self.state.borrow().revision();
+        self.scene_cache = Some(SceneCache {
+            revision,
+            width,
+            height,
+            scene: scene.clone(),
+        });
+        scene
+    }
+
+    pub fn root(&self) -> Option<QmlObject> {
+        self.root.clone()
+    }
+
+    pub fn source_file(&self) -> Option<&Path> {
+        self.source_file.as_deref()
+    }
+
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    pub fn add_import_path(&mut self, path: impl AsRef<Path>) {
+        let path = path.as_ref().to_path_buf();
+        if !self.search_paths.contains(&path) {
+            self.search_paths.push(path);
+        }
+    }
+
+    pub fn quit_requested(&self) -> bool {
+        self.state.borrow().quit_requested
+    }
+
+    pub fn take_status_message(&mut self) -> Option<String> {
+        self.status_message.take()
+    }
+
+    pub fn set_context_property(&mut self, name: impl Into<String>, value: impl Into<Value>) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.context_values.insert(name.into(), value.into());
+            state.bump_revision();
+        }
+        self.invalidate_all();
+    }
+
+    pub fn context_property(&self, name: &str) -> Value {
+        self.state
+            .borrow()
+            .context_values
+            .get(name)
+            .cloned()
+            .unwrap_or(Value::Undefined)
+    }
+
+    /// Expose a Rust object as `name` in every QML expression.
+    pub fn set_context_object<T: QObject>(&mut self, name: &str, value: T) -> RustObject<T> {
+        let typed = Rc::new(RefCell::new(value));
+        let dynamic: Rc<RefCell<dyn QObject>> = typed.clone();
+        let external = self.install_external(dynamic);
+        {
+            let mut state = self.state.borrow_mut();
+            state
+                .context_values
+                .insert(name.to_string(), Value::External(external.clone()));
+            state.bump_revision();
+        }
+        self.invalidate_all();
+        RustObject {
+            inner: typed,
+            external,
+        }
+    }
+
+    pub fn set_context_model<M: crate::model::ListModel + 'static>(
+        &mut self,
+        name: &str,
+        model: Rc<RefCell<M>>,
+    ) -> ModelHandle {
+        let handle = ModelHandle::from_model(model);
+        self.state
+            .borrow_mut()
+            .context_values
+            .insert(name.to_string(), Value::Model(handle.clone()));
+        self.notify_models_changed();
+        handle
+    }
+
+    // Kept private so all external objects receive a stable bridge id.
+    fn install_external(&self, object: Rc<RefCell<dyn QObject>>) -> ExternalObject {
+        let mut state = self.state.borrow_mut();
+        let id = state.allocate_external_id();
+        let external = ExternalObject { id, inner: object };
+        state.externals.insert(id, external.clone());
+        external
+    }
+
+    pub fn notify_external_changed(&mut self) {
+        self.state.borrow_mut().bump_revision();
+        self.invalidate_all();
+    }
+
+    pub fn notify_models_changed(&mut self) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.repeaters_dirty = true;
+            state.bump_revision();
+        }
+        self.invalidate_all();
+    }
+
+    pub fn invalidate_all(&mut self) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.mark_all_bindings_dirty();
+        }
+        self.flush().ok();
+    }
+
+    pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<QmlObject> {
+        let path = path.as_ref();
+        let source = fs::read_to_string(path).map_err(|error| Error::io(path, error))?;
+        let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        self.load_source_with_file(&source, base, Some(path.to_path_buf()))
+    }
+
+    pub fn load_str(&mut self, source: &str) -> Result<QmlObject> {
+        self.load_source(source)
+    }
+
+    pub fn load_source(&mut self, source: &str) -> Result<QmlObject> {
+        let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.load_source_with_file(source, base, None)
+    }
+
+    pub fn load_str_with_base(
+        &mut self,
+        source: &str,
+        base_dir: impl AsRef<Path>,
+    ) -> Result<QmlObject> {
+        self.load_source_with_file(source, base_dir.as_ref().to_path_buf(), None)
+    }
+
+    fn load_source_with_file(
+        &mut self,
+        source: &str,
+        base_dir: PathBuf,
+        source_file: Option<PathBuf>,
+    ) -> Result<QmlObject> {
+        let document = parser::parse_document(source)?;
+        for import in &document.imports {
+            if import.is_file {
+                if !is_js_script_import(import) {
+                    self.add_import_path(base_dir.join(&import.uri));
+                }
+            } else if !builtins::accepts_module(&import.uri) {
+                return Err(Error::runtime(format!(
+                    "unsupported module import '{}'",
+                    import.uri
+                )));
+            }
+        }
+        self.add_import_path(base_dir.clone());
+
+        if let Some(root) = self.root.take() {
+            self.state.borrow_mut().remove_subtree(&root);
+        }
+        {
+            // Keep the state handle: the native functions installed in Boa's
+            // global object capture it.  Rust context values and external
+            // objects therefore survive reloading a QML component.
+            let mut state = self.state.borrow_mut();
+            state.nodes.clear();
+            state.dirty_bindings.clear();
+            state.dirty_set.clear();
+            state.reverse_dependencies.clear();
+            state.pending_signals.clear();
+            state.pending_dynamic.clear();
+            state.repeaters_dirty = false;
+            state.tracking = None;
+            state.quit_requested = false;
+            state.suppress_animation = false;
+            state.bump_revision();
+        }
+        #[cfg(feature = "renderer")]
+        {
+            self.scene_cache = None;
+        }
+
+        self.base_dir = base_dir.clone();
+        self.source_file = source_file.clone();
+        self.component_cache.clear();
+        self.js_module_cache.clear();
+        self.timer_elapsed.clear();
+        self.timer_started.clear();
+        self.animation_states.clear();
+        self.animation_from.clear();
+        self.property_tweens.clear();
+        self.active_states.clear();
+        self.state_restores.clear();
+        self.frame_counters.clear();
+
+        let component = ComponentInstance::new(base_dir.clone(), source_file.clone(), None);
+        self.install_js_imports(&document.imports, &base_dir, &component)?;
+        let extra = ExtraScope::new(IndexMap::new());
+        let root = self.create_object(&document.root, &component, extra, None)?;
+        self.root = Some(root.clone());
+        self.initialize_tree(&root)?;
+        Ok(root)
+    }
+
+    fn create_object(
+        &mut self,
+        decl: &ObjectDecl,
+        component: &Rc<ComponentInstance>,
+        extra: Rc<ExtraScope>,
+        parent: Option<&QmlObject>,
+    ) -> Result<QmlObject> {
+        let type_name = decl.type_name.clone();
+        if !builtins::is_builtin(&type_name) {
+            if let Some((file_decl, path)) =
+                self.resolve_component_type(&type_name, &component.base_dir)?
+            {
+                let file_component = ComponentInstance::new(
+                    path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+                    Some(path.clone()),
+                    None,
+                );
+                self.install_js_imports(
+                    &file_decl.imports,
+                    path.parent().unwrap_or(Path::new(".")),
+                    &file_component,
+                )?;
+                let object =
+                    self.create_object(&file_decl.decl, &file_component, extra.clone(), parent)?;
+                self.apply_instance_declaration(decl, &object, component, extra)?;
+                return Ok(object);
+            }
+            return Err(Error::UnknownType(type_name));
+        }
+
+        let qml_model =
+            (type_name == "ListModel").then(|| Rc::new(RefCell::new(QmlListModel::default())));
+
+        let id = self.state.borrow_mut().allocate_node_id();
+        let mut data = ObjectData {
+            id,
+            qml_id: None,
+            type_name: type_name.clone(),
+            properties: builtins::default_properties(&type_name),
+            bindings: HashMap::new(),
+            handlers: HashMap::new(),
+            declared_signals: IndexMap::new(),
+            functions: IndexMap::new(),
+            children: Vec::new(),
+            parent: parent.map(|parent| Rc::downgrade(&parent.inner)),
+            component: component.clone(),
+            extra_scope: extra.clone(),
+            qml_model,
+            component_template: None,
+
+            default_property: None,
+            pending_assignments: Vec::new(),
+            generated_children: Vec::new(),
+            model_node: None,
+        };
+
+        // Property declarations before assignments, matching QML's shadowing
+        // rules for custom properties.
+        for declaration in &decl.properties {
+            self.apply_property_declaration(&mut data, declaration);
+        }
+        for signal in &decl.signals {
+            data.declared_signals
+                .insert(signal.name.clone(), signal.parameters.clone());
+        }
+        for function in &decl.functions {
+            data.functions.insert(
+                function.name.clone(),
+                QmlFunction {
+                    parameters: function.parameters.clone(),
+                    body: function.body.clone(),
+                },
+            );
+        }
+
+        if type_name == "ListElement" {
+            // ListElement roles are dynamic.  Every assignment defines a role.
+            for assignment in &decl.assignments {
+                if assignment.name != "id" && handler_signal_name(&assignment.name).is_none() {
+                    data.properties
+                        .entry(assignment.name.clone())
+                        .or_insert_with(|| PropertySlot::new(Value::Undefined, PropertyKind::Var));
+                }
+            }
+        }
+
+        if type_name == "PropertyChanges" {
+            // PropertyChanges assignments name the target properties, so they
+            // are dynamic in the same way as ListElement roles.
+            for assignment in &decl.assignments {
+                if assignment.name != "id"
+                    && !is_property_change_reserved(&assignment.name)
+                    && handler_signal_name(&assignment.name).is_none()
+                {
+                    data.properties
+                        .entry(assignment.name.clone())
+                        .or_insert_with(|| PropertySlot::new(Value::Undefined, PropertyKind::Var));
+                }
+            }
+        }
+
+        // Extract the ID before children are created so references from those
+        // children resolve during evaluation.
+        if let Some(assignment) = decl.assignment("id") {
+            if let ValueExpr::Binding(source) = &assignment.value {
+                let candidate = source.trim();
+                if is_identifier(candidate) {
+                    data.qml_id = Some(candidate.to_string());
+                }
+            }
+        }
+
+        let object = QmlObject::new(Rc::new(RefCell::new(data)));
+        if let Some(parent) = parent {
+            parent.inner.borrow_mut().children.push(object.clone());
+        }
+        self.state.borrow_mut().nodes.insert(id, object.clone());
+
+        let qml_id = object.data().qml_id.clone();
+        if let Some(qml_id) = qml_id {
+            component.register_id(qml_id, &object);
+        }
+
+        if type_name == "Component" {
+            if let Some(child) = decl.children.first() {
+                let template = Component::new(
+                    child.clone(),
+                    Some(component.clone()),
+                    component.base_dir.clone(),
+                    child.type_name.clone(),
+                );
+                object.inner.borrow_mut().component_template = Some(template);
+            }
+        }
+
+        for assignment in &decl.assignments {
+            if assignment.name == "id" {
+                continue;
+            }
+            if let Some(signal) = handler_signal_name(&assignment.name) {
+                let parameters = decl
+                    .signals
+                    .iter()
+                    .find(|signal_decl| {
+                        signal_name(&signal_decl.name) == signal || signal_decl.name == signal
+                    })
+                    .map(|s| s.parameters.clone())
+                    .unwrap_or_default();
+                let source = match &assignment.value {
+                    ValueExpr::Binding(source) => source.clone(),
+                    _ => {
+                        return Err(Error::runtime(format!(
+                            "signal handler '{}' must be JavaScript",
+                            assignment.name
+                        )))
+                    }
+                };
+                object
+                    .inner
+                    .borrow_mut()
+                    .handlers
+                    .entry(signal)
+                    .or_default()
+                    .push(Handler {
+                        source,
+                        line: assignment.line,
+                        parameters,
+                        signal: assignment.name.clone(),
+                    });
+                continue;
+            }
+
+            if let ValueExpr::Object(nested) = &assignment.value {
+                let wants_component =
+                    matches!(assignment.name.as_str(), "delegate" | "sourceComponent")
+                        || decl
+                            .properties
+                            .iter()
+                            .find(|p| p.name == assignment.name)
+                            .is_some_and(|p| p.type_name == "Component")
+                        || nested.type_name == "Component";
+
+                if wants_component {
+                    let child_decl = if nested.type_name == "Component" {
+                        nested.children.first().cloned()
+                    } else {
+                        Some((**nested).clone())
+                    };
+                    if let Some(child_decl) = child_decl {
+                        let template = Component::new(
+                            child_decl,
+                            Some(component.clone()),
+                            component.base_dir.clone(),
+                            nested.type_name.clone(),
+                        );
+                        let slot = PropertySlot::new(Value::Component(template), PropertyKind::Var);
+                        object
+                            .inner
+                            .borrow_mut()
+                            .properties
+                            .insert(assignment.name.clone(), slot);
+                    }
+                    continue;
+                }
+
+                let child = self.create_object(nested, component, extra.clone(), Some(&object))?;
+                let kind = object
+                    .inner
+                    .borrow()
+                    .kind(&assignment.name)
+                    .unwrap_or(PropertyKind::Var);
+                object.inner.borrow_mut().properties.insert(
+                    assignment.name.clone(),
+                    PropertySlot::new(Value::Object(child), kind),
+                );
+                continue;
+            }
+
+            object
+                .inner
+                .borrow_mut()
+                .pending_assignments
+                .push(assignment.clone());
+        }
+
+        if type_name != "Component" {
+            for child_decl in &decl.children {
+                if type_name == "ListModel" && child_decl.type_name != "ListElement" {
+                    // Non-ListElement children have no meaning inside ListModel.
+                    continue;
+                }
+                let child =
+                    self.create_object(child_decl, component, extra.clone(), Some(&object))?;
+                if type_name == "ListModel" {
+                    child.inner.borrow_mut().model_node = Some(object.clone());
+                }
+            }
+        }
+
+        Ok(object)
+    }
+
+    fn apply_instance_declaration(
+        &mut self,
+        decl: &ObjectDecl,
+        object: &QmlObject,
+        component: &Rc<ComponentInstance>,
+        extra: Rc<ExtraScope>,
+    ) -> Result<()> {
+        if let Some(assignment) = decl.assignment("id") {
+            if let ValueExpr::Binding(source) = &assignment.value {
+                let candidate = source.trim();
+                if is_identifier(candidate) {
+                    object.inner.borrow_mut().qml_id = Some(candidate.to_string());
+                    component.register_id(candidate, object);
+                }
+            }
+        }
+        for assignment in &decl.assignments {
+            if assignment.name == "id" {
+                continue;
+            }
+            if let Some(signal) = handler_signal_name(&assignment.name) {
+                let parameters = {
+                    let data = object.data();
+                    data.declared_signals
+                        .get(&signal_name(&signal))
+                        .or_else(|| data.declared_signals.get(&signal))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                let source = match &assignment.value {
+                    ValueExpr::Binding(source) => source.clone(),
+                    _ => {
+                        return Err(Error::runtime(format!(
+                            "signal handler '{}' must be JavaScript",
+                            assignment.name
+                        )))
+                    }
+                };
+                object
+                    .inner
+                    .borrow_mut()
+                    .handlers
+                    .entry(signal)
+                    .or_default()
+                    .push(Handler {
+                        source,
+                        line: assignment.line,
+                        parameters,
+                        signal: assignment.name.clone(),
+                    });
+                continue;
+            }
+            if let ValueExpr::Object(nested) = &assignment.value {
+                let wants_component =
+                    matches!(assignment.name.as_str(), "delegate" | "sourceComponent")
+                        || nested.type_name == "Component";
+                if wants_component {
+                    let child_decl = if nested.type_name == "Component" {
+                        nested.children.first().cloned()
+                    } else {
+                        Some((**nested).clone())
+                    };
+                    if let Some(child_decl) = child_decl {
+                        let template = Component::new(
+                            child_decl,
+                            Some(component.clone()),
+                            component.base_dir.clone(),
+                            nested.type_name.clone(),
+                        );
+                        object.inner.borrow_mut().properties.insert(
+                            assignment.name.clone(),
+                            PropertySlot::new(Value::Component(template), PropertyKind::Var),
+                        );
+                    }
+                    continue;
+                }
+                let child = self.create_object(nested, component, extra.clone(), Some(object))?;
+                let kind = object
+                    .data()
+                    .kind(&assignment.name)
+                    .unwrap_or(PropertyKind::Var);
+                object.inner.borrow_mut().properties.insert(
+                    assignment.name.clone(),
+                    PropertySlot::new(Value::Object(child), kind),
+                );
+                continue;
+            }
+            object
+                .inner
+                .borrow_mut()
+                .pending_assignments
+                .push(assignment.clone());
+        }
+        for child_decl in &decl.children {
+            self.create_object(child_decl, component, extra.clone(), Some(object))?;
+        }
+        Ok(())
+    }
+
+    fn apply_property_declaration(&self, data: &mut ObjectData, declaration: &PropertyDeclaration) {
+        let value = declaration
+            .default
+            .as_ref()
+            .and_then(|default| match default {
+                ValueExpr::Binding(source) => parse_simple_literal(source),
+                _ => None,
+            })
+            .unwrap_or_else(|| builtins::default_value(declaration.kind));
+        let mut slot = PropertySlot::new(value, declaration.kind);
+        slot.readonly = declaration.readonly;
+        slot.required = declaration.required;
+        data.properties.insert(declaration.name.clone(), slot);
+        if declaration.is_default {
+            data.default_property = Some(declaration.name.clone());
+        }
+        if let Some(default) = &declaration.default {
+            data.pending_assignments.push(Assignment {
+                name: declaration.name.clone(),
+                value: default.clone(),
+                line: declaration.line,
+            });
+        }
+    }
+
+    fn install_js_imports(
+        &mut self,
+        imports: &[parser::Import],
+        base_dir: &Path,
+        component: &Rc<ComponentInstance>,
+    ) -> Result<()> {
+        for import in imports {
+            if !is_js_script_import(import) {
+                continue;
+            }
+            let path = base_dir.join(&import.uri);
+            let module = self.load_js_module(&path)?;
+            component.add_js_import(import.qualifier.clone(), module);
+        }
+        Ok(())
+    }
+
+    fn load_js_module(&mut self, path: &Path) -> Result<JsObject> {
+        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(module) = self.js_module_cache.get(&key) {
+            return Ok(module.clone());
+        }
+        let source = fs::read_to_string(path).map_err(|error| Error::io(path, error))?;
+        let module = js::eval_script_module(&mut self.context, &source, path)?;
+        self.js_module_cache.insert(key, module.clone());
+        Ok(module)
+    }
+
+    fn resolve_component_type(
+        &mut self,
+        type_name: &str,
+        base_dir: &Path,
+    ) -> Result<Option<(Rc<ComponentFile>, PathBuf)>> {
+        let relative = type_name.replace('.', "/") + ".qml";
+        let mut candidates = Vec::new();
+        candidates.push(base_dir.join(&relative));
+        for path in &self.search_paths {
+            candidates.push(path.join(&relative));
+        }
+        for candidate in candidates {
+            if !candidate.is_file() {
+                continue;
+            }
+            if let Some(file) = self.component_cache.get(&candidate) {
+                return Ok(Some((file.clone(), candidate)));
+            }
+            let source = fs::read_to_string(&candidate).map_err(|e| Error::io(&candidate, e))?;
+            let document = parser::parse_document(&source)?;
+            let file = Rc::new(ComponentFile {
+                decl: Rc::new(document.root),
+                imports: document.imports,
+            });
+            self.component_cache.insert(candidate.clone(), file.clone());
+            return Ok(Some((file, candidate)));
+        }
+        Ok(None)
+    }
+
+    fn initialize_tree(&mut self, root: &QmlObject) -> Result<()> {
+        self.initializing_tree = true;
+        self.state.borrow_mut().suppress_animation = true;
+        let result = (|| {
+            let nodes = collect_subtree(root);
+            for node in &nodes {
+                self.install_pending_assignments(node)?;
+            }
+            self.flush()?;
+            self.rebuild_list_models();
+            self.state.borrow_mut().repeaters_dirty = true;
+            self.flush()?;
+            self.queue_completed(root);
+            self.flush()
+        })();
+        self.state.borrow_mut().suppress_animation = false;
+        self.initializing_tree = false;
+        result
+    }
+
+    fn queue_completed(&mut self, root: &QmlObject) {
+        for node in collect_subtree(root) {
+            let has_completed = node.data().handlers.contains_key("completed");
+            if has_completed {
+                self.state
+                    .borrow_mut()
+                    .queue_signal(node.node_id(), "completed", Vec::new());
+            }
+        }
+    }
+
+    fn install_pending_assignments(&mut self, node: &QmlObject) -> Result<()> {
+        let assignments = std::mem::take(&mut node.inner.borrow_mut().pending_assignments);
+        for assignment in assignments {
+            if let ValueExpr::Binding(source) = &assignment.value {
+                if source.trim().is_empty() {
+                    continue;
+                }
+                let mut data = node.inner.borrow_mut();
+                data.bindings.insert(
+                    assignment.name.clone(),
+                    crate::object::Binding {
+                        source: source.clone(),
+                        line: assignment.line,
+                        dependencies: Vec::new(),
+                        evaluating: false,
+                    },
+                );
+                drop(data);
+                self.state
+                    .borrow_mut()
+                    .mark_dirty(node.node_id(), assignment.name);
+            } else if let ValueExpr::Array(items) = &assignment.value {
+                if items
+                    .iter()
+                    .all(|item| matches!(item, ValueExpr::Binding(_)))
+                {
+                    let mut source = String::from("[");
+                    for (index, item) in items.iter().enumerate() {
+                        if index > 0 {
+                            source.push(',');
+                        }
+                        if let ValueExpr::Binding(item) = item {
+                            source.push_str(item);
+                        }
+                    }
+                    source.push(']');
+                    node.inner.borrow_mut().bindings.insert(
+                        assignment.name.clone(),
+                        crate::object::Binding {
+                            source,
+                            line: assignment.line,
+                            dependencies: Vec::new(),
+                            evaluating: false,
+                        },
+                    );
+                    self.state
+                        .borrow_mut()
+                        .mark_dirty(node.node_id(), assignment.name);
+                } else {
+                    let mut values = Vec::new();
+                    for item in items {
+                        match item {
+                            ValueExpr::Binding(source) => {
+                                let value = self.evaluate_expression(node, source, &[])?;
+                                values.push(value);
+                            }
+                            ValueExpr::Object(decl) => {
+                                let (component, extra) = {
+                                    let data = node.inner.borrow();
+                                    (data.component.clone(), data.extra_scope.clone())
+                                };
+                                let child =
+                                    self.create_object(decl, &component, extra, Some(node))?;
+                                self.initialize_generated(&child)?;
+                                values.push(Value::Object(child));
+                            }
+                            ValueExpr::Array(_) => {}
+                        }
+                    }
+                    node.inner.borrow_mut().properties.insert(
+                        assignment.name.clone(),
+                        PropertySlot::new(Value::List(values), PropertyKind::List),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn initialize_generated(&mut self, root: &QmlObject) -> Result<()> {
+        for node in collect_subtree(root) {
+            self.install_pending_assignments(&node)?;
+        }
+        Ok(())
+    }
+
+    fn rebuild_list_models(&mut self) {
+        let list_models: Vec<_> = self
+            .state
+            .borrow()
+            .nodes
+            .values()
+            .filter(|node| node.type_name() == "ListModel")
+            .cloned()
+            .collect();
+        for model_node in list_models {
+            let children = model_node.children();
+            let mut rows = Vec::new();
+            for child in children {
+                if child.type_name() != "ListElement" {
+                    continue;
+                }
+                let data = child.data();
+                let mut row = IndexMap::new();
+                for (name, slot) in &data.properties {
+                    row.insert(name.clone(), slot.value.clone());
+                }
+                rows.push(row);
+            }
+            let qml_model = model_node
+                .data()
+                .qml_model
+                .clone()
+                .expect("ListModel has model storage");
+            let count = rows.len();
+            qml_model.borrow_mut().rows = rows;
+            if let Err(error) = self.state.borrow_mut().set_property_value(
+                &model_node,
+                "count",
+                Value::Number(count as f64),
+                true,
+                true,
+            ) {
+                self.status_message = Some(error.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        let mut iterations = 0usize;
+        loop {
+            iterations += 1;
+            if iterations > 100_000 {
+                return Err(Error::runtime(
+                    "binding evaluation did not converge (possible binding loop)",
+                ));
+            }
+
+            let dirty = self.state.borrow_mut().pop_dirty();
+            if let Some((node, property)) = dirty {
+                self.evaluate_binding(node, &property)?;
+                continue;
+            }
+
+            let dynamic = self.state.borrow_mut().pop_dynamic();
+            if let Some(event) = dynamic {
+                self.handle_dynamic_event(event)?;
+                continue;
+            }
+
+            let signal = self.state.borrow_mut().pending_signals.pop_front();
+            if let Some(signal) = signal {
+                self.dispatch_signal(signal)?;
+                continue;
+            }
+
+            let refresh = {
+                let mut state = self.state.borrow_mut();
+                let refresh = state.repeaters_dirty;
+                state.repeaters_dirty = false;
+                refresh
+            };
+            if refresh {
+                self.refresh_views()?;
+                continue;
+            }
+
+            break;
+        }
+        Ok(())
+    }
+
+    fn evaluate_binding(&mut self, node_id: u64, property: &str) -> Result<()> {
+        let Some(node) = self.state.borrow().node(node_id) else {
+            return Ok(());
+        };
+        let binding = {
+            let mut data = node.inner.borrow_mut();
+            let Some(binding) = data.bindings.get_mut(property) else {
+                return Ok(());
+            };
+            if binding.evaluating {
+                return Ok(());
+            }
+            binding.evaluating = true;
+            binding.clone()
+        };
+
+        let target = (node_id, property.to_string());
+        {
+            let mut state = self.state.borrow_mut();
+            state.replace_dependencies(target.clone(), Vec::new());
+            state.tracking = Some(Tracking {
+                target: target.clone(),
+                dependencies: Vec::new(),
+            });
+        }
+
+        let result = self.evaluate_expression_inner(&node, &binding.source, &[]);
+        let dependencies = {
+            let mut state = self.state.borrow_mut();
+            state
+                .tracking
+                .take()
+                .map(|tracking| tracking.dependencies)
+                .unwrap_or_default()
+        };
+
+        {
+            let mut data = node.inner.borrow_mut();
+            if let Some(current) = data.bindings.get_mut(property) {
+                current.evaluating = false;
+            }
+        }
+
+        match result {
+            Ok(value) => {
+                if !value.is_undefined() {
+                    self.state
+                        .borrow_mut()
+                        .set_property_value(&node, property, value, true, true)?;
+                }
+                self.state
+                    .borrow_mut()
+                    .replace_dependencies(target, dependencies);
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!(
+                    "{}:{} binding '{property}' failed: {error}",
+                    node.source_label(),
+                    binding.line
+                );
+                self.status_message = Some(message.clone());
+                Err(Error::runtime(message))
+            }
+        }
+    }
+
+    fn handle_dynamic_event(&mut self, event: DynamicEvent) -> Result<()> {
+        match event {
+            DynamicEvent::StateChange(node) => self.apply_state_change(node),
+            DynamicEvent::Behavior(request) => self.start_behavior(request),
+        }
+    }
+
+    fn start_behavior(&mut self, request: PendingBehavior) -> Result<()> {
+        let Some(target) = self.state.borrow().node(request.node) else {
+            return Ok(());
+        };
+        let current = target.property(&request.property);
+        if current == request.value {
+            return Ok(());
+        }
+        let behavior = target.children().into_iter().find(|child| {
+            child.type_name() == "Behavior"
+                && child.property("property").as_str() == Some(request.property.as_str())
+                && child.property("enabled").as_bool().unwrap_or(true)
+        });
+        let animation = behavior.as_ref().and_then(first_animation_leaf);
+        let Some(animation) = animation else {
+            return self.write_behavior_value(&target, request);
+        };
+        let duration = animation
+            .property("duration")
+            .as_f64()
+            .unwrap_or(250.0)
+            .max(0.0);
+        let delay = animation.property("delay").as_f64().unwrap_or(0.0).max(0.0);
+        let easing = animation.property("easing").as_i64().unwrap_or(0) as i32;
+        if duration <= 0.0 || interpolate_animation_value(&current, &request.value, 0.0).is_none() {
+            return self.write_behavior_value(&target, request);
+        }
+        self.property_tweens.retain(|tween| {
+            tween.target.node_id() != request.node || tween.property != request.property
+        });
+        self.property_tweens.push(PropertyTween {
+            target,
+            property: request.property,
+            from: current,
+            to: request.value,
+            elapsed_ms: 0.0,
+            delay_ms: delay,
+            duration_ms: duration,
+            easing,
+            from_binding: request.from_binding,
+            restore_binding: None,
+        });
+        Ok(())
+    }
+
+    fn write_behavior_value(&mut self, target: &QmlObject, request: PendingBehavior) -> Result<()> {
+        self.state.borrow_mut().write_property_value(
+            target,
+            &request.property,
+            request.value,
+            request.from_binding,
+            true,
+        )
+    }
+
+    fn apply_state_change(&mut self, owner_id: u64) -> Result<()> {
+        let Some(owner) = self.state.borrow().node(owner_id) else {
+            return Ok(());
+        };
+        let new_name = owner.property("state").display_string();
+        let old_name = self
+            .active_states
+            .get(&owner_id)
+            .cloned()
+            .unwrap_or_default();
+        if new_name == old_name {
+            return Ok(());
+        }
+
+        let old_restores = self.state_restores.remove(&owner_id).unwrap_or_default();
+        let new_entries = find_state(&owner, &new_name)
+            .map(|state| self.collect_state_entries(&owner, &state))
+            .unwrap_or_default();
+        let old_map: HashMap<(u64, String), StateRestore> = old_restores
+            .into_iter()
+            .map(|restore| {
+                (
+                    (restore.target.node_id(), restore.property.clone()),
+                    restore,
+                )
+            })
+            .collect();
+        let transition = if self.state.borrow().suppress_animation {
+            None
+        } else {
+            find_transition(&owner, &old_name, &new_name)
+        };
+
+        // Remember what is currently displayed before reverting or applying anything.
+        let mut current: HashMap<(u64, String), Value> = HashMap::new();
+        for restore in old_map.values() {
+            current.insert(
+                (restore.target.node_id(), restore.property.clone()),
+                restore.target.property(&restore.property),
+            );
+        }
+        for (key, entry) in &new_entries {
+            current
+                .entry(key.clone())
+                .or_insert_with(|| entry.target.property(&entry.property));
+        }
+
+        // Bindings that must resume once a state no longer controls the property.
+        let mut bindings: HashMap<(u64, String), Option<Binding>> = HashMap::new();
+        for (key, restore) in &old_map {
+            bindings.insert(key.clone(), restore.binding.clone());
+        }
+        for (key, entry) in &new_entries {
+            bindings
+                .entry(key.clone())
+                .or_insert_with(|| entry.target.data().bindings.get(&entry.property).cloned());
+        }
+
+        let mut next_restores = Vec::new();
+        let mut final_values: IndexMap<(u64, String), (QmlObject, String, Value)> = IndexMap::new();
+        for (key, entry) in new_entries {
+            if entry.restore_entry_values {
+                let (value, binding) = if let Some(old) = old_map.get(&key) {
+                    (old.value.clone(), old.binding.clone())
+                } else {
+                    (
+                        current.get(&key).cloned().unwrap_or(entry.value.clone()),
+                        bindings.get(&key).cloned().flatten(),
+                    )
+                };
+                next_restores.push(StateRestore {
+                    target: entry.target.clone(),
+                    property: entry.property.clone(),
+                    value,
+                    binding,
+                });
+            }
+            final_values.insert(key, (entry.target, entry.property, entry.value));
+        }
+        let new_keys: HashSet<(u64, String)> = final_values.keys().cloned().collect();
+        for (key, restore) in &old_map {
+            if !new_keys.contains(key) {
+                final_values.insert(
+                    key.clone(),
+                    (
+                        restore.target.clone(),
+                        restore.property.clone(),
+                        restore.value.clone(),
+                    ),
+                );
+            }
+        }
+
+        for (key, (target, property, value)) in final_values {
+            let from = current
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| target.property(&property));
+            let resume_binding = if new_keys.contains(&key) {
+                None
+            } else {
+                bindings.get(&key).cloned().flatten()
+            };
+            self.property_tweens.retain(|tween| {
+                tween.target.node_id() != target.node_id() || tween.property != property
+            });
+            let configuration = transition
+                .as_ref()
+                .map(|transition| transition_animation(transition, target.node_id(), &property))
+                .unwrap_or(TransitionAnimation::None);
+            let animation = match configuration {
+                TransitionAnimation::Default => Some((250.0, 0.0, 0)),
+                TransitionAnimation::Animated {
+                    duration,
+                    delay,
+                    easing,
+                } => Some((duration, delay, easing)),
+                TransitionAnimation::None => None,
+            };
+            let animated = if let Some((duration, delay, easing)) = animation {
+                if duration > 0.0
+                    && from != value
+                    && interpolate_animation_value(&from, &value, 0.0).is_some()
+                {
+                    self.property_tweens.push(PropertyTween {
+                        target: target.clone(),
+                        property: property.clone(),
+                        from: from.clone(),
+                        to: value.clone(),
+                        elapsed_ms: 0.0,
+                        delay_ms: delay,
+                        duration_ms: duration,
+                        easing,
+                        from_binding: false,
+                        restore_binding: resume_binding.clone(),
+                    });
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !animated {
+                self.state
+                    .borrow_mut()
+                    .write_property_value(&target, &property, value, false, true)?;
+                if let Some(binding) = resume_binding {
+                    self.restore_binding(&target, &property, binding);
+                }
+            }
+        }
+
+        self.state_restores.insert(owner_id, next_restores);
+        self.active_states.insert(owner_id, new_name);
+        Ok(())
+    }
+
+    fn collect_state_entries(
+        &self,
+        owner: &QmlObject,
+        state: &QmlObject,
+    ) -> IndexMap<(u64, String), StateEntry> {
+        let mut entries = IndexMap::new();
+        for changes in state
+            .children()
+            .into_iter()
+            .filter(|child| child.type_name() == "PropertyChanges")
+        {
+            let target = changes
+                .property("target")
+                .as_object()
+                .cloned()
+                .unwrap_or_else(|| owner.clone());
+            let restore_entry_values = changes
+                .property("restoreEntryValues")
+                .as_bool()
+                .unwrap_or(true);
+            let data = changes.data();
+            for (name, slot) in &data.properties {
+                if is_property_change_reserved(name) || slot.value.is_undefined() {
+                    continue;
+                }
+                entries.insert(
+                    (target.node_id(), name.clone()),
+                    StateEntry {
+                        target: target.clone(),
+                        property: name.clone(),
+                        value: slot.value.clone(),
+                        restore_entry_values,
+                    },
+                );
+            }
+        }
+        entries
+    }
+
+    fn restore_binding(&mut self, target: &QmlObject, property: &str, binding: Binding) {
+        let node_id = target.node_id();
+        target
+            .inner
+            .borrow_mut()
+            .bindings
+            .insert(property.to_string(), binding);
+        self.state.borrow_mut().mark_dirty(node_id, property);
+    }
+
+    pub(crate) fn evaluate_expression(
+        &mut self,
+        node: &QmlObject,
+        source: &str,
+        extra_args: &[(String, Value)],
+    ) -> Result<Value> {
+        let previous = self.state.borrow_mut().tracking.take();
+        let result = self.evaluate_expression_inner(node, source, extra_args);
+        self.state.borrow_mut().tracking = previous;
+        result
+    }
+
+    fn evaluate_expression_inner(
+        &mut self,
+        node: &QmlObject,
+        source: &str,
+        extra_args: &[(String, Value)],
+    ) -> Result<Value> {
+        js::eval_expression(&mut self.context, &self.state, node, source, extra_args)
+    }
+
+    fn dispatch_signal(&mut self, call: SignalCall) -> Result<()> {
+        let Some(node) = self.state.borrow().node(call.node) else {
+            return Ok(());
+        };
+        let (handlers, declared_params) = {
+            let data = node.inner.borrow();
+            let handlers = data.handlers.get(&call.signal).cloned().unwrap_or_default();
+            let params = data
+                .declared_signals
+                .get(&signal_decl_name(&call.signal))
+                .cloned()
+                .or_else(|| data.declared_signals.get(&call.signal).cloned())
+                .unwrap_or_default();
+            (handlers, params)
+        };
+        for handler in handlers {
+            let parameters = if handler.parameters.is_empty() {
+                declared_params.clone()
+            } else {
+                handler.parameters.clone()
+            };
+            let mut args = Vec::new();
+            for (index, argument) in call.args.iter().enumerate() {
+                let name = parameters
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| format!("arg{index}"));
+                args.push((name, argument.clone()));
+            }
+            if call.signal.ends_with("Changed") && args.is_empty() {
+                if let Some(value) = call.args.first() {
+                    args.push(("value".to_string(), value.clone()));
+                }
+            }
+            let source = strip_block(&handler.source);
+            js::eval_handler(&mut self.context, &self.state, &node, &source, &args).map_err(
+                |error| {
+                    Error::runtime(format!(
+                        "{}:{} handler '{}' failed: {error}",
+                        node.source_label(),
+                        handler.line,
+                        handler.signal
+                    ))
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn refresh_views(&mut self) -> Result<()> {
+        let views: Vec<QmlObject> = self
+            .state
+            .borrow()
+            .nodes
+            .values()
+            .filter(|node| matches!(node.type_name().as_str(), "Repeater" | "ListView"))
+            .cloned()
+            .collect();
+
+        for view in views {
+            let is_list_view = view.type_name() == "ListView";
+            let old = view.data().generated_children.clone();
+            let old_count = old.len();
+            for child in &old {
+                self.state.borrow_mut().remove_subtree(child);
+            }
+            view.inner.borrow_mut().generated_children.clear();
+
+            let (model, delegate) = {
+                let data = view.data();
+                (
+                    data.property("model").cloned().unwrap_or(Value::Undefined),
+                    data.property("delegate")
+                        .cloned()
+                        .unwrap_or(Value::Undefined),
+                )
+            };
+            let rows = self.model_rows(&model);
+            let row_count = rows.len();
+            let Some(template) = self.component_from_value(&delegate) else {
+                if !rows.is_empty() {
+                    self.status_message = Some(format!(
+                        "{} {} has a model but no delegate",
+                        view.type_name(),
+                        view.id().unwrap_or_default()
+                    ));
+                }
+                self.set_view_count(&view, 0);
+                continue;
+            };
+
+            let parent = if is_list_view {
+                Some(view.clone())
+            } else {
+                view.parent()
+            };
+
+            let mut generated = Vec::new();
+            for (index, row) in rows.into_iter().enumerate() {
+                let mut values = IndexMap::new();
+                values.insert("index".to_string(), Value::Number(index as f64));
+                match &row {
+                    RowSource::Model(handle) => {
+                        for role in handle.role_names() {
+                            values.insert(role.clone(), handle.data(index, &role));
+                        }
+                        if !values.contains_key("modelData") {
+                            values.insert("modelData".to_string(), handle.row_value(index));
+                        }
+                    }
+                    RowSource::Value(value) => {
+                        values.insert("modelData".to_string(), value.clone());
+                    }
+                }
+                let extra = ExtraScope::new(values);
+                let component_instance = ComponentInstance::new(
+                    template.base_dir.clone(),
+                    None,
+                    template.parent_component.clone(),
+                );
+                let object = self.create_object(
+                    &template.decl,
+                    &component_instance,
+                    extra,
+                    parent.as_ref(),
+                )?;
+                self.initialize_generated(&object)?;
+                if !self.initializing_tree && index >= old_count {
+                    self.queue_completed(&object);
+                }
+                generated.push(object);
+            }
+
+            if !is_list_view {
+                if let Some(parent) = parent {
+                    let mut parent_data = parent.inner.borrow_mut();
+                    let repeater_position = parent_data
+                        .children
+                        .iter()
+                        .position(|child| child == &view)
+                        .map(|position| position + 1)
+                        .unwrap_or(parent_data.children.len());
+                    for child in &generated {
+                        parent_data.children.retain(|existing| existing != child);
+                    }
+                    for (offset, child) in generated.iter().enumerate() {
+                        parent_data
+                            .children
+                            .insert(repeater_position + offset, child.clone());
+                    }
+                }
+            }
+            view.inner.borrow_mut().generated_children = generated;
+            self.set_view_count(&view, row_count);
+            self.state.borrow_mut().bump_revision();
+        }
+        Ok(())
+    }
+
+    fn set_view_count(&mut self, view: &QmlObject, count: usize) {
+        let has_count = view.data().properties.contains_key("count");
+        if has_count {
+            let _ = self.state.borrow_mut().set_property_value(
+                view,
+                "count",
+                Value::Number(count as f64),
+                false,
+                true,
+            );
+        }
+        if view.type_name() == "ListView" {
+            let first_child = view.data().generated_children.first().cloned();
+            if let Some(first) = first_child {
+                let first_height = first.property("height").as_f64().unwrap_or(0.0);
+                let spacing = view.property("spacing").as_f64().unwrap_or(0.0);
+                let total = if count == 0 {
+                    0.0
+                } else {
+                    count as f64 * first_height + (count.saturating_sub(1)) as f64 * spacing
+                };
+                let _ = self.state.borrow_mut().set_property_value(
+                    view,
+                    "contentHeight",
+                    Value::Number(total),
+                    false,
+                    true,
+                );
+                let width = view.property("width").as_f64().unwrap_or(0.0);
+                let _ = self.state.borrow_mut().set_property_value(
+                    view,
+                    "contentWidth",
+                    Value::Number(width),
+                    false,
+                    true,
+                );
+            }
+        }
+    }
+
+    fn model_rows(&self, value: &Value) -> Vec<RowSource> {
+        if let Some(model) = model_from_value(value) {
+            return (0..model.row_count())
+                .map(|_| RowSource::Model(model.clone()))
+                .collect();
+        }
+        match value {
+            Value::Number(count) => (0..(*count as usize))
+                .map(|index| RowSource::Value(Value::Number(index as f64)))
+                .collect(),
+            Value::List(values) => values.iter().cloned().map(RowSource::Value).collect(),
+            Value::String(value) => value
+                .chars()
+                .map(|ch| RowSource::Value(Value::String(ch.to_string())))
+                .collect(),
+            Value::Null | Value::Undefined => Vec::new(),
+            other => vec![RowSource::Value(other.clone())],
+        }
+    }
+
+    fn component_from_value(&self, value: &Value) -> Option<Component> {
+        match value {
+            Value::Component(component) => Some(component.clone()),
+            Value::Object(object) => object.data().component_template.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn get_property(&self, object: &QmlObject, name: &str) -> Value {
+        object.property(name)
+    }
+
+    pub fn set_property(
+        &mut self,
+        object: &QmlObject,
+        name: &str,
+        value: impl Into<Value>,
+    ) -> Result<()> {
+        self.state
+            .borrow_mut()
+            .set_property_value(object, name, value.into(), false, true)?;
+        self.flush()
+    }
+
+    pub fn invoke(&mut self, object: &QmlObject, method: &str, args: &[Value]) -> Result<Value> {
+        let function = object
+            .data()
+            .functions
+            .get(method)
+            .cloned()
+            .ok_or_else(|| Error::runtime(format!("unknown method '{method}'")))?;
+        let args: Vec<_> = function
+            .parameters
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                (
+                    name.clone(),
+                    args.get(index).cloned().unwrap_or(Value::Undefined),
+                )
+            })
+            .collect();
+        js::eval_handler(
+            &mut self.context,
+            &self.state,
+            object,
+            &strip_block(&function.body),
+            &args,
+        )
+        .map_err(|error| Error::runtime(format!("method '{method}' failed: {error}")))
+    }
+
+    pub fn emit_signal(
+        &mut self,
+        object: &QmlObject,
+        signal: &str,
+        args: Vec<Value>,
+    ) -> Result<()> {
+        self.state
+            .borrow_mut()
+            .queue_signal(object.node_id(), signal, args);
+        self.flush()
+    }
+
+    fn advance_animations(&mut self, delta_ms: f64) -> Result<bool> {
+        let nodes: Vec<QmlObject> = self
+            .state
+            .borrow()
+            .nodes
+            .values()
+            .filter(|node| builtins::is_animation_type(&node.type_name()))
+            .cloned()
+            .collect();
+        let mut changed = false;
+
+        for node in &nodes {
+            if node.type_name() != "FrameAnimation" {
+                continue;
+            }
+            let id = node.node_id();
+            let running = node.property("running").as_bool().unwrap_or(false);
+            if !running {
+                self.frame_counters.remove(&id);
+                continue;
+            }
+            let (elapsed, frames) = self.frame_counters.entry(id).or_insert((0.0, 0));
+            *elapsed += delta_ms;
+            *frames += 1;
+            if *elapsed >= 1000.0 {
+                let fps = *frames as f64 * 1000.0 / *elapsed;
+                *elapsed = 0.0;
+                *frames = 0;
+                let _ = self.state.borrow_mut().set_property_value(
+                    node,
+                    "fps",
+                    Value::Number(fps),
+                    false,
+                    true,
+                );
+                changed = true;
+            }
+            let has_handler = node.data().handlers.contains_key("triggered");
+            if has_handler {
+                self.state
+                    .borrow_mut()
+                    .queue_signal(id, "triggered", Vec::new());
+                changed = true;
+            }
+        }
+
+        for node in &nodes {
+            if !builtins::is_animation_type(&node.type_name())
+                || node.type_name() == "FrameAnimation"
+            {
+                continue;
+            }
+            if node
+                .parent()
+                .is_some_and(|parent| builtins::is_animation_group(&parent.type_name()))
+            {
+                continue;
+            }
+            let running = node.property("running").as_bool().unwrap_or(false);
+            if !running {
+                self.animation_states.remove(&node.node_id());
+                continue;
+            }
+            if node.property("paused").as_bool().unwrap_or(false) {
+                continue;
+            }
+            changed |= self.advance_animation_node(node, delta_ms)?;
+        }
+        Ok(changed)
+    }
+
+    fn advance_animation_node(&mut self, node: &QmlObject, delta_ms: f64) -> Result<bool> {
+        let id = node.node_id();
+        let is_group = builtins::is_animation_group(&node.type_name());
+        let total = if is_group {
+            animation_total_duration(node)
+        } else {
+            animation_leaf_duration(node)
+        };
+        let loops = node.property("loops").as_i64().unwrap_or(1);
+        let mut state = self.animation_states.remove(&id).unwrap_or_default();
+        state.started = true;
+        state.elapsed_ms += delta_ms;
+        let mut changed = false;
+
+        if total <= 0.0 {
+            if is_group {
+                let _ = self.apply_group_at(node, 0.0)?;
+            } else {
+                let _ = self.apply_leaf_at(node, 0.0)?;
+            }
+            let _ = self.state.borrow_mut().set_property_value(
+                node,
+                "running",
+                Value::Bool(false),
+                false,
+                true,
+            );
+            return Ok(true);
+        }
+
+        let cycle = (state.elapsed_ms / total).floor() as u64;
+        if cycle != state.cycle {
+            state.cycle = cycle;
+            self.clear_animation_captures(node);
+        }
+        let finite_loops = loops.max(1) as u64;
+        if loops >= 0 && cycle >= finite_loops {
+            if is_group {
+                let _ = self.apply_group_at(node, total)?;
+            } else {
+                let _ = self.apply_leaf_at(node, total)?;
+            }
+            let _ = self.state.borrow_mut().set_property_value(
+                node,
+                "running",
+                Value::Bool(false),
+                false,
+                true,
+            );
+            return Ok(true);
+        }
+
+        let local = state.elapsed_ms - cycle as f64 * total;
+        changed |= if is_group {
+            self.apply_group_at(node, local)?
+        } else {
+            self.apply_leaf_at(node, local)?
+        };
+        self.animation_states.insert(id, state);
+        Ok(changed)
+    }
+
+    fn apply_group_at(&mut self, group: &QmlObject, local_ms: f64) -> Result<bool> {
+        let sequential = group.type_name() == "SequentialAnimation";
+        let children: Vec<QmlObject> = group
+            .children()
+            .into_iter()
+            .filter(|child| builtins::is_animation_type(&child.type_name()))
+            .collect();
+        let mut changed = false;
+        let mut offset = 0.0;
+        for child in children {
+            let total = animation_total_duration(&child);
+            if sequential {
+                if local_ms >= offset {
+                    changed |= self.apply_animation_at(&child, (local_ms - offset).min(total))?;
+                }
+                offset += total;
+            } else {
+                changed |= self.apply_animation_at(&child, local_ms.min(total))?;
+            }
+        }
+        Ok(changed)
+    }
+
+    fn apply_animation_at(&mut self, node: &QmlObject, local_ms: f64) -> Result<bool> {
+        if builtins::is_animation_group(&node.type_name()) {
+            self.apply_group_at(node, local_ms)
+        } else {
+            self.apply_leaf_at(node, local_ms)
+        }
+    }
+
+    fn apply_leaf_at(&mut self, node: &QmlObject, local_ms: f64) -> Result<bool> {
+        let Some(target) = node
+            .property("target")
+            .as_object()
+            .cloned()
+            .or_else(|| node.parent())
+        else {
+            return Ok(false);
+        };
+        let property = node.property("property").display_string();
+        if property.is_empty() {
+            return Ok(false);
+        }
+        let duration = node.property("duration").as_f64().unwrap_or(250.0).max(0.0);
+        let delay = node.property("delay").as_f64().unwrap_or(0.0).max(0.0);
+        let mut progress = if duration <= 0.0 {
+            if local_ms >= delay {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            ((local_ms - delay) / duration).clamp(0.0, 1.0)
+        };
+        progress = apply_easing(
+            node.property("easing").as_i64().unwrap_or(0) as i32,
+            progress,
+        );
+
+        let current = target.property(&property);
+        let from = node.property("from");
+        let from = if !from.is_undefined() {
+            from
+        } else {
+            self.animation_from
+                .entry((node.node_id(), property.clone()))
+                .or_insert_with(|| current.clone())
+                .clone()
+        };
+        let to = node.property("to");
+        let to = if to.is_undefined() { current } else { to };
+        let Some(value) = interpolate_animation_value(&from, &to, progress) else {
+            return Ok(false);
+        };
+        self.state
+            .borrow_mut()
+            .write_property_value(&target, &property, value, false, true)?;
+        Ok(true)
+    }
+
+    fn clear_animation_captures(&mut self, node: &QmlObject) {
+        let id = node.node_id();
+        self.animation_from.retain(|(node_id, _), _| *node_id != id);
+        self.animation_states.remove(&id);
+        for child in node.children() {
+            self.clear_animation_captures(&child);
+        }
+    }
+
+    fn advance_tweens(&mut self, delta_ms: f64) -> Result<bool> {
+        if self.property_tweens.is_empty() {
+            return Ok(false);
+        }
+        let mut remaining = Vec::with_capacity(self.property_tweens.len());
+        let mut changed = false;
+        for mut tween in std::mem::take(&mut self.property_tweens) {
+            tween.elapsed_ms += delta_ms;
+            let local = (tween.elapsed_ms - tween.delay_ms).max(0.0);
+            let progress = if tween.duration_ms <= 0.0 {
+                1.0
+            } else {
+                (local / tween.duration_ms).clamp(0.0, 1.0)
+            };
+            let value = interpolate_animation_value(
+                &tween.from,
+                &tween.to,
+                apply_easing(tween.easing, progress),
+            );
+            if let Some(value) =
+                value.filter(|value| *value != tween.target.property(&tween.property))
+            {
+                self.state.borrow_mut().write_property_value(
+                    &tween.target,
+                    &tween.property,
+                    value,
+                    tween.from_binding,
+                    true,
+                )?;
+                changed = true;
+            }
+            if local >= tween.duration_ms {
+                if tween.to != tween.target.property(&tween.property) {
+                    self.state.borrow_mut().write_property_value(
+                        &tween.target,
+                        &tween.property,
+                        tween.to.clone(),
+                        tween.from_binding,
+                        true,
+                    )?;
+                    changed = true;
+                }
+                if let Some(binding) = tween.restore_binding.take() {
+                    self.restore_binding(&tween.target, &tween.property, binding);
+                }
+            } else {
+                remaining.push(tween);
+            }
+        }
+        self.property_tweens = remaining;
+        Ok(changed)
+    }
+
+    pub fn advance(&mut self, delta: Duration) -> Result<bool> {
+        let delta_ms = delta.as_secs_f64() * 1000.0;
+        let mut fired = self.advance_animations(delta_ms)?;
+        fired |= self.advance_tweens(delta_ms)?;
+        let timers: Vec<QmlObject> = self
+            .state
+            .borrow()
+            .nodes
+            .values()
+            .filter(|node| node.type_name() == "Timer")
+            .cloned()
+            .collect();
+        for timer in timers {
+            let running = timer.property("running").as_bool().unwrap_or(false);
+            let id = timer.node_id();
+            if !running {
+                self.timer_elapsed.insert(id, 0.0);
+                self.timer_started.insert(id, false);
+                continue;
+            }
+            let interval = timer
+                .property("interval")
+                .as_f64()
+                .unwrap_or(1000.0)
+                .max(1.0);
+            let repeat = timer.property("repeat").as_bool().unwrap_or(false);
+            let triggered_on_start = timer
+                .property("triggeredOnStart")
+                .as_bool()
+                .unwrap_or(false);
+            let started = self.timer_started.entry(id).or_insert(false);
+            if !*started {
+                *started = true;
+                if triggered_on_start {
+                    self.state
+                        .borrow_mut()
+                        .queue_signal(id, "triggered", Vec::new());
+                    fired = true;
+                }
+            }
+            let elapsed = self.timer_elapsed.entry(id).or_insert(0.0);
+            *elapsed += delta_ms;
+            while *elapsed >= interval {
+                *elapsed -= interval;
+                self.state
+                    .borrow_mut()
+                    .queue_signal(id, "triggered", Vec::new());
+                fired = true;
+                if !repeat {
+                    let _ = self.state.borrow_mut().set_property_value(
+                        &timer,
+                        "running",
+                        Value::Bool(false),
+                        false,
+                        true,
+                    );
+                    *elapsed = 0.0;
+                    break;
+                }
+            }
+        }
+        if fired {
+            self.flush()?;
+        }
+        Ok(fired)
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn pointer_pressed(&mut self, x: f32, y: f32) -> Result<bool> {
+        use crate::scene::InputKind;
+        let hit = self.scene().hit_test(x, y).cloned();
+        let Some(area) = hit else {
+            self.clear_focus()?;
+            return Ok(false);
+        };
+        match area.kind {
+            InputKind::MouseArea => {
+                self.clear_focus()?;
+                let Some(node) = self.state.borrow().node(area.node_id) else {
+                    return Ok(false);
+                };
+                self.pointer_target = Some(area.node_id);
+                self.state.borrow_mut().set_property_value(
+                    &node,
+                    "pressed",
+                    Value::Bool(true),
+                    false,
+                    true,
+                )?;
+                self.state
+                    .borrow_mut()
+                    .queue_signal(area.node_id, "pressed", Vec::new());
+                self.flush()?;
+                Ok(true)
+            }
+            InputKind::TextInput => {
+                self.focus_node(area.node_id)?;
+                Ok(true)
+            }
+            InputKind::ListView => Ok(false),
+        }
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn pointer_released(&mut self, x: f32, y: f32) -> Result<bool> {
+        let Some(target) = self.pointer_target.take() else {
+            return Ok(false);
+        };
+        let Some(node) = self.state.borrow().node(target) else {
+            return Ok(false);
+        };
+        self.state.borrow_mut().set_property_value(
+            &node,
+            "pressed",
+            Value::Bool(false),
+            false,
+            true,
+        )?;
+        self.state
+            .borrow_mut()
+            .queue_signal(target, "released", Vec::new());
+        let inside = self.scene().input_areas.iter().any(|area| {
+            if area.node_id != target {
+                return false;
+            }
+            let (local_x, local_y) = area.transform.inverse().apply(x, y);
+            area.bounds.contains(local_x, local_y)
+                && area.clip.map(|clip| clip.contains(x, y)).unwrap_or(true)
+        });
+        if inside {
+            self.state
+                .borrow_mut()
+                .queue_signal(target, "clicked", Vec::new());
+        }
+        self.flush()?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn pointer_moved(&mut self, x: f32, y: f32) -> Result<bool> {
+        use crate::scene::InputKind;
+        let scene = self.scene();
+        let mut updates = Vec::new();
+        let mut seen = HashSet::new();
+        for area in &scene.input_areas {
+            if area.kind != InputKind::MouseArea || !seen.insert(area.node_id) {
+                continue;
+            }
+            let (local_x, local_y) = area.transform.inverse().apply(x, y);
+            let inside = area.bounds.contains(local_x, local_y)
+                && area.clip.map(|clip| clip.contains(x, y)).unwrap_or(true);
+            updates.push((area.node_id, inside));
+        }
+        let mut changed = false;
+        for (id, inside) in updates {
+            let Some(node) = self.state.borrow().node(id) else {
+                continue;
+            };
+            if node.property("containsMouse").as_bool() != Some(inside) {
+                self.state.borrow_mut().set_property_value(
+                    &node,
+                    "containsMouse",
+                    Value::Bool(inside),
+                    false,
+                    true,
+                )?;
+                changed = true;
+            }
+        }
+        if changed {
+            self.flush()?;
+        }
+        Ok(changed)
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn pointer_wheel(&mut self, x: f32, y: f32, delta: f32) -> Result<bool> {
+        use crate::scene::InputKind;
+        let Some(area) = self.scene().input_at(x, y, InputKind::ListView).cloned() else {
+            return Ok(false);
+        };
+        let Some(node) = self.state.borrow().node(area.node_id) else {
+            return Ok(false);
+        };
+        let content_y = node.property("contentY").as_f64().unwrap_or(0.0);
+        let content_height = node.property("contentHeight").as_f64().unwrap_or(0.0);
+        let height = node.property("height").as_f64().unwrap_or(0.0);
+        let next = (content_y - delta as f64 * 48.0).clamp(0.0, (content_height - height).max(0.0));
+        if (next - content_y).abs() < f64::EPSILON {
+            return Ok(false);
+        }
+        self.state.borrow_mut().set_property_value(
+            &node,
+            "contentY",
+            Value::Number(next),
+            false,
+            true,
+        )?;
+        self.flush()?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn focus_node(&mut self, node_id: u64) -> Result<()> {
+        if let Some(previous) = self.keyboard_focus {
+            let previous_node = self.state.borrow().node(previous);
+            if let Some(node) = previous_node {
+                if node.data().properties.contains_key("activeFocus") {
+                    self.state.borrow_mut().set_property_value(
+                        &node,
+                        "activeFocus",
+                        Value::Bool(false),
+                        false,
+                        false,
+                    )?;
+                }
+            }
+        }
+        self.keyboard_focus = Some(node_id);
+        let focused_node = self.state.borrow().node(node_id);
+        if let Some(node) = focused_node {
+            if node.data().properties.contains_key("activeFocus") {
+                self.state.borrow_mut().set_property_value(
+                    &node,
+                    "activeFocus",
+                    Value::Bool(true),
+                    false,
+                    true,
+                )?;
+            }
+        }
+        self.flush()
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn clear_focus(&mut self) -> Result<()> {
+        let Some(node_id) = self.keyboard_focus.take() else {
+            return Ok(());
+        };
+        let focused_node = self.state.borrow().node(node_id);
+        if let Some(node) = focused_node {
+            if node.data().properties.contains_key("activeFocus") {
+                self.state.borrow_mut().set_property_value(
+                    &node,
+                    "activeFocus",
+                    Value::Bool(false),
+                    false,
+                    true,
+                )?;
+            }
+        }
+        self.flush()
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn insert_text(&mut self, text: &str) -> Result<bool> {
+        let Some(node_id) = self.keyboard_focus else {
+            return Ok(false);
+        };
+        let Some(node) = self.state.borrow().node(node_id) else {
+            return Ok(false);
+        };
+        if node.type_name() != "TextInput" && node.type_name() != "TextEdit" {
+            return Ok(false);
+        }
+        let mut value = node.property("text").display_string();
+        let read_only = node.property("readOnly").as_bool().unwrap_or(false);
+        if read_only {
+            return Ok(false);
+        }
+        let cursor = node
+            .property("cursorPosition")
+            .as_i64()
+            .unwrap_or(value.chars().count() as i64)
+            .clamp(0, value.chars().count() as i64) as usize;
+        let byte_index = value
+            .char_indices()
+            .nth(cursor)
+            .map(|(index, _)| index)
+            .unwrap_or(value.len());
+        value.insert_str(byte_index, text);
+        let new_cursor = cursor + text.chars().count();
+        self.state.borrow_mut().set_property_value(
+            &node,
+            "text",
+            Value::String(value),
+            false,
+            true,
+        )?;
+        self.state.borrow_mut().set_property_value(
+            &node,
+            "cursorPosition",
+            Value::Number(new_cursor as f64),
+            false,
+            true,
+        )?;
+        self.flush()?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn handle_key(&mut self, key: &str) -> Result<bool> {
+        let Some(node_id) = self.keyboard_focus else {
+            return Ok(false);
+        };
+        let Some(node) = self.state.borrow().node(node_id) else {
+            return Ok(false);
+        };
+        if key == "Escape" {
+            self.clear_focus()?;
+            return Ok(true);
+        }
+        let mut text = node.property("text").display_string();
+        let mut cursor = node
+            .property("cursorPosition")
+            .as_i64()
+            .unwrap_or(text.chars().count() as i64)
+            .clamp(0, text.chars().count() as i64) as usize;
+        let mut changed = false;
+        match key {
+            "Backspace" if cursor > 0 => {
+                let start = text
+                    .char_indices()
+                    .nth(cursor - 1)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let end = text
+                    .char_indices()
+                    .nth(cursor)
+                    .map(|(i, _)| i)
+                    .unwrap_or(text.len());
+                text.replace_range(start..end, "");
+                cursor -= 1;
+                changed = true;
+            }
+            "Delete" if cursor < text.chars().count() => {
+                let start = text
+                    .char_indices()
+                    .nth(cursor)
+                    .map(|(i, _)| i)
+                    .unwrap_or(text.len());
+                let end = text
+                    .char_indices()
+                    .nth(cursor + 1)
+                    .map(|(i, _)| i)
+                    .unwrap_or(text.len());
+                text.replace_range(start..end, "");
+                changed = true;
+            }
+            "Left" if cursor > 0 => {
+                cursor -= 1;
+                changed = true;
+            }
+            "Right" if cursor < text.chars().count() => {
+                cursor += 1;
+                changed = true;
+            }
+            "Return" | "Enter" if node.type_name() == "TextEdit" => {
+                let index = text
+                    .char_indices()
+                    .nth(cursor)
+                    .map(|(i, _)| i)
+                    .unwrap_or(text.len());
+                text.insert(index, '\n');
+                cursor += 1;
+                changed = true;
+            }
+            "Return" | "Enter" => {
+                self.state
+                    .borrow_mut()
+                    .queue_signal(node_id, "accepted", Vec::new());
+                self.flush()?;
+                return Ok(true);
+            }
+            _ => {}
+        }
+        if changed {
+            self.state.borrow_mut().set_property_value(
+                &node,
+                "text",
+                Value::String(text),
+                false,
+                true,
+            )?;
+            self.state.borrow_mut().set_property_value(
+                &node,
+                "cursorPosition",
+                Value::Number(cursor as f64),
+                false,
+                true,
+            )?;
+            self.flush()?;
+        }
+        Ok(changed)
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn has_running_timers(&self) -> bool {
+        if !self.property_tweens.is_empty() {
+            return true;
+        }
+        self.state.borrow().nodes.values().any(|node| {
+            let type_name = node.type_name();
+            (type_name == "Timer" && node.property("running").as_bool().unwrap_or(false))
+                || (builtins::is_animation_type(&type_name)
+                    && node.property("running").as_bool().unwrap_or(false))
+                || (type_name == "ShaderEffect"
+                    && node.property("live").as_bool().unwrap_or(true)
+                    && !node.property("fragmentShader").display_string().is_empty())
+        })
+    }
+
+    pub fn window_properties(&self) -> WindowProperties {
+        let root = self.root.clone();
+        let mut properties = WindowProperties::default();
+        if let Some(root) = root {
+            properties.title = root
+                .property("title")
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| "qmlrs".to_string());
+            properties.width = root.property("width").as_f64().unwrap_or(640.0).max(1.0) as u32;
+            properties.height = root.property("height").as_f64().unwrap_or(480.0).max(1.0) as u32;
+            properties.color = match root.property("color") {
+                Value::Color(color) => color,
+                _ => Color::WHITE,
+            };
+        }
+        properties
+    }
+
+    #[cfg(feature = "renderer")]
+    pub(crate) fn root_visual_size(&self) -> (f64, f64) {
+        self.root
+            .as_ref()
+            .map(|root| {
+                (
+                    root.property("width").as_f64().unwrap_or(640.0),
+                    root.property("height").as_f64().unwrap_or(480.0),
+                )
+            })
+            .unwrap_or((640.0, 480.0))
+    }
+
+    #[cfg(feature = "window")]
+    pub fn run(self) -> Result<()> {
+        self.run_with_options(crate::window::RunOptions::default())
+    }
+
+    #[cfg(feature = "window")]
+    pub fn run_with_options(self, options: crate::window::RunOptions) -> Result<()> {
+        crate::window::run(self, options)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WindowProperties {
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub color: Color,
+}
+
+enum RowSource {
+    Model(ModelHandle),
+    Value(Value),
+}
+
+fn find_state(owner: &QmlObject, name: &str) -> Option<QmlObject> {
+    if name.is_empty() {
+        return None;
+    }
+    let Value::List(items) = owner.property("states") else {
+        return None;
+    };
+    items.into_iter().find_map(|item| {
+        let state = item.as_object()?;
+        (state.type_name() == "State" && state.property("name").as_str().unwrap_or("") == name)
+            .then(|| state.clone())
+    })
+}
+
+fn find_transition(owner: &QmlObject, from: &str, to: &str) -> Option<QmlObject> {
+    let Value::List(items) = owner.property("transitions") else {
+        return None;
+    };
+    items.into_iter().find_map(|item| {
+        let transition = item.as_object()?;
+        if transition.type_name() != "Transition"
+            || !transition.property("enabled").as_bool().unwrap_or(true)
+        {
+            return None;
+        }
+        let from_matches = transition_matches(&transition.property("from").display_string(), from);
+        let to_matches = transition_matches(&transition.property("to").display_string(), to);
+        (from_matches && to_matches).then(|| transition.clone())
+    })
+}
+
+fn transition_matches(pattern: &str, value: &str) -> bool {
+    if pattern.trim().is_empty() {
+        return value.is_empty();
+    }
+    pattern
+        .split(',')
+        .map(str::trim)
+        .any(|part| part == "*" || part == value)
+}
+
+fn is_property_change_reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "target" | "restoreEntryValues" | "explicit" | "isExplicit"
+    )
+}
+
+fn collect_animation_leaves(node: &QmlObject, offset_ms: f64, leaves: &mut Vec<(QmlObject, f64)>) {
+    let sequential = node.type_name() == "SequentialAnimation";
+    let mut cursor = 0.0;
+    for child in node
+        .children()
+        .into_iter()
+        .filter(|child| builtins::is_animation_type(&child.type_name()))
+    {
+        let child_offset = offset_ms + cursor;
+        if builtins::is_animation_group(&child.type_name()) {
+            let group_delay = child.property("delay").as_f64().unwrap_or(0.0).max(0.0);
+            collect_animation_leaves(&child, child_offset + group_delay, leaves);
+        } else {
+            leaves.push((child.clone(), child_offset));
+        }
+        if sequential {
+            cursor += animation_total_duration(&child);
+        }
+    }
+}
+
+fn first_animation_leaf(node: &QmlObject) -> Option<QmlObject> {
+    let mut leaves = Vec::new();
+    collect_animation_leaves(node, 0.0, &mut leaves);
+    leaves.into_iter().next().map(|(leaf, _)| leaf)
+}
+
+fn animation_matches_property(animation: &QmlObject, property: &str) -> bool {
+    let single = animation.property("property").display_string();
+    if !single.is_empty() {
+        return single == property;
+    }
+    let multiple = animation.property("properties").display_string();
+    if !multiple.is_empty() {
+        return multiple
+            .split(',')
+            .map(str::trim)
+            .any(|name| name == "*" || name == property);
+    }
+    true
+}
+
+fn transition_animation(
+    transition: &QmlObject,
+    target_id: u64,
+    property: &str,
+) -> TransitionAnimation {
+    let mut leaves = Vec::new();
+    collect_animation_leaves(transition, 0.0, &mut leaves);
+    if leaves.is_empty() {
+        return TransitionAnimation::Default;
+    }
+    for (animation, offset_ms) in leaves {
+        if let Some(explicit) = animation.property("target").as_object() {
+            if explicit.node_id() != target_id {
+                continue;
+            }
+        }
+        if animation_matches_property(&animation, property) {
+            return TransitionAnimation::Animated {
+                duration: animation
+                    .property("duration")
+                    .as_f64()
+                    .unwrap_or(250.0)
+                    .max(0.0),
+                delay: offset_ms + animation.property("delay").as_f64().unwrap_or(0.0).max(0.0),
+                easing: animation.property("easing").as_i64().unwrap_or(0) as i32,
+            };
+        }
+    }
+    TransitionAnimation::None
+}
+
+fn animation_leaf_duration(node: &QmlObject) -> f64 {
+    let delay = node.property("delay").as_f64().unwrap_or(0.0).max(0.0);
+    let duration = node.property("duration").as_f64().unwrap_or(250.0).max(0.0);
+    delay + duration
+}
+
+fn animation_total_duration(node: &QmlObject) -> f64 {
+    if !builtins::is_animation_group(&node.type_name()) {
+        return animation_leaf_duration(node);
+    }
+    let sequential = node.type_name() == "SequentialAnimation";
+    let mut total = 0.0;
+    for child in node
+        .children()
+        .into_iter()
+        .filter(|child| builtins::is_animation_type(&child.type_name()))
+    {
+        let duration = animation_total_duration(&child);
+        if sequential {
+            total += duration;
+        } else {
+            total = total.max(duration);
+        }
+    }
+    total
+}
+
+fn apply_easing(kind: i32, value: f64) -> f64 {
+    let t = value.clamp(0.0, 1.0);
+    match kind {
+        1 => t * t,
+        2 => t * (2.0 - t),
+        3 => {
+            if t < 0.5 {
+                2.0 * t * t
+            } else {
+                -1.0 + (4.0 - 2.0 * t) * t
+            }
+        }
+        4 => t * t * t,
+        5 => 1.0 - (1.0 - t).powi(3),
+        6 => {
+            if t < 0.5 {
+                4.0 * t * t * t
+            } else {
+                1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+            }
+        }
+        7 => t.powi(4),
+        8 => 1.0 - (1.0 - t).powi(4),
+        9 => {
+            if t < 0.5 {
+                8.0 * t.powi(4)
+            } else {
+                1.0 - (-2.0 * t + 2.0).powi(4) / 2.0
+            }
+        }
+        10 => {
+            let c1 = 1.70158;
+            let c3 = c1 + 1.0;
+            1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+        }
+        11 => {
+            let c1 = 1.70158;
+            let c3 = c1 + 1.0;
+            c3 * t * t * t - c1 * t * t
+        }
+        12 => {
+            let c1 = 1.70158;
+            let c2 = c1 * 1.525;
+            if t < 0.5 {
+                ((2.0 * t).powi(2) * ((c2 + 1.0) * 2.0 * t - c2)) / 2.0
+            } else {
+                ((2.0 * t - 2.0).powi(2) * ((c2 + 1.0) * (t * 2.0 - 2.0) + c2) + 2.0) / 2.0
+            }
+        }
+        13 => 1.0 - (t * std::f64::consts::FRAC_PI_2).cos(),
+        14 => (t * std::f64::consts::FRAC_PI_2).sin(),
+        15 => -(std::f64::consts::PI * t).cos() / 2.0 + 0.5,
+        _ => t,
+    }
+}
+
+fn animation_color(value: &Value) -> Option<Color> {
+    match value {
+        Value::Color(color) => Some(*color),
+        Value::String(value) => Color::parse(value),
+        _ => None,
+    }
+}
+
+fn interpolate_animation_value(from: &Value, to: &Value, progress: f64) -> Option<Value> {
+    if let (Some(from), Some(to)) = (from.as_f64(), to.as_f64()) {
+        return Some(Value::Number(from + (to - from) * progress));
+    }
+    if let (Some(from), Some(to)) = (animation_color(from), animation_color(to)) {
+        let t = progress.clamp(0.0, 1.0) as f32;
+        return Some(Value::Color(Color::rgba(
+            from.r + (to.r - from.r) * t,
+            from.g + (to.g - from.g) * t,
+            from.b + (to.b - from.b) * t,
+            from.a + (to.a - from.a) * t,
+        )));
+    }
+    if let (Some(from), Some(to)) = (from.as_bool(), to.as_bool()) {
+        return Some(Value::Bool(if progress >= 1.0 { to } else { from }));
+    }
+    Some(if progress >= 1.0 {
+        to.clone()
+    } else {
+        from.clone()
+    })
+}
+
+fn collect_subtree(root: &QmlObject) -> Vec<QmlObject> {
+    fn visit(node: &QmlObject, result: &mut Vec<QmlObject>) {
+        result.push(node.clone());
+        for child in node.children() {
+            visit(&child, result);
+        }
+    }
+    let mut result = Vec::new();
+    visit(root, &mut result);
+    result
+}
+
+fn is_js_script_import(import: &parser::Import) -> bool {
+    import.is_file && import.uri.ends_with(".js")
+}
+
+fn handler_signal_name(name: &str) -> Option<String> {
+    if name == "Component.onCompleted" {
+        return Some("completed".to_string());
+    }
+    if name == "Component.onDestruction" {
+        return Some("destruction".to_string());
+    }
+    let rest = name.strip_prefix("on")?;
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_uppercase() {
+        return None;
+    }
+    let mut signal = String::new();
+    signal.extend(first.to_lowercase());
+    signal.push_str(chars.as_str());
+    Some(signal)
+}
+
+fn signal_decl_name(signal: &str) -> String {
+    let mut chars = signal.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn signal_name(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn is_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    matches!(chars.next(), Some(c) if c == '_' || c == '$' || c.is_alphabetic())
+        && chars.all(|c| c == '_' || c == '$' || c.is_alphanumeric())
+}
+
+fn parse_simple_literal(source: &str) -> Option<Value> {
+    let source = source.trim();
+    if source == "true" {
+        Some(Value::Bool(true))
+    } else if source == "false" {
+        Some(Value::Bool(false))
+    } else if source == "null" {
+        Some(Value::Null)
+    } else if source == "undefined" {
+        Some(Value::Undefined)
+    } else if (source.starts_with('"') && source.ends_with('"')
+        || source.starts_with('\'') && source.ends_with('\''))
+        && source.len() >= 2
+    {
+        Some(Value::String(source[1..source.len() - 1].to_string()))
+    } else {
+        source.parse::<f64>().ok().map(Value::Number)
+    }
+}
+
+fn strip_block(source: &str) -> String {
+    let trimmed = source.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}

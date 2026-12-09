@@ -1,0 +1,401 @@
+use indexmap::IndexMap;
+
+use crate::object::PropertySlot;
+use crate::parser::PropertyKind;
+use crate::value::{Color, Value};
+
+pub(crate) fn is_builtin(type_name: &str) -> bool {
+    matches!(
+        type_name,
+        "Item"
+            | "Rectangle"
+            | "Text"
+            | "Image"
+            | "MouseArea"
+            | "Row"
+            | "Column"
+            | "Grid"
+            | "Repeater"
+            | "ListView"
+            | "TextInput"
+            | "TextEdit"
+            | "Timer"
+            | "Window"
+            | "ApplicationWindow"
+            | "QtObject"
+            | "Component"
+            | "Connections"
+            | "ListModel"
+            | "ListElement"
+            | "ObjectModel"
+            | "DelegateModel"
+            | "Binding"
+            | "Gradient"
+            | "GradientStop"
+            | "FocusScope"
+            | "Loader"
+            | "NumberAnimation"
+            | "PropertyAnimation"
+            | "ColorAnimation"
+            | "SequentialAnimation"
+            | "ParallelAnimation"
+            | "FrameAnimation"
+            | "Rotation"
+            | "Scale"
+            | "Translate"
+            | "ShaderEffect"
+            | "State"
+            | "PropertyChanges"
+            | "Transition"
+            | "Behavior"
+    )
+}
+
+pub(crate) fn is_animation_type(type_name: &str) -> bool {
+    matches!(
+        type_name,
+        "NumberAnimation"
+            | "PropertyAnimation"
+            | "ColorAnimation"
+            | "SequentialAnimation"
+            | "ParallelAnimation"
+            | "FrameAnimation"
+    )
+}
+
+pub(crate) fn is_animation_group(type_name: &str) -> bool {
+    matches!(type_name, "SequentialAnimation" | "ParallelAnimation")
+}
+
+#[cfg(feature = "renderer")]
+pub(crate) fn is_transform_type(type_name: &str) -> bool {
+    matches!(type_name, "Rotation" | "Scale" | "Translate")
+}
+
+pub(crate) fn accepts_module(module: &str) -> bool {
+    module.starts_with("QtQuick")
+        || module.starts_with("QtQml")
+        || module == "Qt"
+        || module == "QtQml.Models"
+        || module == "QtQuick.Window"
+        || module == "QtQuick.Layouts"
+        || module == "QtQuick.Controls"
+}
+
+pub(crate) fn default_properties(type_name: &str) -> IndexMap<String, PropertySlot> {
+    let mut props = IndexMap::new();
+    match type_name {
+        "ListModel" => {
+            props.insert("count".into(), number(0.0));
+        }
+        "ListElement" | "QtObject" | "Component" => {}
+        "Timer" => {
+            props.insert("interval".into(), number(1000.0));
+            props.insert("repeat".into(), boolean(false));
+            props.insert("running".into(), boolean(false));
+            props.insert("triggeredOnStart".into(), boolean(false));
+        }
+        "Window" | "ApplicationWindow" => {
+            props.insert("title".into(), string("qmlrs"));
+            props.insert("width".into(), number(640.0));
+            props.insert("height".into(), number(480.0));
+            props.insert("color".into(), color(Color::WHITE));
+            props.insert("visible".into(), boolean(true));
+            props.insert("x".into(), number(0.0));
+            props.insert("y".into(), number(0.0));
+            props.insert("opacity".into(), number(1.0));
+            props.insert("state".into(), string(""));
+            props.insert("states".into(), list());
+            props.insert("transitions".into(), list());
+        }
+        "Connections" => {
+            props.insert("target".into(), undefined());
+            props.insert("ignoreUnknownSignals".into(), boolean(false));
+        }
+        "Binding" => {
+            props.insert("target".into(), undefined());
+            props.insert("property".into(), string(""));
+            props.insert("value".into(), undefined());
+            props.insert("when".into(), boolean(true));
+        }
+        "Loader" => {
+            props.insert("source".into(), string(""));
+            props.insert("sourceComponent".into(), undefined());
+            props.insert(
+                "item".into(),
+                PropertySlot::new(Value::Null, PropertyKind::Var),
+            );
+            props.insert("active".into(), boolean(true));
+            props.insert("asynchronous".into(), boolean(false));
+        }
+        "Gradient" => {
+            props.insert("orientation".into(), number(0.0));
+        }
+        "GradientStop" => {
+            props.insert("position".into(), number(0.0));
+            props.insert("color".into(), color(Color::BLACK));
+        }
+        "State" => {
+            props.insert("name".into(), string(""));
+            props.insert("when".into(), undefined());
+            props.insert("extend".into(), string(""));
+        }
+        "PropertyChanges" => {
+            props.insert("target".into(), undefined());
+            props.insert("restoreEntryValues".into(), boolean(true));
+            props.insert("explicit".into(), boolean(false));
+        }
+        "Transition" => {
+            props.insert("from".into(), string("*"));
+            props.insert("to".into(), string("*"));
+            props.insert("enabled".into(), boolean(true));
+        }
+        "Behavior" => {
+            props.insert("property".into(), string(""));
+            props.insert("enabled".into(), boolean(true));
+        }
+        "NumberAnimation"
+        | "PropertyAnimation"
+        | "ColorAnimation"
+        | "SequentialAnimation"
+        | "ParallelAnimation" => {
+            add_animation_defaults(&mut props);
+        }
+        "FrameAnimation" => {
+            add_animation_defaults(&mut props);
+            props.insert("fps".into(), number(0.0));
+        }
+        "Rotation" => {
+            props.insert("angle".into(), number(0.0));
+            props.insert("axis.x".into(), number(0.0));
+            props.insert("axis.y".into(), number(0.0));
+            props.insert("axis.z".into(), number(1.0));
+            props.insert("origin.x".into(), number(0.0));
+            props.insert("origin.y".into(), number(0.0));
+        }
+        "Scale" => {
+            props.insert("xScale".into(), number(1.0));
+            props.insert("yScale".into(), number(1.0));
+            props.insert("origin.x".into(), number(0.0));
+            props.insert("origin.y".into(), number(0.0));
+        }
+        "Translate" => {
+            props.insert("x".into(), number(0.0));
+            props.insert("y".into(), number(0.0));
+        }
+        "ShaderEffect" => {
+            add_item_defaults(&mut props);
+            props.insert("fragmentShader".into(), string(""));
+            props.insert("color".into(), color(Color::WHITE));
+            props.insert("live".into(), boolean(true));
+        }
+        _ => {
+            add_item_defaults(&mut props);
+            match type_name {
+                "Rectangle" => {
+                    props.insert("color".into(), color(Color::WHITE));
+                    props.insert("radius".into(), number(0.0));
+                    props.insert("border.color".into(), color(Color::BLACK));
+                    props.insert("border.width".into(), number(0.0));
+                    props.insert(
+                        "gradient".into(),
+                        PropertySlot::new(Value::Null, PropertyKind::Var),
+                    );
+                }
+                "Text" => {
+                    props.insert("text".into(), string(""));
+                    props.insert("color".into(), color(Color::BLACK));
+                    props.insert("font.pixelSize".into(), number(16.0));
+                    props.insert("font.family".into(), string("sans-serif"));
+                    props.insert("font.bold".into(), boolean(false));
+                    props.insert("font.italic".into(), boolean(false));
+                    props.insert("font.weight".into(), number(400.0));
+                    props.insert("font.letterSpacing".into(), number(0.0));
+                    props.insert("horizontalAlignment".into(), number(0.0));
+                    props.insert("verticalAlignment".into(), number(0.0));
+                    props.insert("wrapMode".into(), number(0.0));
+                    props.insert("elide".into(), number(0.0));
+                    props.insert("lineHeight".into(), number(1.0));
+                    props.insert("textFormat".into(), number(0.0));
+                }
+                "TextEdit" => {
+                    props.insert("text".into(), string(""));
+                    props.insert("color".into(), color(Color::BLACK));
+                    props.insert("font.pixelSize".into(), number(16.0));
+                    props.insert("font.family".into(), string("sans-serif"));
+                    props.insert("font.bold".into(), boolean(false));
+                    props.insert("font.italic".into(), boolean(false));
+                    props.insert("wrapMode".into(), number(0.0));
+                    props.insert("readOnly".into(), boolean(false));
+                    props.insert("activeFocus".into(), boolean(false));
+                }
+                "TextInput" => {
+                    props.insert("text".into(), string(""));
+                    props.insert("placeholderText".into(), string(""));
+                    props.insert("color".into(), color(Color::BLACK));
+                    props.insert(
+                        "selectionColor".into(),
+                        color(Color::from_rgba8(0, 120, 215, 255)),
+                    );
+                    props.insert("selectedTextColor".into(), color(Color::WHITE));
+                    props.insert("cursorVisible".into(), boolean(true));
+                    props.insert("cursorPosition".into(), number(0.0));
+                    props.insert("readOnly".into(), boolean(false));
+                    props.insert("activeFocus".into(), boolean(false));
+                    props.insert("echoMode".into(), number(0.0));
+                    props.insert("horizontalAlignment".into(), number(0.0));
+                    props.insert("verticalAlignment".into(), number(0x80 as f64));
+                    props.insert("font.pixelSize".into(), number(16.0));
+                    props.insert("font.family".into(), string("sans-serif"));
+                    props.insert("font.bold".into(), boolean(false));
+                    props.insert("font.italic".into(), boolean(false));
+                }
+                "Image" => {
+                    props.insert("source".into(), string(""));
+                    props.insert("fillMode".into(), number(0.0));
+                    props.insert("status".into(), number(0.0));
+                    props.insert("progress".into(), number(0.0));
+                    props.insert("asynchronous".into(), boolean(false));
+                    props.insert("sourceSize.width".into(), number(0.0));
+                    props.insert("sourceSize.height".into(), number(0.0));
+                    props.insert("cache".into(), boolean(true));
+                    props.insert("smooth".into(), boolean(true));
+                }
+                "MouseArea" => {
+                    props.insert("pressed".into(), boolean(false));
+                    props.insert("containsMouse".into(), boolean(false));
+                    props.insert("hoverEnabled".into(), boolean(false));
+                    props.insert("acceptedButtons".into(), number(1.0));
+                    props.insert("cursorShape".into(), number(0.0));
+                }
+                "Row" => {
+                    props.insert("spacing".into(), number(0.0));
+                    props.insert("layoutDirection".into(), number(0.0));
+                }
+                "Column" => {
+                    props.insert("spacing".into(), number(0.0));
+                    props.insert("layoutDirection".into(), number(0.0));
+                }
+                "Grid" => {
+                    props.insert("columns".into(), number(0.0));
+                    props.insert("rows".into(), number(0.0));
+                    props.insert("spacing".into(), number(0.0));
+                    props.insert("rowSpacing".into(), number(0.0));
+                    props.insert("columnSpacing".into(), number(0.0));
+                    props.insert("flow".into(), number(0.0));
+                }
+                "Repeater" => {
+                    props.insert("model".into(), undefined());
+                    props.insert("delegate".into(), undefined());
+                    props.insert("count".into(), number(0.0));
+                }
+                "ListView" => {
+                    props.insert("model".into(), undefined());
+                    props.insert("delegate".into(), undefined());
+                    props.insert("spacing".into(), number(0.0));
+                    props.insert("contentY".into(), number(0.0));
+                    props.insert("contentX".into(), number(0.0));
+                    props.insert("contentWidth".into(), number(0.0));
+                    props.insert("contentHeight".into(), number(0.0));
+                    props.insert("currentIndex".into(), number(-1.0));
+                    props.insert("count".into(), number(0.0));
+                    props.insert("orientation".into(), number(0.0));
+                    props.insert("cacheBuffer".into(), number(0.0));
+                    props.insert("clip".into(), boolean(true));
+                }
+                "Loader" => {}
+                _ => {}
+            }
+        }
+    }
+    props
+}
+
+fn add_animation_defaults(props: &mut IndexMap<String, PropertySlot>) {
+    props.insert("running".into(), boolean(false));
+    props.insert("paused".into(), boolean(false));
+    props.insert("loops".into(), number(1.0));
+    props.insert("duration".into(), number(250.0));
+    props.insert("delay".into(), number(0.0));
+    props.insert("target".into(), undefined());
+    props.insert("property".into(), string(""));
+    props.insert("properties".into(), string(""));
+    props.insert("from".into(), undefined());
+    props.insert("to".into(), undefined());
+    props.insert("easing".into(), number(0.0));
+}
+
+fn add_item_defaults(props: &mut IndexMap<String, PropertySlot>) {
+    props.insert("x".into(), number(0.0));
+    props.insert("y".into(), number(0.0));
+    props.insert("width".into(), number(0.0));
+    props.insert("height".into(), number(0.0));
+    props.insert("implicitWidth".into(), number(0.0));
+    props.insert("implicitHeight".into(), number(0.0));
+    props.insert("visible".into(), boolean(true));
+    props.insert("enabled".into(), boolean(true));
+    props.insert("opacity".into(), number(1.0));
+    props.insert("clip".into(), boolean(false));
+    props.insert("z".into(), number(0.0));
+    props.insert("rotation".into(), number(0.0));
+    props.insert("scale".into(), number(1.0));
+    props.insert("transform".into(), list());
+    props.insert("state".into(), string(""));
+    props.insert("states".into(), list());
+    props.insert("transitions".into(), list());
+    props.insert(
+        "anchors.fill".into(),
+        PropertySlot::new(Value::Null, PropertyKind::Var),
+    );
+    props.insert(
+        "anchors.centerIn".into(),
+        PropertySlot::new(Value::Null, PropertyKind::Var),
+    );
+    props.insert("anchors.left".into(), undefined());
+    props.insert("anchors.right".into(), undefined());
+    props.insert("anchors.top".into(), undefined());
+    props.insert("anchors.bottom".into(), undefined());
+    props.insert("anchors.horizontalCenter".into(), undefined());
+    props.insert("anchors.verticalCenter".into(), undefined());
+    props.insert("anchors.leftMargin".into(), number(0.0));
+    props.insert("anchors.rightMargin".into(), number(0.0));
+    props.insert("anchors.topMargin".into(), number(0.0));
+    props.insert("anchors.bottomMargin".into(), number(0.0));
+    props.insert("anchors.margins".into(), number(0.0));
+}
+
+pub(crate) fn default_value(kind: PropertyKind) -> Value {
+    match kind {
+        PropertyKind::Var => Value::Undefined,
+        PropertyKind::Int | PropertyKind::Real => Value::Number(0.0),
+        PropertyKind::Bool => Value::Bool(false),
+        PropertyKind::String | PropertyKind::Url => Value::String(String::new()),
+        PropertyKind::Color => Value::Color(Color::TRANSPARENT),
+        PropertyKind::List => Value::List(Vec::new()),
+        PropertyKind::Alias => Value::Undefined,
+    }
+}
+
+fn number(value: f64) -> PropertySlot {
+    PropertySlot::new(Value::Number(value), PropertyKind::Real)
+}
+
+fn boolean(value: bool) -> PropertySlot {
+    PropertySlot::new(Value::Bool(value), PropertyKind::Bool)
+}
+
+fn string(value: &str) -> PropertySlot {
+    PropertySlot::new(Value::String(value.to_string()), PropertyKind::String)
+}
+
+fn undefined() -> PropertySlot {
+    PropertySlot::new(Value::Undefined, PropertyKind::Var)
+}
+
+fn list() -> PropertySlot {
+    PropertySlot::new(Value::List(Vec::new()), PropertyKind::List)
+}
+
+fn color(value: Color) -> PropertySlot {
+    PropertySlot::new(Value::Color(value), PropertyKind::Color)
+}
