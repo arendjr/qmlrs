@@ -1,0 +1,12 @@
+[project]
+name = "states"
+entry = "Main.qml"
+title = "qmlrs — States"
+
+[imports]
+paths = ["../common"]
+
+[web]
+output = "dist"
+minify = false
+js-imports = "esm"

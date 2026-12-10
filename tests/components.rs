@@ -1,3 +1,5 @@
+#![cfg(feature = "engine")]
+
 use qmlrs::{QmlEngine, Value};
 
 #[test]

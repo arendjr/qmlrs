@@ -1,9 +1,8 @@
 # qmlrs
 
-A pure-Rust QML runtime and QtQuick-style UI toolkit. It parses `.qml` files,
-evaluates JavaScript bindings with [Boa](https://github.com/boa-dev/boa), and
-renders a scene with [wgpu](https://wgpu.rs/). **No Qt libraries or Qt-backed
-crates are used.**
+> A pure-Rust QML runtime and web compiler.
+
+This provides a QtQuick-style UI toolkit **without relying on Qt or any C++ code**. UI is defined in `.qml` files and applications can run either natively (using [Boa](https://github.com/boa-dev/boa) for JavaScript interpretation and [wgpu](https://wgpu.rs/) for rendering) or in the browser as a single-page JavaScript application (with an optional WebAssembly bundle if the application contains custom Rust code).
 
 ```qml
 import QtQuick 2.15
@@ -331,14 +330,57 @@ In `QtStyle` mode every top-level `function`, `class`, `var`, `let` and `const`
 declaration is exposed through the alias with live getters, whether or not the
 file contains `export` statements.
 
-### Rendering and hosting
+## Projects
 
-- `QmlEngine::scene()` builds a renderer-independent scene graph. It is useful
-  for tests and custom renderers.
-- `HeadlessRenderer` renders a scene into tightly packed RGBA bytes using wgpu.
-- `WgpuRenderer` can be embedded in an existing wgpu application.
-- `QmlEngine::run()` creates a winit window and runs the event loop.
-- Mouse, wheel and basic keyboard input are routed back into QML.
+QML projects can be defined using a `qml-project.toml` manifest. The manifest
+declares the entry point, import paths and an optional Rust backend:
+
+```toml
+[project]
+name = "todo"
+entry = "Main.qml"
+title = "qmlrs — Todo"
+backend = "backend.rs"   # optional shared Rust source
+
+[imports]
+paths = ["../common"]    # extra QML component search paths
+
+[web]
+output = "dist"
+minify = false
+js-imports = "esm"       # or "qt"
+```
+
+This setup allows a QML project to be compiled into a native application as
+well as built into a web application.
+
+When compiling for the web target, the compiler parses every QML file at build
+time, resolves file-based components, and emits static files. The web runtime
+covers everything except `ShaderEffect`, which falls back to its `color` because
+WGSL is not executed by the DOM backend.
+
+Passing `--minify` to the `cargo run -- web` command (or specifying
+`minify = true` in the manifest) shrinks the runtime, and the project's
+JavaScript and CSS files. Literal `Image.source` paths are copied into the
+bundle at build time, preserving their project-relative locations.
+
+Run `cargo run -- --help` for all options.
+
+## Examples
+
+Each example directory is a project. You can run them directly as a native app
+or build them for web:
+
+```sh
+cargo run -- run examples/counter
+cargo run -- web examples/counter
+```
+
+Available projects: `animations`, `counter`, `gallery`, `gradients`, `jsimport`,
+`shaders`, `states`, `texttransforms`, `todo`, and `transforms`.
+
+The todo example uses a Rust `ListModel` and `QObject` backend behind a QML
+`ListView`; the same `backend.rs` drives the native engine and the wasm bundle.
 
 ## Architecture
 
@@ -368,24 +410,19 @@ The Rust layers are:
 - `scene.rs`: layout, anchors, text measurement and scene generation.
 - `renderer.rs`: wgpu pipelines, glyph atlas, images and headless readback.
 - `window.rs`: winit event loop and surface management.
+- `project.rs`: `qml-project.toml` loading plus native/wasm host generation.
+- `web.rs`: build-time QML-to-web compiler and bundle emission.
+- `src/web/runtime.js`: the shared browser runtime used by generated bundles.
+- `crates/qmlrs-wasm`: generic JSON bridge used by generated wasm backends.
 
-## Examples
+### Rendering and hosting
 
-```sh
-cargo run --example animations
-cargo run --example counter
-cargo run --example gallery
-cargo run --example gradients
-cargo run --example jsimport
-cargo run --example shaders
-cargo run --example states
-cargo run --example texttransforms
-cargo run --example todo
-cargo run --example transforms
-```
-
-The todo example uses a Rust-based `ListModel`
-behind a QML `ListView`.
+- `QmlEngine::scene()` builds a renderer-independent scene graph. It is useful
+  for tests and custom renderers.
+- `HeadlessRenderer` renders a scene into tightly packed RGBA bytes using wgpu.
+- `WgpuRenderer` can be embedded in an existing wgpu application.
+- `QmlEngine::run()` creates a winit window and runs the event loop.
+- Mouse, wheel and basic keyboard input are routed back into QML.
 
 ## Performance
 
@@ -400,7 +437,8 @@ cargo bench --bench frame
 cargo test --release --test performance -- --ignored --nocapture
 ```
 
-The following are measurements from an Intel-based Framework laptop with an i7-1370P processor and integrated graphics:
+The following are measurements from an Intel-based Framework laptop with an
+i7-1370P processor and integrated graphics:
 
 | Measurement                                        | Time        |
 | -------------------------------------------------- | ----------- |
@@ -412,25 +450,6 @@ The following are measurements from an Intel-based Framework laptop with an i7-1
 That leaves substantial headroom at p95; the exact numbers vary with GPU,
 driver and system load.
 
-### Binary size
-
-Release builds use a size-oriented profile: fat LTO, a single codegen unit,
-`opt-level = "s"`, abort-on-panic, and symbol stripping. On Linux x86-64 the
-`jsimport` example is about **12 MB**, down from roughly 30 MB with the previous
-thin-LTO profile, while all feature examples still run well inside the 120 fps
-budget.
-
-```sh
-cargo build --release --example jsimport
-ls -lh target/release/examples/jsimport
-```
-
-The wgpu dependency enables the native backends (`vulkan`, `gles`, `dx12`,
-`metal`) plus the WGSL frontend; the wasm-only `webgpu` feature is not compiled.
-Winit keeps its normal X11 and Wayland support. `panic = "abort"` means
-release binaries cannot catch panics; downstream workspaces that need
-unwinding can override the release profile.
-
 ## Tests
 
 There is extensive test coverage in `tests/`.
@@ -439,8 +458,12 @@ You can run tests using one of the following commands:
 
 ```sh
 cargo test
-cargo test --no-default-features # excludes renderer
 ```
+
+The web tests compile real bundles and drive them through a Node-based DOM
+harness. They are skipped gracefully when Node is unavailable, and the
+Rust-backed todo web test is skipped when the `wasm32-unknown-unknown` target is
+not installed.
 
 ## Compatibility status
 
@@ -466,6 +489,9 @@ particular, the following are not yet implemented:
 - accessibility, focus traversal, drag/drop, and platform-native dialogs
 - rich text, copy/paste clipboard integration, IME input, word double-click
   selection, vertical caret movement, and bidirectional text/grapheme editing
+- web `ShaderEffect` execution (the DOM backend falls back to the declared
+  color) and cosmic-text shaping parity in the browser (the web target uses
+  browser text measurement and layout)
 
 The API and QML coverage are structured to grow without replacing the core
 architecture.

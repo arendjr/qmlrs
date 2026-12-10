@@ -1,3 +1,6 @@
 /target
+/examples/*/dist
+/crates/qmlrs-wasm/target
+/crates/qmlrs-wasm/Cargo.lock
 *.swp
 *~

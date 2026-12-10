@@ -1,4 +1,4 @@
-#![cfg(feature = "renderer")]
+#![cfg(all(feature = "engine", feature = "renderer"))]
 
 use std::time::{Duration, Instant};
 
@@ -8,12 +8,18 @@ const WIDTH: u32 = 520;
 const HEIGHT: u32 = 600;
 const FRAME_BUDGET: Duration = Duration::from_nanos(1_000_000_000 / 120);
 
+fn engine() -> QmlEngine {
+    let mut engine = QmlEngine::new();
+    engine.add_import_path("examples/common");
+    engine
+}
+
 #[test]
 #[ignore = "release-mode performance target: cargo test --release --test performance -- --ignored --nocapture"]
 fn counter_sustains_120_fps_with_reactive_updates() {
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     engine
-        .load_file("examples/qml/counter.qml")
+        .load_file("examples/counter/Main.qml")
         .expect("counter loads");
     let root = engine.root().expect("counter root");
     let mut renderer = match HeadlessRenderer::new(WIDTH, HEIGHT) {
@@ -68,7 +74,7 @@ fn measure_example_frame_times(
     width: u32,
     height: u32,
 ) -> Option<(Duration, Duration, Duration)> {
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     engine.load_file(file).expect("example loads");
     let mut renderer = match HeadlessRenderer::new(width, height) {
         Ok(renderer) => renderer,
@@ -105,13 +111,13 @@ fn measure_example_frame_times(
 #[ignore = "release-mode performance target: cargo test --release --test performance -- --ignored --nocapture"]
 fn feature_examples_sustain_120_fps() {
     let examples = [
-        ("animations", "examples/qml/animations.qml"),
-        ("transforms", "examples/qml/transforms.qml"),
-        ("gradients", "examples/qml/gradients.qml"),
-        ("shaders", "examples/qml/shaders.qml"),
-        ("states", "examples/qml/states.qml"),
-        ("jsimport", "examples/qml/jsimport.qml"),
-        ("texttransforms", "examples/qml/texttransforms.qml"),
+        ("animations", "examples/animations/Main.qml"),
+        ("transforms", "examples/transforms/Main.qml"),
+        ("gradients", "examples/gradients/Main.qml"),
+        ("shaders", "examples/shaders/Main.qml"),
+        ("states", "examples/states/Main.qml"),
+        ("jsimport", "examples/jsimport/Main.qml"),
+        ("texttransforms", "examples/texttransforms/Main.qml"),
     ];
     let mut measured = 0;
     for (name, file) in examples {

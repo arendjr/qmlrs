@@ -1,0 +1,337 @@
+// Headless browser harness for qmlrs web bundles.
+//
+// Usage: node tests/web/harness.mjs <bundle-dir> <mode>
+//
+// Provides a tiny DOM implementation, loads the generated runtime and project,
+// then asserts bindings, layout, custom signals and animations.
+
+import { pathToFileURL } from "node:url";
+import { resolve } from "node:path";
+
+const bundleDir = resolve(process.argv[2] || "dist");
+const mode = process.argv[3] || "smoke";
+
+let fakeNow = 0;
+const rafCallbacks = [];
+
+class ClassList {
+  constructor(element) {
+    this.element = element;
+    this.set = new Set();
+  }
+  add(...names) {
+    for (const name of names) this.set.add(name);
+    this.element.className = [...this.set].join(" ");
+  }
+  contains(name) {
+    return this.set.has(name);
+  }
+}
+
+class Element {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.style = {};
+    this.dataset = {};
+    this.children = [];
+    this.parentNode = null;
+    this.listeners = new Map();
+    this.attributes = new Map();
+    this.className = "";
+    this.classList = new ClassList(this);
+    this.textContent = "";
+    this.value = "";
+    this.readOnly = false;
+    this.placeholder = "";
+    this.type = "";
+    this.naturalWidth = 0;
+    this.naturalHeight = 0;
+  }
+  appendChild(child) {
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const index = this.children.indexOf(child);
+    if (index >= 0) this.children.splice(index, 1);
+    child.parentNode = null;
+    return child;
+  }
+  addEventListener(type, listener) {
+    const list = this.listeners.get(type) || [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+  removeEventListener(type, listener) {
+    const list = this.listeners.get(type) || [];
+    this.listeners.set(
+      type,
+      list.filter((candidate) => candidate !== listener),
+    );
+  }
+  dispatch(type, event = {}) {
+    const eventObject = {
+      type,
+      pointerId: 1,
+      clientX: 0,
+      clientY: 0,
+      button: 0,
+      buttons: 1,
+      deltaY: 0,
+      key: "",
+      preventDefault() {},
+      stopPropagation() {},
+      ...event,
+    };
+    for (const listener of this.listeners.get(type) || []) listener(eventObject);
+  }
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+    if (name === "src") this.src = value;
+  }
+  getAttribute(name) {
+    return this.attributes.get(name) ?? null;
+  }
+  setPointerCapture() {}
+  getBoundingClientRect() {
+    const parse = (value) => parseFloat(value) || 0;
+    return {
+      left: parse(this.style.left),
+      top: parse(this.style.top),
+      width: parse(this.style.width),
+      height: parse(this.style.height),
+    };
+  }
+  getContext() {
+    return {
+      font: "16px sans-serif",
+      measureText: (value) => ({ width: String(value).length * 8 }),
+    };
+  }
+}
+
+const documentRoot = new Element("div");
+documentRoot.id = "qmlrs-root";
+const documentStub = {
+  title: "",
+  getElementById(id) {
+    return id === "qmlrs-root" ? documentRoot : null;
+  },
+  createElement(tag) {
+    return new Element(tag);
+  },
+};
+
+globalThis.document = documentStub;
+globalThis.performance = { now: () => fakeNow };
+globalThis.requestAnimationFrame = (callback) => {
+  rafCallbacks.push(callback);
+  return rafCallbacks.length;
+};
+globalThis.cancelAnimationFrame = () => {};
+
+// Bundle resources (including `app.wasm`) are read from the output directory.
+globalThis.fetch = async (url) => {
+  const fs = await import("node:fs/promises");
+  const data = await fs.readFile(new URL(url));
+  return {
+    arrayBuffer: async () => data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
+  };
+};
+
+const runtimeErrors = [];
+const originalConsoleError = console.error.bind(console);
+console.error = (...args) => {
+  runtimeErrors.push(args.map(String).join(" "));
+  originalConsoleError(...args);
+};
+
+function tick(milliseconds) {
+  fakeNow = milliseconds;
+  const callbacks = rafCallbacks.splice(0);
+  for (const callback of callbacks) callback(fakeNow);
+}
+
+function walk(element, visit) {
+  visit(element);
+  for (const child of element.children) walk(child, visit);
+}
+
+function collect(predicate) {
+  const found = [];
+  walk(documentRoot, (element) => {
+    if (predicate(element)) found.push(element);
+  });
+  return found;
+}
+
+function findText(value) {
+  return collect((element) => element.textContent === value)[0] || null;
+}
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+await import(pathToFileURL(resolve(bundleDir, "qmlrs-runtime.js")).href);
+await import(pathToFileURL(resolve(bundleDir, "project.js")).href);
+
+const Qml = globalThis.QmlRs;
+Qml.flush();
+
+if (mode === "smoke") {
+  Qml.flush();
+  if (runtimeErrors.length) {
+    throw new Error(`runtime errors:\n${runtimeErrors.join("\n")}`);
+  }
+  console.log("ok");
+  process.exit(0);
+}
+
+if (mode === "counter") {
+  const windowNode = Qml.findById("window");
+  assert(windowNode, "window id was not registered");
+  assert(windowNode.count === 0, `initial count was ${windowNode.count}`);
+  assert(findText("Ready when you are"), "initial binding did not render");
+  assert(findText("0"), "count text did not render");
+
+  const mouseAreas = collect((element) => element.dataset.qmlrsType === "MouseArea");
+  assert(mouseAreas.length === 3, `expected 3 MouseAreas, found ${mouseAreas.length}`);
+  mouseAreas[2].dispatch("pointerdown");
+  mouseAreas[2].dispatch("pointerup");
+  Qml.flush();
+  assert(windowNode.count === 1, `click handler produced count ${windowNode.count}`);
+  assert(findText("1"), "count Text did not follow the property change");
+  assert(findText("Keep going!"), "mood Text did not follow the dependent binding");
+
+  windowNode.count = 0;
+  Qml.flush();
+  assert(findText("Ready when you are"), "mood did not recover after reset");
+
+  // The three buttons are laid out by the Row with a 12px spacing.
+  const buttons = collect(
+    (element) => element.dataset.qmlrsType === "Rectangle" && element.style.width === "132px",
+  );
+  assert(buttons.length === 3, `expected 3 buttons, found ${buttons.length}`);
+  assert(
+    parseFloat(buttons[1].style.left) > parseFloat(buttons[0].style.left) &&
+      parseFloat(buttons[2].style.left) > parseFloat(buttons[1].style.left),
+    `row layout was ${buttons.map((button) => button.style.left).join(", ")}`,
+  );
+
+  console.log(JSON.stringify({ count: windowNode.count, buttons: buttons.length }));
+  process.exit(0);
+}
+
+if (mode === "todo") {
+  const windowNode = Qml.findById("window");
+  assert(windowNode, "window id was not registered");
+  assert(windowNode.width === 720, `window width was ${windowNode.width}`);
+  assert(findText("✓   Read the QML object tree"), "initial Rust row missing");
+  assert(findText("Rust model · 3 items"), "ListModel count binding missing");
+
+  // The delegates must actually be laid out: zero-sized rows exist in the DOM
+  // but are invisible, which is what the original web layout bug produced.
+  const list = Qml.findById("list");
+  assert(list, "list id was not registered");
+  assert(list.width > 100, `ListView width collapsed to ${list.width}`);
+  assert(
+    Math.abs(list.width - (windowNode.width - 64)) < 0.5,
+    `ListView ignored anchors.margins: width ${list.width} in a ${windowNode.width}px window`,
+  );
+  assert(list.height > 100, `ListView height collapsed to ${list.height}`);
+  const firstRow = findText("✓   Read the QML object tree").parentNode;
+  assert(
+    parseFloat(firstRow.style.width) > 100,
+    `delegate width collapsed to ${firstRow.style.width}`,
+  );
+  const secondRow = findText("✓   Wire a Rust ListModel into ListView").parentNode;
+  const thirdRow = findText("○   Click a row to toggle it").parentNode;
+  assert(
+    parseFloat(secondRow.style.top) > parseFloat(firstRow.style.top) &&
+      parseFloat(thirdRow.style.top) > parseFloat(secondRow.style.top),
+    "model delegates were not stacked vertically",
+  );
+  const footer = findText("Rust model · 3 items");
+  assert(parseFloat(footer.style.width) > 0, "footer text collapsed to zero width");
+
+  const thirdTitle = findText("○   Click a row to toggle it");
+  assert(thirdTitle, "third Rust row missing");
+  const rowArea = thirdTitle.parentNode.children.find(
+    (element) => element.dataset.qmlrsType === "MouseArea",
+  );
+  assert(rowArea, "todo row MouseArea missing");
+  rowArea.dispatch("pointerdown");
+  rowArea.dispatch("pointerup");
+  Qml.flush();
+  // Toggling rebuilds the delegates, so look the row up again.
+  const toggled = findText("✓   Click a row to toggle it");
+  assert(toggled, `Rust toggle did not update the delegate`);
+  assert(
+    toggled.parentNode.children.some((element) => element.textContent === "done"),
+    "Rust toggle did not update the delegate status text",
+  );
+  const input = collect((element) => element.tagName === "INPUT")[0];
+  assert(input, "todo input missing");
+  input.value = "Ship the web backend";
+  input.dispatch("input");
+  input.dispatch("keydown", { key: "Enter" });
+  Qml.flush();
+  assert(findText("○   Ship the web backend"), "Rust add did not add a row");
+  assert(findText("Rust model · 4 items"), "Rust model count did not update");
+  console.log(JSON.stringify({ rows: 4 }));
+  process.exit(0);
+}
+
+if (mode === "esm" || mode === "qt") {
+  const root = Qml.findById("root");
+  assert(root, "root id was not registered");
+  assert(root.value === 43, `${mode} value was ${root.value}`);
+  console.log(JSON.stringify({ value: root.value }));
+  process.exit(0);
+}
+
+if (mode === "models") {
+  const root = Qml.findById("root");
+  const box = Qml.findById("box");
+  assert(root, "root id was not registered");
+  assert(root.total === 2, `ListModel count was ${root.total}`);
+  assert(root.first === "One", `ListModel get(0) was ${root.first}`);
+  assert(findText("One?"), "Repeater delegate One was not rendered");
+  assert(findText("Two!"), "Repeater delegate Two was not rendered");
+  assert(findText("a") && findText("b") && findText("c"), "ListView delegates missing");
+  const delegateA = findText("a");
+  const delegateB = findText("b");
+  assert(
+    parseFloat(delegateB.style.top) > parseFloat(delegateA.style.top),
+    "ListView delegates were not stacked",
+  );
+
+  root.add("Three");
+  Qml.flush();
+  assert(root.total === 3, `ListModel append count was ${root.total}`);
+  assert(findText("Three?"), "appended Repeater delegate was not rendered");
+
+  assert(box.width === 50, `initial box width was ${box.width}`);
+  box.width = 150;
+  Qml.flush();
+  assert(box.width < 150, "Behavior did not delay an imperative assignment");
+  tick(300);
+  Qml.flush();
+  assert(box.width === 150, `Behavior settled at ${box.width}`);
+
+  box.state = "wide";
+  Qml.flush();
+  assert(box.width === 150, `transition did not start from ${box.width}`);
+  tick(450);
+  Qml.flush();
+  assert(box.width === 200, `transition settled at ${box.width}`);
+  box.state = "";
+  Qml.flush();
+  assert(box.width === 150, `state restore width was ${box.width}`);
+  console.log(JSON.stringify({ total: root.total, behavior: 150, state: 200 }));
+  process.exit(0);
+}
+
+throw new Error(`unknown harness mode '${mode}'`);

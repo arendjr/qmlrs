@@ -1,0 +1,12 @@
+[project]
+name = "animations"
+entry = "Main.qml"
+title = "qmlrs — Animations"
+
+[imports]
+paths = ["../common"]
+
+[web]
+output = "dist"
+minify = false
+js-imports = "esm"

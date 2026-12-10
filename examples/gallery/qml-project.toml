@@ -1,0 +1,12 @@
+[project]
+name = "gallery"
+entry = "Main.qml"
+title = "qmlrs — Gallery"
+
+[imports]
+paths = []
+
+[web]
+output = "dist"
+minify = false
+js-imports = "esm"

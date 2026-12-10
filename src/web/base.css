@@ -1,0 +1,40 @@
+/* Base styles shared by qmlrs web bundles. */
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background: #0b0f1a;
+}
+
+body {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  font-family: sans-serif;
+}
+
+#qmlrs-root {
+  position: relative;
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+
+.qmlrs-item {
+  position: absolute;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+  min-height: 0;
+  user-select: none;
+}
+
+.qmlrs-item:focus {
+  outline: none;
+}
+
+img.qmlrs-item {
+  display: block;
+}

@@ -3,6 +3,7 @@ name = "qmlrs"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.91"
+default-run = "qmlproject"
 description = "A pure-Rust QML runtime with a wgpu renderer"
 license = "MIT"
 readme = "README.md"
@@ -10,21 +11,31 @@ keywords = ["qml", "qt", "wgpu", "gui", "ui"]
 categories = ["gui", "rendering"]
 
 [features]
-default = ["renderer", "window"]
-renderer = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+default = ["engine", "compiler", "renderer", "window"]
+engine = ["dep:boa_engine", "dep:boa_gc"]
+compiler = ["engine"]
+renderer = [
+    "dep:wgpu",
+    "dep:pollster",
+    "dep:bytemuck",
+    "dep:cosmic-text",
+    "dep:image",
+]
 window = ["dep:winit"]
+wasm = []
 
 [dependencies]
-boa_engine = { version = "0.22", default-features = false, features = [
+boa_engine = { version = "0.22", optional = true, default-features = false, features = [
     "annex-b",
 ] }
-boa_gc = "0.22"
+boa_gc = { version = "0.22", optional = true }
 bytemuck = { version = "1.21", features = ["derive"], optional = true }
-cosmic-text = "0.14"
+cosmic-text = { version = "0.14", optional = true }
 image = { version = "0.25", default-features = false, features = [
     "png",
     "jpeg",
-] }
+], optional = true }
+toml = "0.8"
 indexmap = "2.7"
 pollster = { version = "0.4", optional = true }
 thiserror = "2"
@@ -49,55 +60,10 @@ criterion = { version = "0.8", default-features = false, features = [
 ] }
 tempfile = "3"
 
-[[example]]
-name = "counter"
-path = "examples/counter.rs"
-required-features = ["window"]
-
-[[example]]
-name = "todo"
-path = "examples/todo.rs"
-required-features = ["window"]
-
-[[example]]
-name = "gallery"
-path = "examples/gallery.rs"
-required-features = ["window"]
-
-[[example]]
-name = "animations"
-path = "examples/animations.rs"
-required-features = ["window"]
-
-[[example]]
-name = "transforms"
-path = "examples/transforms.rs"
-required-features = ["window"]
-
-[[example]]
-name = "gradients"
-path = "examples/gradients.rs"
-required-features = ["window"]
-
-[[example]]
-name = "shaders"
-path = "examples/shaders.rs"
-required-features = ["window"]
-
-[[example]]
-name = "states"
-path = "examples/states.rs"
-required-features = ["window"]
-
-[[example]]
-name = "jsimport"
-path = "examples/jsimport.rs"
-required-features = ["window"]
-
-[[example]]
-name = "texttransforms"
-path = "examples/texttransforms.rs"
-required-features = ["window"]
+[[bin]]
+name = "qmlproject"
+path = "src/bin/qmlproject.rs"
+required-features = ["compiler"]
 
 [[bench]]
 name = "frame"

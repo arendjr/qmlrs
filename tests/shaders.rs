@@ -1,4 +1,4 @@
-#![cfg(feature = "renderer")]
+#![cfg(all(feature = "engine", feature = "renderer"))]
 
 use qmlrs::{HeadlessRenderer, QmlEngine, SceneItem};
 

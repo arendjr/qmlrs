@@ -502,6 +502,20 @@ pub struct QmlEngine {
     pub(crate) context: Context,
 }
 
+impl crate::object::BackendHost for QmlEngine {
+    fn set_context_object<O: QObject + 'static>(&mut self, name: &str, object: O) {
+        QmlEngine::set_context_object(self, name, object);
+    }
+
+    fn set_context_model<M: crate::model::ListModel + 'static>(
+        &mut self,
+        name: &str,
+        model: Rc<RefCell<M>>,
+    ) {
+        QmlEngine::set_context_model(self, name, model);
+    }
+}
+
 impl Default for QmlEngine {
     fn default() -> Self {
         Self::new()

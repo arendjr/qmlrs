@@ -1,0 +1,9 @@
+[project]
+name = "counter"
+entry = "Main.qml"
+title = "qmlrs — Counter"
+
+[web]
+output = "dist"
+minify = false
+js-imports = "esm"

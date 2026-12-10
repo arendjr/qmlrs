@@ -11,8 +11,9 @@ const FRAME_BUDGET_120_FPS: std::time::Duration =
 
 fn engine() -> QmlEngine {
     let mut engine = QmlEngine::new();
+    engine.add_import_path("examples/common");
     engine
-        .load_file("examples/qml/counter.qml")
+        .load_file("examples/counter/Main.qml")
         .expect("counter sample loads");
     engine
 }

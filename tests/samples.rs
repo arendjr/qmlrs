@@ -1,4 +1,4 @@
-#![cfg(feature = "renderer")]
+#![cfg(all(feature = "engine", feature = "renderer"))]
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -6,6 +6,12 @@ use std::rc::Rc;
 use qmlrs::{
     HeadlessRenderer, ListModel, ModelHandle, QObject, QmlEngine, QmlObject, Rect, Scene, Value,
 };
+
+fn engine() -> QmlEngine {
+    let mut engine = QmlEngine::new();
+    engine.add_import_path("examples/common");
+    engine
+}
 
 fn text_bounds(scene: &Scene, value: &str) -> Option<Rect> {
     scene.items.iter().find_map(|item| match item {
@@ -47,9 +53,9 @@ fn find_text_with_value(node: &QmlObject, value: &str) -> Option<QmlObject> {
 
 #[test]
 fn counter_example_loads_and_renders() {
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     let root = engine
-        .load_file("examples/qml/counter.qml")
+        .load_file("examples/counter/Main.qml")
         .expect("counter sample loads");
     assert_eq!(root.type_name(), "Window");
     assert_eq!(engine.get_property(&root, "count"), Value::Number(0.0));
@@ -60,9 +66,9 @@ fn counter_example_loads_and_renders() {
 
 #[test]
 fn counter_mood_text_rerenders_when_count_changes() {
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     let root = engine
-        .load_file("examples/qml/counter.qml")
+        .load_file("examples/counter/Main.qml")
         .expect("counter sample loads");
     let mood_text =
         find_text_with_value(&root, "Ready when you are").expect("initial mood text is visible");
@@ -126,9 +132,9 @@ fn counter_mood_text_rerenders_when_count_changes() {
 fn animations_example_runs_and_updates_properties() {
     use std::time::Duration;
 
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     let root = engine
-        .load_file("examples/qml/animations.qml")
+        .load_file("examples/animations/Main.qml")
         .expect("animations sample loads");
     let traveler = find_by_id(&root, "traveler").expect("traveler exists");
     let initial_x = engine.get_property(&traveler, "x").as_f64().unwrap();
@@ -158,9 +164,9 @@ fn animations_example_runs_and_updates_properties() {
 fn transforms_example_builds_non_identity_transforms() {
     use std::time::Duration;
 
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     engine
-        .load_file("examples/qml/transforms.qml")
+        .load_file("examples/transforms/Main.qml")
         .expect("transforms sample loads");
     engine.advance(Duration::from_millis(250)).unwrap();
     let scene = engine.scene();
@@ -174,9 +180,9 @@ fn transforms_example_builds_non_identity_transforms() {
 fn texttransforms_example_transforms_glyphs_and_supports_selection() {
     use std::time::Duration;
 
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     let root = engine
-        .load_file("examples/qml/texttransforms.qml")
+        .load_file("examples/texttransforms/Main.qml")
         .expect("text transforms sample loads");
 
     let text_transform = |scene: &Scene, value: &str| {
@@ -256,9 +262,9 @@ fn texttransforms_example_transforms_glyphs_and_supports_selection() {
 
 #[test]
 fn gradients_example_contains_gradient_fills() {
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     engine
-        .load_file("examples/qml/gradients.qml")
+        .load_file("examples/gradients/Main.qml")
         .expect("gradients sample loads");
     let scene = engine.scene();
     let gradient_count = scene
@@ -282,9 +288,9 @@ fn gradients_example_contains_gradient_fills() {
 
 #[test]
 fn shaders_example_compiles_and_renders() {
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     engine
-        .load_file("examples/qml/shaders.qml")
+        .load_file("examples/shaders/Main.qml")
         .expect("shaders sample loads");
     let scene = engine.scene();
     assert_eq!(
@@ -312,9 +318,9 @@ fn shaders_example_compiles_and_renders() {
 
 #[test]
 fn js_import_example_uses_module_functions() {
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     let root = engine
-        .load_file("examples/qml/jsimport.qml")
+        .load_file("examples/jsimport/Main.qml")
         .expect("jsimport sample loads");
     assert_eq!(engine.get_property(&root, "clicks"), Value::Number(0.0));
     assert!(
@@ -361,9 +367,9 @@ fn js_import_example_uses_module_functions() {
 fn states_example_animates_states_and_behaviors() {
     use std::time::Duration;
 
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     let root = engine
-        .load_file("examples/qml/states.qml")
+        .load_file("examples/states/Main.qml")
         .expect("states sample loads");
     let stage = find_by_id(&root, "stage").expect("stage exists");
     let pill = find_by_id(&root, "pill").expect("pill exists");
@@ -422,9 +428,9 @@ fn states_example_animates_states_and_behaviors() {
 
 #[test]
 fn gallery_example_loads_image_and_repeater_grid() {
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     engine
-        .load_file("examples/qml/gallery.qml")
+        .load_file("examples/gallery/Main.qml")
         .expect("gallery sample loads");
     let scene = engine.scene();
     assert!(scene
@@ -481,7 +487,7 @@ impl QObject for SampleBackend {
 
 #[test]
 fn todo_example_loads_with_rust_backend() {
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     engine.set_context_object(
         "backend",
         SampleBackend {
@@ -489,7 +495,7 @@ fn todo_example_loads_with_rust_backend() {
         },
     );
     engine
-        .load_file("examples/qml/todo.qml")
+        .load_file("examples/todo/Main.qml")
         .expect("todo sample loads");
     let scene = engine.scene();
     assert!(scene.items.len() > 10);
@@ -508,7 +514,7 @@ fn todo_example_loads_with_rust_backend() {
 
 #[test]
 fn todo_example_renders_delegate_rows_as_pixels() {
-    let mut engine = QmlEngine::new();
+    let mut engine = engine();
     engine.set_context_object(
         "backend",
         SampleBackend {
@@ -516,7 +522,7 @@ fn todo_example_renders_delegate_rows_as_pixels() {
         },
     );
     engine
-        .load_file("examples/qml/todo.qml")
+        .load_file("examples/todo/Main.qml")
         .expect("todo sample loads");
     let scene = engine.scene();
     let first = text_bounds_containing(&scene, "Design the runtime").expect("first row bounds");

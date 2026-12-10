@@ -6,6 +6,7 @@ use std::rc::{Rc, Weak};
 
 use indexmap::IndexMap;
 
+#[cfg(feature = "engine")]
 use boa_engine::JsObject;
 
 use crate::component::Component;
@@ -76,6 +77,7 @@ impl ExtraScope {
 }
 
 #[derive(Debug, Clone)]
+#[cfg(feature = "engine")]
 pub(crate) struct JsImport {
     pub alias: Option<String>,
     pub module: JsObject,
@@ -89,6 +91,7 @@ pub(crate) struct ComponentInstance {
     pub parent: Option<Rc<ComponentInstance>>,
     pub base_dir: PathBuf,
     pub source_file: Option<PathBuf>,
+    #[cfg(feature = "engine")]
     pub js_imports: RefCell<Vec<JsImport>>,
 }
 
@@ -103,10 +106,12 @@ impl ComponentInstance {
             parent,
             base_dir,
             source_file,
+            #[cfg(feature = "engine")]
             js_imports: RefCell::new(Vec::new()),
         })
     }
 
+    #[cfg(feature = "engine")]
     pub fn add_js_import(&self, alias: Option<String>, module: JsObject) {
         self.js_imports
             .borrow_mut()
@@ -347,6 +352,19 @@ pub trait QObject: 'static {
     fn invoke(&mut self, method: &str, _args: &[Value]) -> std::result::Result<Value, String> {
         Err(format!("unknown method '{method}'"))
     }
+}
+
+/// Host used by shared backend modules to register context objects and models.
+///
+/// `QmlEngine` implements this for native programs; the generated wasm host
+/// implements it for web builds, so backend source is target-independent.
+pub trait BackendHost {
+    fn set_context_object<O: QObject + 'static>(&mut self, name: &str, object: O);
+    fn set_context_model<M: crate::model::ListModel + 'static>(
+        &mut self,
+        name: &str,
+        model: Rc<RefCell<M>>,
+    );
 }
 
 /// A Rust object exposed through an engine context property.

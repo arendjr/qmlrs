@@ -1,3 +1,5 @@
+#![cfg(feature = "engine")]
+
 use std::time::Duration;
 
 use qmlrs::{Color, QmlEngine, Value};

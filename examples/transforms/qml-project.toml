@@ -1,0 +1,12 @@
+[project]
+name = "transforms"
+entry = "Main.qml"
+title = "qmlrs — Transforms"
+
+[imports]
+paths = ["../common"]
+
+[web]
+output = "dist"
+minify = false
+js-imports = "esm"

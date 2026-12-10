@@ -1,7 +1,12 @@
+//! Shared todo backend for the native and web targets.
+//!
+//! This module implements only `ListModel` and `QObject`; the native host and
+//! the generated wasm bridge are supplied by the qmlrs build tooling.
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use qmlrs::{ListModel, ModelHandle, QObject, QmlEngine, Result, Value};
+use qmlrs::{BackendHost, ListModel, ModelHandle, QObject, Value};
 
 #[derive(Debug, Clone)]
 struct Todo {
@@ -127,9 +132,7 @@ impl QObject for TodoBackend {
     }
 }
 
-fn main() -> Result<()> {
-    let mut engine = QmlEngine::new();
-    engine.set_context_object("backend", TodoBackend::new());
-    engine.load_file("examples/qml/todo.qml")?;
-    engine.run()
+/// Installs the backend into a native engine or a generated wasm host.
+pub fn install<H: BackendHost>(host: &mut H) {
+    host.set_context_object("backend", TodoBackend::new());
 }

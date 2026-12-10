@@ -5,25 +5,37 @@
 //! scene with wgpu.  It has no Qt dependency.
 //!
 //! ```no_run
+//! # #[cfg(feature = "engine")] {
 //! use qmlrs::QmlEngine;
 //!
 //! # fn main() -> qmlrs::Result<()> {
 //! let mut engine = QmlEngine::new();
-//! let root = engine.load_file("examples/qml/counter.qml")?;
+//! let root = engine.load_file("examples/counter/Main.qml")?;
 //! assert_eq!(root.type_name(), "Window");
 //! # Ok(())
 //! # }
+//! # }
 //! ```
+
+#![cfg_attr(not(feature = "engine"), allow(dead_code))]
 
 mod builtins;
 mod component;
+#[cfg(feature = "engine")]
 mod engine;
 mod error;
+#[cfg(feature = "engine")]
 mod js;
 mod model;
 mod object;
 mod parser;
 mod value;
+
+#[cfg(feature = "compiler")]
+pub mod web;
+
+#[cfg(feature = "compiler")]
+pub mod project;
 
 #[cfg(feature = "renderer")]
 mod scene;
@@ -35,11 +47,13 @@ mod renderer;
 mod window;
 
 pub use component::Component;
+#[cfg(feature = "engine")]
 pub use engine::{QmlEngine, WindowProperties};
 pub use error::{Error, Result};
+#[cfg(feature = "engine")]
 pub use js::JsImportMode;
 pub use model::{ListModel, ModelHandle, QmlListModel};
-pub use object::{ExternalObject, QObject, QmlObject, RustObject};
+pub use object::{BackendHost, ExternalObject, QObject, QmlObject, RustObject};
 pub use parser::{
     parse_document, parse_object, Assignment, Document, FunctionDeclaration, Import, ObjectDecl,
     PropertyDeclaration, PropertyKind, SignalDeclaration, ValueExpr,

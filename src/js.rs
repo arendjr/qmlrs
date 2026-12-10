@@ -1687,7 +1687,7 @@ fn is_identifier(value: &str) -> bool {
 /// live getters on the namespace object.  The scanner skips nested blocks,
 /// strings, templates and comments so declarations inside functions and
 /// expressions are not exported.
-fn top_level_declarations(source: &str) -> Vec<String> {
+pub(crate) fn top_level_declarations(source: &str) -> Vec<String> {
     let chars: Vec<char> = source.chars().collect();
     let mut declarations = Vec::new();
     let mut seen = HashSet::new();

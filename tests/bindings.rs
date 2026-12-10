@@ -1,3 +1,5 @@
+#![cfg(feature = "engine")]
+
 use std::cell::RefCell;
 use std::rc::Rc;
 

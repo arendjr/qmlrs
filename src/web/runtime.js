@@ -1,0 +1,2412 @@
+// qmlrs web runtime: shared by every compiled QML project.
+// Installing this module defines the global `QmlRs` object and the QML
+// constants (`Qt`, `Easing`, `Text`, ...).  User code is compiled to data by
+// `qmlproject`; the runtime turns that data into a live DOM tree.
+
+const QmlRs = (() => {
+  "use strict";
+
+  // -------------------------------------------------------------------------
+  // Prelude
+  // -------------------------------------------------------------------------
+
+  const Qt = {
+    AlignLeft: 0x1,
+    AlignRight: 0x2,
+    AlignHCenter: 0x4,
+    AlignJustify: 0x8,
+    AlignTop: 0x20,
+    AlignBottom: 0x40,
+    AlignVCenter: 0x80,
+    AlignCenter: 0x84,
+    LeftButton: 0x1,
+    RightButton: 0x2,
+    MiddleButton: 0x4,
+    NoButton: 0,
+    Horizontal: 1,
+    Vertical: 2,
+    NoModifier: 0,
+    ShiftModifier: 0x02000000,
+    ControlModifier: 0x04000000,
+    AltModifier: 0x08000000,
+    MetaModifier: 0x10000000,
+    Key_Escape: 0x01000000,
+    Key_Return: 0x01000004,
+    Key_Enter: 0x01000005,
+    Key_Backspace: 0x01000003,
+    Key_Tab: 0x01000001,
+    Key_Left: 0x01000012,
+    Key_Right: 0x01000014,
+    Key_Up: 0x01000013,
+    Key_Down: 0x01000015,
+    rgba(r, g, b, a) {
+      const byte = (v) => Math.max(0, Math.min(255, Math.round(v * 255)));
+      const alpha = a === undefined ? 1 : Math.max(0, Math.min(1, a));
+      return `rgba(${byte(r)},${byte(g)},${byte(b)},${alpha})`;
+    },
+    hsla(h, s, l, a) {
+      const alpha = a === undefined ? 1 : Math.max(0, Math.min(1, a));
+      h = (((h % 360) + 360) % 360) / 360;
+      const hue = (t) => {
+        if (t < 0) t += 1;
+        if (t > 1) t -= 1;
+        if (t < 1 / 6) return 6 * t;
+        if (t < 1 / 2) return 1;
+        if (t < 2 / 3) return (2 / 3 - t) * 6;
+        return 0;
+      };
+      const channel = (t) => {
+        if (s === 0) return l;
+        const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+        const p = 2 * l - q;
+        return p + (q - p) * hue(t);
+      };
+      return Qt.rgba(channel(h + 1 / 3), channel(h), channel(h - 1 / 3), alpha);
+    },
+    color(value) {
+      return value;
+    },
+    point(x, y) {
+      return { x, y };
+    },
+    size(width, height) {
+      return { width, height };
+    },
+    rect(x, y, width, height) {
+      return { x, y, width, height };
+    },
+    binding(fn) {
+      return fn;
+    },
+    quit() {
+      QmlRs.quitRequested = true;
+    },
+  };
+  globalThis.Qt = Qt;
+  globalThis.Text = {
+    AlignLeft: 1,
+    AlignRight: 2,
+    AlignHCenter: 4,
+    AlignJustify: 8,
+    AlignTop: 0x20,
+    AlignBottom: 0x40,
+    AlignVCenter: 0x80,
+    AlignCenter: 0x84,
+    ElideNone: 0,
+    ElideLeft: 1,
+    ElideMiddle: 2,
+    ElideRight: 3,
+    NoWrap: 0,
+    WordWrap: 1,
+    WrapAnywhere: 2,
+    WrapAtWordBoundaryOrAnywhere: 3,
+    PlainText: 0,
+    RichText: 1,
+    AutoText: 2,
+  };
+  globalThis.Image = {
+    Null: 0,
+    Ready: 1,
+    Loading: 2,
+    Error: 3,
+    Pad: 0,
+    PreserveAspectFit: 1,
+    PreserveAspectCrop: 2,
+    Tile: 3,
+    TileVertically: 4,
+    TileHorizontally: 5,
+  };
+  globalThis.ListView = { Vertical: 0, Horizontal: 1 };
+  globalThis.MouseArea = { LeftButton: 1, RightButton: 2, MiddleButton: 4 };
+  globalThis.Animation = { Infinite: -1, Once: 1 };
+  globalThis.Easing = {
+    Linear: 0,
+    InQuad: 1,
+    OutQuad: 2,
+    InOutQuad: 3,
+    InCubic: 4,
+    OutCubic: 5,
+    InOutCubic: 6,
+    InQuart: 7,
+    OutQuart: 8,
+    InOutQuart: 9,
+    OutBack: 10,
+    InBack: 11,
+    InOutBack: 12,
+    InSine: 13,
+    OutSine: 14,
+    InOutSine: 15,
+  };
+  globalThis.Gradient = { Vertical: 0, Horizontal: 1 };
+
+  // -------------------------------------------------------------------------
+  // Constants and utilities
+  // -------------------------------------------------------------------------
+
+  const VISUAL_TYPES = new Set([
+    "Item",
+    "FocusScope",
+    "Rectangle",
+    "Text",
+    "Image",
+    "MouseArea",
+    "Row",
+    "Column",
+    "Grid",
+    "ListView",
+    "TextInput",
+    "TextEdit",
+    "Window",
+    "ApplicationWindow",
+    "ShaderEffect",
+  ]);
+  const POSITIONERS = new Set(["Row", "Column", "Grid"]);
+  const ANIMATIONS = new Set([
+    "NumberAnimation",
+    "PropertyAnimation",
+    "ColorAnimation",
+    "SequentialAnimation",
+    "ParallelAnimation",
+  ]);
+
+  let components = {};
+  let defaults = {};
+  let wasmExports = null;
+  let wasmContext = null;
+  let wasmModels = null;
+  let rootNode = null;
+  let documentRoot = null;
+  let nextUid = 1;
+
+  let tracking = null;
+  const dependencyMap = new Map();
+  const dirtyBindings = new Set();
+  const allBindings = new Set();
+  let flushing = false;
+  let flushScheduled = false;
+  let renderRequested = false;
+  let frameLoopStarted = false;
+  const tweens = new Set();
+  const frameAnimations = new Set();
+
+  const exprCache = new Map();
+  const statementCache = new Map();
+  let measureCanvas = null;
+  let measureContext = null;
+
+  function keyFor(node, name) {
+    return node.uid + "\u0000" + name;
+  }
+
+  function track(node, name) {
+    if (tracking) tracking.add(keyFor(node, name));
+  }
+
+  function addDependency(key, binding) {
+    let set = dependencyMap.get(key);
+    if (!set) {
+      set = new Set();
+      dependencyMap.set(key, set);
+    }
+    set.add(binding);
+  }
+
+  function removeDependency(key, binding) {
+    const set = dependencyMap.get(key);
+    if (!set) return;
+    set.delete(binding);
+    if (!set.size) dependencyMap.delete(key);
+  }
+
+  function notify(node, name) {
+    const set = dependencyMap.get(keyFor(node, name));
+    if (set) for (const binding of set) dirtyBindings.add(binding);
+    requestFlush();
+  }
+
+  function requestFlush() {
+    if (!flushing && !flushScheduled) {
+      flushScheduled = true;
+      queueMicrotask(() => {
+        flushScheduled = false;
+        flush();
+      });
+    }
+  }
+
+  function requestRender() {
+    renderRequested = true;
+    requestFlush();
+  }
+
+  function compileExpr(source) {
+    let fn = exprCache.get(source);
+    if (!fn) {
+      fn = new Function("__scope", `with (__scope) { return (\n${source}\n); }`);
+      exprCache.set(source, fn);
+    }
+    return fn;
+  }
+
+  function compileStatements(source) {
+    let fn = statementCache.get(source);
+    if (!fn) {
+      fn = new Function("__scope", `with (__scope) {\n${source}\n}`);
+      statementCache.set(source, fn);
+    }
+    return fn;
+  }
+
+  function defineValue(scope, name, value) {
+    Object.defineProperty(scope, name, {
+      value,
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
+  }
+
+  function defineGetter(scope, name, getter) {
+    Object.defineProperty(scope, name, {
+      get: getter,
+      configurable: true,
+      enumerable: true,
+    });
+  }
+
+  function defineAccessor(scope, name, getter, setter) {
+    Object.defineProperty(scope, name, {
+      get: getter,
+      set: setter,
+      configurable: true,
+      enumerable: true,
+    });
+  }
+
+  function text(value) {
+    return value === undefined || value === null ? "" : String(value);
+  }
+
+  function asNode(value) {
+    return value && typeof value === "object" && value.__qmlNode ? value.__qmlNode : null;
+  }
+
+  function reportError(error, context) {
+    console.error(`qmlrs: ${context || "error"}:`, error);
+  }
+
+  // -------------------------------------------------------------------------
+  // Colors
+  // -------------------------------------------------------------------------
+
+  const NAMED_COLORS = {
+    transparent: [0, 0, 0, 0],
+    black: [0, 0, 0, 255],
+    white: [255, 255, 255, 255],
+    red: [255, 0, 0, 255],
+    green: [0, 128, 0, 255],
+    blue: [0, 0, 255, 255],
+    yellow: [255, 255, 0, 255],
+    gray: [128, 128, 128, 255],
+    grey: [128, 128, 128, 255],
+    orange: [255, 165, 0, 255],
+    purple: [128, 0, 128, 255],
+    pink: [255, 192, 203, 255],
+  };
+
+  function parseColor(value) {
+    if (value === undefined || value === null) return null;
+    if (Array.isArray(value)) return value;
+    const source = String(value).trim().toLowerCase();
+    if (NAMED_COLORS[source]) return NAMED_COLORS[source];
+    if (source.startsWith("#")) {
+      const hex = source.slice(1);
+      if (hex.length === 3 || hex.length === 4) {
+        const channels = hex.split("").map((digit) => parseInt(digit + digit, 16));
+        return [channels[0], channels[1], channels[2], channels.length === 4 ? channels[3] : 255];
+      }
+      if (hex.length === 6) {
+        return [
+          parseInt(hex.slice(0, 2), 16),
+          parseInt(hex.slice(2, 4), 16),
+          parseInt(hex.slice(4, 6), 16),
+          255,
+        ];
+      }
+      if (hex.length === 8) {
+        // QML uses #AARRGGBB.
+        return [
+          parseInt(hex.slice(2, 4), 16),
+          parseInt(hex.slice(4, 6), 16),
+          parseInt(hex.slice(6, 8), 16),
+          parseInt(hex.slice(0, 2), 16),
+        ];
+      }
+    }
+    const match = source.match(/^rgba?\(([^)]+)\)$/);
+    if (match) {
+      const parts = match[1].split(",").map((part) => parseFloat(part.trim()));
+      if (parts.length >= 3) {
+        return [parts[0], parts[1], parts[2], parts.length > 3 ? Math.round(parts[3] * 255) : 255];
+      }
+    }
+    return null;
+  }
+
+  function colorToCss(value) {
+    const color = parseColor(value);
+    if (!color) return value;
+    const [r, g, b, a] = color;
+    return a === 255 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${(a / 255).toFixed(3)})`;
+  }
+
+  // -------------------------------------------------------------------------
+  // Easing
+  // -------------------------------------------------------------------------
+
+  const EASING = [
+    (t) => t,
+    (t) => t * t,
+    (t) => t * (2 - t),
+    (t) => (t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t),
+    (t) => t * t * t,
+    (t) => 1 - Math.pow(1 - t, 3),
+    (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2),
+    (t) => t * t * t * t,
+    (t) => 1 - Math.pow(1 - t, 4),
+    (t) => (t < 0.5 ? 8 * t * t * t * t : 1 - Math.pow(-2 * t + 2, 4) / 2),
+    (t) => {
+      const c1 = 1.70158;
+      const c3 = c1 + 1;
+      return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+    },
+    (t) => {
+      const c1 = 1.70158;
+      const c3 = c1 + 1;
+      return c3 * t * t * t - c1 * t * t;
+    },
+    (t) => {
+      const c2 = 1.70158 * 1.525;
+      return t < 0.5
+        ? (Math.pow(2 * t, 2) * ((c2 + 1) * 2 * t - c2)) / 2
+        : (Math.pow(2 * t - 2, 2) * ((c2 + 1) * (t * 2 - 2) + c2) + 2) / 2;
+    },
+    (t) => 1 - Math.cos((t * Math.PI) / 2),
+    (t) => Math.sin((t * Math.PI) / 2),
+    (t) => -(Math.cos(Math.PI * t) - 1) / 2,
+  ];
+
+  function ease(easing, t) {
+    return (EASING[easing] || EASING[0])(Math.max(0, Math.min(1, t)));
+  }
+
+  // -------------------------------------------------------------------------
+  // Node
+  // -------------------------------------------------------------------------
+
+  class ComponentInstance {
+    constructor(component, parentInstance, extra) {
+      this.component = component;
+      this.parentInstance = parentInstance || null;
+      this.extra = extra || null;
+      this.ids = new Map();
+    }
+  }
+
+  class QmlNode {
+    constructor(def, instance, parent) {
+      this.uid = nextUid++;
+      this.def = def;
+      this.type = def.t;
+      this.instance = instance;
+      this.parent = parent || null;
+      this.props = Object.create(null);
+      this.bindings = new Map();
+      this.functions = new Map();
+      this.handlers = new Map();
+      this.signals = new Map();
+      this.children = [];
+      this.resources = [];
+      this.generated = [];
+      this.templates = Object.create(null);
+      this.behaviors = new Map();
+      this.element = null;
+      this.geom = { x: 0, y: 0, width: 0, height: 0 };
+      this.measuredWidth = 0;
+      this.measuredHeight = 0;
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      this.prepared = false;
+      this.initialized = false;
+      this._groups = new Map();
+      this._timer = null;
+      this._listeners = null;
+      this._pointerDown = false;
+      this.cssClass = def.css || null;
+      this.animState = null;
+      this.explicitProps = new Set((def.a || []).map(([name]) => name));
+
+      const base = defaults[this.type] || {};
+      for (const key of Object.keys(base)) this.props[key] = base[key];
+      for (const declaration of def.p || []) {
+        this.props[declaration[0]] = defaultForKind(declaration[1]);
+      }
+
+      this.proxy = new Proxy(Object.create(null), {
+        get: (_, key) => {
+          if (key === "__qmlNode") return this;
+          if (key === Symbol.toPrimitive) return () => text(this.props.text);
+          if (key === "toString") return () => text(this.props.text);
+          if (typeof key !== "string") return undefined;
+          return this.get(key);
+        },
+        set: (_, key, value) => {
+          if (typeof key === "string") this.set(key, value);
+          return true;
+        },
+        has: (_, key) => typeof key === "string" && this.has(key),
+        ownKeys: () => Object.keys(this.props),
+        getOwnPropertyDescriptor: () => ({
+          configurable: true,
+          enumerable: true,
+        }),
+      });
+    }
+
+    has(name) {
+      if (name === "parent" || name === "children") return true;
+      if (name in this.props) return true;
+      if (this.functions.has(name) || this.signals.has(name)) return true;
+      const prefix = name + ".";
+      for (const key of Object.keys(this.props)) {
+        if (key.startsWith(prefix)) return true;
+      }
+      return false;
+    }
+
+    get(name) {
+      if (name === "__qmlNode") return this;
+      if (name === "parent") return this.parent ? this.parent.proxy : null;
+      if (name === "children") return this.children.map((child) => child.proxy);
+      if (
+        name === "left" ||
+        name === "right" ||
+        name === "top" ||
+        name === "bottom" ||
+        name === "horizontalCenter" ||
+        name === "verticalCenter"
+      ) {
+        return this.proxy;
+      }
+      if (name === "implicitWidth") {
+        return this.measuredWidth || Number(this.props.implicitWidth) || 0;
+      }
+      if (name === "implicitHeight") {
+        return this.measuredHeight || Number(this.props.implicitHeight) || 0;
+      }
+      if (name === "width") {
+        track(this, "width");
+        if (!this.bindings.has("width") && !(this.props.width > 0)) {
+          return this.geom.width || this.measuredWidth || 0;
+        }
+        return this.props.width;
+      }
+      if (name === "height") {
+        track(this, "height");
+        if (!this.bindings.has("height") && !(this.props.height > 0)) {
+          return this.geom.height || this.measuredHeight || 0;
+        }
+        return this.props.height;
+      }
+      if (name in this.props) {
+        track(this, name);
+        return this.props[name];
+      }
+      if (this.functions.has(name)) return (...args) => this.callFunction(name, args);
+      if (this.signals.has(name)) return (...args) => this.emit(name, ...args);
+      if (this.type === "Timer" && ["start", "stop", "restart"].includes(name)) {
+        return () => this.timerMethod(name);
+      }
+      if (this.type === "ListModel") {
+        if (name === "get") return (index) => this.rows && this.rows[index];
+        if (name === "setProperty") {
+          return (index, role, value) => {
+            if (this.rows && this.rows[index]) {
+              this.rows[index][role] = value;
+              notify(this, "model");
+              refreshModels();
+            }
+          };
+        }
+        if (name === "append") {
+          return (row) => {
+            this.rows.push(row || {});
+            this.store("count", this.rows.length, { silent: true });
+            refreshModels();
+          };
+        }
+        if (name === "remove") {
+          return (index, count) => {
+            this.rows.splice(index, count === undefined ? 1 : count);
+            this.store("count", this.rows.length, { silent: true });
+            refreshModels();
+          };
+        }
+        if (name === "clear") {
+          return () => {
+            this.rows = [];
+            this.store("count", 0, { silent: true });
+            refreshModels();
+          };
+        }
+      }
+      if (
+        name === "anchors" ||
+        name === "font" ||
+        name === "border" ||
+        name === "sourceSize" ||
+        this.has(name + ".")
+      ) {
+        return this.group(name);
+      }
+      return undefined;
+    }
+
+    group(name) {
+      let group = this._groups.get(name);
+      if (!group) {
+        const parent = this;
+        group = new Proxy(Object.create(null), {
+          get: (_, key) => (typeof key === "string" ? parent.get(name + "." + key) : undefined),
+          set: (_, key, value) => {
+            if (typeof key === "string") parent.set(name + "." + key, value);
+            return true;
+          },
+          has: (_, key) => typeof key === "string" && parent.has(name + "." + key),
+          ownKeys: () => {
+            const prefix = name + ".";
+            const keys = new Set();
+            for (const key of Object.keys(parent.props)) {
+              if (key.startsWith(prefix)) keys.add(key.slice(prefix.length).split(".")[0]);
+            }
+            return [...keys];
+          },
+          getOwnPropertyDescriptor: () => ({
+            configurable: true,
+            enumerable: true,
+          }),
+        });
+        this._groups.set(name, group);
+      }
+      return group;
+    }
+
+    store(name, value, options) {
+      if (Object.is(this.props[name], value)) return;
+      if (options && options.fromBinding && this.initialized && this.behaviors.has(name)) {
+        startBehavior(this, name, value, this.behaviors.get(name));
+        return;
+      }
+      const previous = this.props[name];
+      this.props[name] = value;
+      notify(this, name);
+      if (!options || !options.silent) this.propertyChanged(name, previous, value);
+      requestRender();
+    }
+
+    set(name, value, options) {
+      if (!options || !options.fromAnimation) {
+        if (typeof name === "string" && name.startsWith("anchors.")) {
+          this.explicitProps.add(name);
+        }
+        const binding = this.bindings.get(name);
+        if (binding) this.removeBinding(binding);
+      }
+      if ((!options || !options.fromAnimation) && this.initialized) {
+        const behavior = this.behaviors.get(name);
+        if (behavior) {
+          startBehavior(this, name, value, behavior);
+          return;
+        }
+      }
+      this.store(name, value, options);
+    }
+
+    addBinding(name, source, options) {
+      const existing = this.bindings.get(name);
+      if (existing) this.removeBinding(existing);
+      const binding = {
+        node: this,
+        name,
+        source,
+        fn: compileExpr(source),
+        deps: new Set(),
+        value: undefined,
+        initial: Boolean(options && options.initial),
+      };
+      this.bindings.set(name, binding);
+      allBindings.add(binding);
+      dirtyBindings.add(binding);
+      return binding;
+    }
+
+    removeBinding(binding) {
+      for (const dep of binding.deps) removeDependency(dep, binding);
+      binding.deps.clear();
+      allBindings.delete(binding);
+      this.bindings.delete(binding.name);
+    }
+
+    propertyChanged(name, previous, value) {
+      if (name === "running") {
+        if (ANIMATIONS.has(this.type)) {
+          if (value) startAnimation(this);
+          else stopAnimation(this);
+        } else if (this.type === "FrameAnimation") {
+          if (value) frameAnimations.add(this);
+          else frameAnimations.delete(this);
+        } else if (this.type === "Timer") {
+          if (value) this.startTimer();
+          else this.stopTimer();
+        }
+      } else if (name === "state" && VISUAL_TYPES.has(this.type) && this.initialized) {
+        applyState(this, value);
+      } else if (name === "model" && this.type === "Repeater" && this.initialized) {
+        buildRepeater(this);
+      } else if (name === "model" && this.type === "ListView" && this.initialized) {
+        buildList(this);
+      } else if (
+        name === "text" &&
+        (this.type === "TextInput" || this.type === "TextEdit") &&
+        this.element &&
+        this.element.value !== text(value)
+      ) {
+        this.element.value = text(value);
+      }
+    }
+
+    emit(signal, ...args) {
+      const handlers = this.handlers.get(signal);
+      if (!handlers) return;
+      for (const handler of handlers) executeHandler(this, handler, args);
+    }
+
+    callFunction(name, args) {
+      const fn = this.functions.get(name);
+      if (!fn) return undefined;
+      const scope = this.scope();
+      for (let index = 0; index < fn.params.length; index += 1) {
+        defineValue(scope, fn.params[index], args[index]);
+      }
+      const previous = tracking;
+      tracking = null;
+      try {
+        return fn.compiled.call(this.proxy, scope);
+      } catch (error) {
+        reportError(error, `in ${this.type}.${name}`);
+        return undefined;
+      } finally {
+        tracking = previous;
+      }
+    }
+
+    scope(extra) {
+      const scope = Object.create(null);
+      const defined = new Set();
+      const define = (name, getter, setter) => {
+        if (defined.has(name)) return;
+        defined.add(name);
+        if (setter) defineAccessor(scope, name, getter, setter);
+        else defineGetter(scope, name, getter);
+      };
+
+      for (let instance = this.instance; instance; instance = instance.parentInstance) {
+        for (const [id, node] of instance.ids) {
+          define(
+            id,
+            () => node.proxy,
+            (value) => node.set(id, value),
+          );
+        }
+      }
+
+      for (let node = this; node; node = node.parent) {
+        const groups = new Set();
+        for (const key of Object.keys(node.props)) {
+          const base = key.split(".")[0];
+          if (base === key) {
+            define(
+              key,
+              () => node.get(key),
+              (value) => node.set(key, value),
+            );
+          } else if (!groups.has(base)) {
+            groups.add(base);
+            define(
+              base,
+              () => node.group(base),
+              (value) => node.set(base, value),
+            );
+          }
+        }
+        for (const name of node.functions.keys()) define(name, () => node.get(name));
+        for (const name of node.signals.keys()) define(name, () => node.get(name));
+      }
+
+      define("parent", () => (this.parent ? this.parent.proxy : null));
+      define("this", () => this.proxy);
+
+      for (let instance = this.instance; instance; instance = instance.parentInstance) {
+        for (const binding of instance.component.imports || []) {
+          if (binding.alias) {
+            define(binding.alias, () => binding.module);
+          } else {
+            for (const key of Object.keys(binding.module)) {
+              define(key, () => binding.module[key]);
+            }
+          }
+        }
+      }
+      if (wasmExports) define("wasm", () => wasmExports);
+      if (wasmContext) {
+        for (const name of Object.keys(wasmContext)) {
+          define(name, () => wasmContext[name]);
+        }
+      }
+
+      for (let instance = this.instance; instance; instance = instance.parentInstance) {
+        if (!instance.extra) continue;
+        for (const key of Object.keys(instance.extra)) {
+          Object.defineProperty(scope, key, {
+            get: () => instance.extra[key],
+            set: (value) => {
+              instance.extra[key] = value;
+            },
+            configurable: true,
+            enumerable: true,
+          });
+        }
+      }
+
+      if (extra) {
+        for (const key of Object.keys(extra)) {
+          Object.defineProperty(scope, key, {
+            get: () => extra[key],
+            set: (value) => {
+              extra[key] = value;
+            },
+            configurable: true,
+            enumerable: true,
+          });
+        }
+      }
+      return scope;
+    }
+
+    startTimer() {
+      this.stopTimer();
+      const interval = Math.max(0, Number(this.props.interval) || 0);
+      const repeat = Boolean(this.props.repeat);
+      const fire = () => {
+        this.emit("triggered");
+        if (!repeat) {
+          this.props.running = false;
+          this.stopTimer();
+        }
+      };
+      if (this.props.triggeredOnStart) fire();
+      this._timer = repeat ? setInterval(fire, interval) : setTimeout(fire, interval);
+    }
+
+    stopTimer() {
+      if (this._timer !== null) {
+        clearTimeout(this._timer);
+        clearInterval(this._timer);
+        this._timer = null;
+      }
+    }
+
+    timerMethod(name) {
+      if (name === "start") this.set("running", true);
+      else if (name === "stop") this.set("running", false);
+      else if (name === "restart") {
+        this.stopTimer();
+        this.startTimer();
+      }
+    }
+
+    ensureElement() {
+      if (this.element || !VISUAL_TYPES.has(this.type)) return this.element;
+      const doc = globalThis.document;
+      if (!doc) return null;
+      if (this.type === "Image") {
+        this.element = doc.createElement("img");
+      } else if (this.type === "TextInput" || this.type === "TextEdit") {
+        this.element = doc.createElement("input");
+        this.element.type = "text";
+      } else {
+        this.element = doc.createElement("div");
+      }
+      this.element.dataset.qmlrsType = this.type;
+      this.element.classList.add("qmlrs-item");
+      if (this.cssClass) this.element.classList.add(this.cssClass);
+      attachElement(this);
+      return this.element;
+    }
+  }
+
+  function defaultForKind(kind) {
+    if (kind === "int" || kind === "real") return 0;
+    if (kind === "bool") return false;
+    if (kind === "string" || kind === "url") return "";
+    if (kind === "list") return [];
+    return undefined;
+  }
+
+  // -------------------------------------------------------------------------
+  // Structure and preparation
+  // -------------------------------------------------------------------------
+
+  function instantiateComponent(componentId, parent, parentInstance, extra, overrideDef) {
+    const component = components[componentId];
+    if (!component) throw new Error(`unknown QML component '${componentId}'`);
+    const instance = new ComponentInstance(component, parentInstance, extra);
+    const node = createStructure(component.root, instance, parent);
+    prepareNode(node);
+    if (overrideDef) {
+      if (overrideDef.id) instance.ids.set(overrideDef.id, node);
+      applyOverrides(node, overrideDef);
+      for (const childDef of overrideDef.c || []) {
+        const child = createStructure(childDef, instance, node);
+        node.children.push(child);
+        prepareNode(child);
+      }
+    }
+    return node;
+  }
+
+  function createStructure(def, instance, parent) {
+    if (def.t.startsWith("@")) {
+      return instantiateComponent(
+        def.t.slice(1),
+        parent,
+        parent ? parent.instance : instance,
+        null,
+        def,
+      );
+    }
+    const node = new QmlNode(def, instance, parent);
+    if (def.id) instance.ids.set(def.id, node);
+    if (def.t === "Component" || def.t === "ListModel" || def.t === "ListElement") {
+      return node;
+    }
+    for (const childDef of def.c || []) {
+      node.children.push(createStructure(childDef, instance, node));
+    }
+    return node;
+  }
+
+  function applyOverrides(node, def) {
+    for (const [name, value] of def.a || []) applyAssignment(node, name, value);
+    for (const [name, fn] of Object.entries(def.f || {})) {
+      node.functions.set(name, {
+        params: fn.p || [],
+        body: fn.b,
+        compiled: compileStatements(fn.b),
+      });
+    }
+    for (const [signal, source, params] of def.h || []) {
+      addHandler(node, signal, source, params);
+    }
+    for (const [name, params] of Object.entries(def.s || {})) {
+      node.signals.set(name, params);
+    }
+    for (const [name, , defaultSource] of def.p || []) {
+      if (defaultSource !== null && defaultSource !== undefined && !node.bindings.has(name)) {
+        node.addBinding(name, defaultSource, { initial: true });
+      }
+    }
+  }
+
+  function addHandler(node, signal, source, params) {
+    let handlers = node.handlers.get(signal);
+    if (!handlers) {
+      handlers = [];
+      node.handlers.set(signal, handlers);
+    }
+    handlers.push({
+      signal,
+      source,
+      params: params || [],
+      compiled: compileStatements(source),
+    });
+  }
+
+  function prepareNode(node) {
+    if (node.prepared) return;
+    node.prepared = true;
+    if (node.type === "Component") {
+      node.template = node.def.c && node.def.c.length ? node.def.c[0] : null;
+      return;
+    }
+    if (node.type === "ListElement") return;
+
+    for (const [name, fn] of Object.entries(node.def.f || {})) {
+      node.functions.set(name, {
+        params: fn.p || [],
+        body: fn.b,
+        compiled: compileStatements(fn.b),
+      });
+    }
+    for (const [signal, source, params] of node.def.h || []) {
+      addHandler(node, signal, source, params);
+    }
+    for (const [name, params] of Object.entries(node.def.s || {})) {
+      node.signals.set(name, params);
+    }
+
+    for (const [name, value] of node.def.a || []) applyAssignment(node, name, value);
+    const assigned = new Set((node.def.a || []).map(([name]) => name));
+    for (const [name, , defaultSource] of node.def.p || []) {
+      if (defaultSource !== null && defaultSource !== undefined && !assigned.has(name)) {
+        node.addBinding(name, defaultSource, { initial: true });
+      }
+    }
+    for (const child of node.children) prepareNode(child);
+    if (node.type === "ListModel") initListModel(node);
+  }
+
+  function applyAssignment(node, name, value) {
+    if (value.e !== undefined) {
+      node.addBinding(name, value.e);
+    } else if (value.t !== undefined) {
+      node.templates[name] = value.t;
+    } else if (value.o !== undefined) {
+      const resource = createStructure(value.o, node.instance, node);
+      node.resources.push(resource);
+      prepareNode(resource);
+      node.props[name] = resource.proxy;
+    } else if (value.r !== undefined) {
+      const items = [];
+      for (const item of value.r) {
+        if (item.e !== undefined) {
+          items.push(evaluateExpression(node, item.e));
+        } else if (item.o !== undefined) {
+          const resource = createStructure(item.o, node.instance, node);
+          node.resources.push(resource);
+          prepareNode(resource);
+          items.push(resource.proxy);
+        }
+      }
+      node.props[name] = items;
+    }
+  }
+
+  function evaluateExpression(node, source) {
+    const previous = tracking;
+    tracking = null;
+    try {
+      return compileExpr(source).call(node.proxy, node.scope());
+    } catch (error) {
+      reportError(error, `while evaluating '${source}'`);
+      return undefined;
+    } finally {
+      tracking = previous;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Bindings
+  // -------------------------------------------------------------------------
+
+  function evaluateBinding(binding) {
+    const previous = tracking;
+    tracking = new Set();
+    let value;
+    try {
+      value = binding.fn.call(binding.node.proxy, binding.node.scope());
+    } catch (error) {
+      value = binding.value;
+      reportError(error, `while evaluating '${binding.source}'`);
+    }
+    const deps = tracking;
+    tracking = previous;
+    for (const dep of binding.deps) removeDependency(dep, binding);
+    binding.deps = deps;
+    for (const dep of deps) addDependency(dep, binding);
+    if (!Object.is(binding.value, value)) {
+      binding.value = value;
+      binding.node.store(binding.name, value, {
+        fromBinding: true,
+      });
+    }
+  }
+
+  function flushBindings() {
+    let guard = 0;
+    while (dirtyBindings.size && guard < 200) {
+      guard += 1;
+      const batch = [...dirtyBindings];
+      dirtyBindings.clear();
+      for (const binding of batch) evaluateBinding(binding);
+    }
+    if (guard >= 200) console.error("qmlrs: binding loop detected");
+  }
+
+  // -------------------------------------------------------------------------
+  // Initialization
+  // -------------------------------------------------------------------------
+
+  function initNode(node) {
+    if (node.initialized) return;
+    node.initialized = true;
+    if (node.type === "ListModel") {
+      initListModel(node);
+      return;
+    }
+    if (node.type === "Connections") {
+      initConnections(node);
+      return;
+    }
+    if (node.type === "Behavior") {
+      if (node.parent) node.parent.behaviors.set(node.props.property, node);
+      return;
+    }
+    if (node.type === "Repeater") {
+      buildRepeater(node);
+      return;
+    }
+    if (node.type === "ListView") {
+      buildList(node);
+      return;
+    }
+    if (node.type === "Timer") {
+      if (node.props.running) node.startTimer();
+      return;
+    }
+    if (node.type === "FrameAnimation") {
+      if (node.props.running) frameAnimations.add(node);
+      return;
+    }
+    if (ANIMATIONS.has(node.type)) {
+      if (node.props.running) startAnimation(node);
+    }
+    if (node.type === "Component") return;
+    if (node.props.state) applyState(node, node.props.state);
+    for (const child of node.children) initNode(child);
+    for (const resource of node.resources) initNode(resource);
+  }
+
+  function initListModel(node) {
+    if (node.rows) return;
+    node.rows = [];
+    for (const childDef of node.def.c || []) {
+      if (childDef.t !== "ListElement") continue;
+      const instance = new ComponentInstance(
+        { name: "ListElement", imports: node.instance.component.imports, root: childDef },
+        node.instance,
+        null,
+      );
+      const holder = new QmlNode({ t: "QtObject", a: childDef.a || [] }, instance, node);
+      prepareNode(holder);
+      const row = {};
+      for (const [name, binding] of holder.bindings) {
+        evaluateBinding(binding);
+        row[name] = binding.value;
+      }
+      node.rows.push(row);
+    }
+    node.props.count = node.rows.length;
+  }
+
+  function initConnections(node) {
+    const target = asNode(node.props.target);
+    if (!target) return;
+    for (const [signal, handlers] of node.handlers) {
+      for (const handler of handlers) {
+        const existing = target.handlers.get(signal) || [];
+        existing.push(handler);
+        target.handlers.set(signal, existing);
+      }
+    }
+  }
+
+  function modelRows(model) {
+    if (model === undefined || model === null) return [];
+    if (typeof model === "number") {
+      return Array.from({ length: Math.max(0, Math.floor(model)) }, (_, index) => index);
+    }
+    if (Array.isArray(model)) return model;
+    if (model.__qmlrsModel) return model.rows;
+    const node = asNode(model);
+    if (node) return node.rows || [];
+    return [];
+  }
+
+  function modelExtra(row, index) {
+    const extra = { index, modelData: row };
+    if (row && typeof row === "object" && !Array.isArray(row)) {
+      for (const key of Object.keys(row)) extra[key] = row[key];
+    }
+    return extra;
+  }
+
+  function instantiateTemplate(templateDef, parent, parentInstance, extra) {
+    const instance = new ComponentInstance(
+      {
+        name: "delegate",
+        imports: parentInstance ? parentInstance.component.imports : [],
+        root: templateDef,
+      },
+      parentInstance,
+      extra,
+    );
+    const node = createStructure(templateDef, instance, parent);
+    prepareNode(node);
+    return node;
+  }
+
+  function buildRepeater(repeater) {
+    const parent = repeater.parent;
+    for (const node of repeater.generated) {
+      if (parent) parent.generated = parent.generated.filter((child) => child !== node);
+      removeNode(node);
+    }
+    repeater.generated = [];
+    const template = repeater.templates.delegate;
+    if (!template) return;
+    const rows = modelRows(repeater.props.model);
+    for (let index = 0; index < rows.length; index += 1) {
+      const node = instantiateTemplate(
+        template,
+        parent,
+        repeater.instance,
+        modelExtra(rows[index], index),
+      );
+      repeater.generated.push(node);
+      if (parent) parent.generated.push(node);
+    }
+    repeater.props.count = rows.length;
+    flushBindings();
+    for (const node of repeater.generated) initNode(node);
+    flushBindings();
+  }
+
+  function buildList(list) {
+    for (const node of list.generated) removeNode(node);
+    list.generated = [];
+    const template = list.templates.delegate;
+    if (!template) return;
+    const rows = modelRows(list.props.model);
+    for (let index = 0; index < rows.length; index += 1) {
+      list.generated.push(
+        instantiateTemplate(template, list, list.instance, modelExtra(rows[index], index)),
+      );
+    }
+    list.props.count = rows.length;
+    flushBindings();
+    for (const node of list.generated) initNode(node);
+    flushBindings();
+  }
+
+  function removeNode(node) {
+    if (node.element && node.element.parentNode) {
+      node.element.parentNode.removeChild(node.element);
+    }
+    if (node._timer !== null) node.stopTimer();
+    for (const child of node.children) removeNode(child);
+    for (const generated of node.generated) removeNode(generated);
+  }
+
+  function refreshModels() {
+    const visit = (node) => {
+      if (node.type === "Repeater") buildRepeater(node);
+      else if (node.type === "ListView") buildList(node);
+      for (const child of node.children) visit(child);
+    };
+    if (rootNode) visit(rootNode);
+    requestRender();
+  }
+
+  // -------------------------------------------------------------------------
+  // Layout
+  // -------------------------------------------------------------------------
+
+  function effectiveWidth(node) {
+    if (node.props.width > 0 || node.bindings.has("width")) return Number(node.props.width) || 0;
+    return node.measuredWidth || 0;
+  }
+
+  function effectiveHeight(node) {
+    if (node.props.height > 0 || node.bindings.has("height")) {
+      return Number(node.props.height) || 0;
+    }
+    return node.measuredHeight || 0;
+  }
+
+  function measureText(node) {
+    const value = text(node.props.text);
+    const size = Number(node.props["font.pixelSize"]) || 16;
+    const family = node.props["font.family"] || "sans-serif";
+    const weight = node.props["font.bold"] ? "700" : "400";
+    const italic = node.props["font.italic"] ? "italic " : "";
+    const font = `${italic}${weight} ${size}px ${family}`;
+    let width = 0;
+    try {
+      const doc = globalThis.document;
+      if (doc) {
+        if (!measureCanvas) {
+          measureCanvas = doc.createElement("canvas");
+          measureContext = measureCanvas.getContext && measureCanvas.getContext("2d");
+        }
+        if (measureContext) {
+          measureContext.font = font;
+          width = measureContext.measureText(value).width;
+        }
+      }
+    } catch (_) {
+      // Measurement is unavailable; fall back to an estimate.
+    }
+    if (!width) width = value.length * size * 0.55;
+    const lineHeight = size * 1.25 * (Number(node.props.lineHeight) || 1);
+    const lines = Math.max(1, value.split("\n").length);
+    node.measuredWidth = Math.ceil(width);
+    node.measuredHeight = Math.ceil(lineHeight * lines);
+  }
+
+  function computeSizes(node) {
+    if (!VISUAL_TYPES.has(node.type)) {
+      for (const child of node.children) computeSizes(child);
+      return;
+    }
+    if (node.type === "Text" || node.type === "TextInput" || node.type === "TextEdit") {
+      measureText(node);
+    }
+    if (POSITIONERS.has(node.type)) {
+      for (const child of visibleChildren(node)) computeSizes(child);
+      const spacing = Number(node.props.spacing) || 0;
+      if (node.type === "Row") {
+        let width = 0;
+        let height = 0;
+        visibleChildren(node).forEach((child, index) => {
+          width += effectiveWidth(child) + (index ? spacing : 0);
+          height = Math.max(height, effectiveHeight(child));
+        });
+        node.measuredWidth = width;
+        node.measuredHeight = height;
+      } else if (node.type === "Column") {
+        let width = 0;
+        let height = 0;
+        visibleChildren(node).forEach((child, index) => {
+          height += effectiveHeight(child) + (index ? spacing : 0);
+          width = Math.max(width, effectiveWidth(child));
+        });
+        node.measuredWidth = width;
+        node.measuredHeight = height;
+      } else {
+        const columns = Math.max(1, Number(node.props.columns) || 0);
+        const columnSpacing = Number(node.props.columnSpacing) || spacing;
+        const rowSpacing = Number(node.props.rowSpacing) || spacing;
+        const widths = [];
+        const heights = [];
+        visibleChildren(node).forEach((child, index) => {
+          const column = index % columns;
+          const row = Math.floor(index / columns);
+          widths[column] = Math.max(widths[column] || 0, effectiveWidth(child));
+          heights[row] = Math.max(heights[row] || 0, effectiveHeight(child));
+        });
+        node.measuredWidth =
+          widths.reduce((sum, value) => sum + value, 0) +
+          Math.max(0, widths.length - 1) * columnSpacing;
+        node.measuredHeight =
+          heights.reduce((sum, value) => sum + value, 0) +
+          Math.max(0, heights.length - 1) * rowSpacing;
+      }
+    }
+    if (node.type === "ListView") {
+      let contentHeight = 0;
+      let contentWidth = 0;
+      const spacing = Number(node.props.spacing) || 0;
+      node.generated.forEach((child, index) => {
+        computeSizes(child);
+        contentHeight += effectiveHeight(child) + (index ? spacing : 0);
+        contentWidth = Math.max(contentWidth, effectiveWidth(child));
+      });
+      node.props.contentHeight = contentHeight;
+      node.props.contentWidth = contentWidth;
+    }
+    for (const child of visibleChildren(node)) computeSizes(child);
+  }
+
+  function visibleChildren(node) {
+    return [...node.children, ...node.generated].filter(
+      (child) => child.props.visible !== false && VISUAL_TYPES.has(child.type),
+    );
+  }
+
+  function layoutNode(node, parentX, parentY, parentWidth, parentHeight) {
+    if (!VISUAL_TYPES.has(node.type)) {
+      for (const child of node.children) {
+        layoutNode(child, parentX, parentY, parentWidth, parentHeight);
+      }
+      return;
+    }
+    if (node.type === "Window" || node.type === "ApplicationWindow") {
+      updateGeom(node, 0, 0, effectiveWidth(node), effectiveHeight(node));
+      for (const child of node.children) {
+        layoutNode(child, 0, 0, node.geom.width, node.geom.height);
+      }
+      return;
+    }
+    computeBox(node, parentX, parentY, parentWidth, parentHeight);
+    layoutContents(node);
+  }
+
+  function updateGeom(node, x, y, width, height) {
+    const geom = node.geom;
+    if (geom.x === x && geom.y === y && geom.width === width && geom.height === height) {
+      return;
+    }
+    geom.x = x;
+    geom.y = y;
+    geom.width = width;
+    geom.height = height;
+    // Bindings such as `width: parent.width` must observe anchor-derived and
+    // implicit sizes.  Notifying the dependent bindings lets another layout
+    // pass propagate the new geometry down the item tree.
+    notify(node, "x");
+    notify(node, "y");
+    notify(node, "width");
+    notify(node, "height");
+  }
+
+  function computeBox(node, parentX, parentY, parentWidth, parentHeight) {
+    let width = effectiveWidth(node);
+    let height = effectiveHeight(node);
+    let x = Number(node.props.x) || 0;
+    let y = Number(node.props.y) || 0;
+    const margins = Number(node.props["anchors.margins"]) || 0;
+
+    const fill = asNode(node.props["anchors.fill"]);
+    const center = asNode(node.props["anchors.centerIn"]);
+    if (fill && fill !== node) {
+      const left = margin(node, "leftMargin", margins);
+      const right = margin(node, "rightMargin", margins);
+      const top = margin(node, "topMargin", margins);
+      const bottom = margin(node, "bottomMargin", margins);
+      x = fill.geom.x + left - parentX;
+      y = fill.geom.y + top - parentY;
+      width = Math.max(0, fill.geom.width - left - right);
+      height = Math.max(0, fill.geom.height - top - bottom);
+    } else if (center && center !== node) {
+      x = center.geom.x + center.geom.width / 2 - width / 2 - parentX;
+      y = center.geom.y + center.geom.height / 2 - height / 2 - parentY;
+    } else {
+      const left = asNode(node.props["anchors.left"]);
+      const right = asNode(node.props["anchors.right"]);
+      const top = asNode(node.props["anchors.top"]);
+      const bottom = asNode(node.props["anchors.bottom"]);
+      const hcenter = asNode(node.props["anchors.horizontalCenter"]);
+      const vcenter = asNode(node.props["anchors.verticalCenter"]);
+      if (left && left !== node) {
+        x = left.geom.x + margin(node, "leftMargin", margins) - parentX;
+      }
+      if (right && right !== node) {
+        x =
+          right.geom.x + right.geom.width - width - margin(node, "rightMargin", margins) - parentX;
+      }
+      if (left && right && !node.bindings.has("width")) {
+        width = Math.max(
+          0,
+          right.geom.x +
+            right.geom.width -
+            margin(node, "rightMargin", margins) -
+            (left.geom.x + margin(node, "leftMargin", margins)),
+        );
+      }
+      if (top && top !== node) {
+        y = top.geom.y + margin(node, "topMargin", margins) - parentY;
+      }
+      if (bottom && bottom !== node) {
+        y =
+          bottom.geom.y +
+          bottom.geom.height -
+          height -
+          margin(node, "bottomMargin", margins) -
+          parentY;
+      }
+      if (top && bottom && !node.bindings.has("height")) {
+        height = Math.max(
+          0,
+          bottom.geom.y +
+            bottom.geom.height -
+            margin(node, "bottomMargin", margins) -
+            (top.geom.y + margin(node, "topMargin", margins)),
+        );
+      }
+      if (hcenter && hcenter !== node) {
+        x = hcenter.geom.x + hcenter.geom.width / 2 - width / 2 - parentX;
+      }
+      if (vcenter && vcenter !== node) {
+        y = vcenter.geom.y + vcenter.geom.height / 2 - height / 2 - parentY;
+      }
+    }
+    updateGeom(node, parentX + x, parentY + y, width, height);
+    return { width, height };
+  }
+
+  function layoutContents(node) {
+    if (node.type === "ListView") {
+      const spacing = Number(node.props.spacing) || 0;
+      const contentY = Number(node.props.contentY) || 0;
+      let offset = 0;
+      for (const child of node.generated) {
+        computeBox(child, node.geom.x, node.geom.y, node.geom.width, node.geom.height);
+        child.geom.x = node.geom.x + (Number(child.props.x) || 0);
+        child.geom.y = node.geom.y + offset - contentY;
+        layoutContents(child);
+        offset += effectiveHeight(child) + spacing;
+      }
+      return;
+    }
+    if (POSITIONERS.has(node.type)) {
+      layoutPositioner(node);
+      return;
+    }
+    for (const child of visibleChildren(node)) {
+      layoutNode(child, node.geom.x, node.geom.y, node.geom.width, node.geom.height);
+    }
+  }
+
+  function margin(node, name, fallback) {
+    const key = "anchors." + name;
+    if (!node.explicitProps.has(key)) return fallback;
+    const value = node.props[key];
+    return value === undefined ? fallback : Number(value) || 0;
+  }
+
+  function layoutPositioner(node) {
+    const children = visibleChildren(node);
+    const spacing = Number(node.props.spacing) || 0;
+    let x = 0;
+    let y = 0;
+    let rowHeight = 0;
+    const columns = Math.max(1, Number(node.props.columns) || 0);
+    const columnSpacing = Number(node.props.columnSpacing) || spacing;
+    const rowSpacing = Number(node.props.rowSpacing) || spacing;
+    children.forEach((child, index) => {
+      computeBox(child, node.geom.x, node.geom.y, node.geom.width, node.geom.height);
+      if (node.type === "Row") {
+        child.geom.x = node.geom.x + x;
+        child.geom.y = node.geom.y;
+        x += effectiveWidth(child) + spacing;
+      } else if (node.type === "Column") {
+        child.geom.x = node.geom.x;
+        child.geom.y = node.geom.y + y;
+        y += effectiveHeight(child) + spacing;
+      } else {
+        if (index % columns === 0 && index > 0) {
+          x = 0;
+          y += rowHeight + rowSpacing;
+          rowHeight = 0;
+        }
+        child.geom.x = node.geom.x + x;
+        child.geom.y = node.geom.y + y;
+        x += effectiveWidth(child) + columnSpacing;
+        rowHeight = Math.max(rowHeight, effectiveHeight(child));
+      }
+      layoutContents(child);
+    });
+  }
+
+  function layoutWithBindings() {
+    layoutAll();
+    if (dirtyBindings.size) {
+      flushBindings();
+      layoutAll();
+    }
+  }
+
+  function layoutAll() {
+    if (!rootNode) return;
+    computeSizes(rootNode);
+    layoutNode(rootNode, 0, 0, effectiveWidth(rootNode), effectiveHeight(rootNode));
+  }
+
+  // -------------------------------------------------------------------------
+  // Rendering
+  // -------------------------------------------------------------------------
+
+  function attachElement(node) {
+    if (!node.element) return;
+    let parent = node.parent;
+    while (parent && !parent.element) parent = parent.parent;
+    const target = parent && parent.element ? parent.element : documentRoot;
+    if (target && node.element.parentNode !== target) target.appendChild(node.element);
+  }
+
+  function renderNode(node) {
+    if (!VISUAL_TYPES.has(node.type)) {
+      for (const child of node.children) renderNode(child);
+      return;
+    }
+    if (node.type === "Window" || node.type === "ApplicationWindow") {
+      renderWindow(node);
+      for (const child of node.children) renderNode(child);
+      return;
+    }
+    const element = node.ensureElement();
+    if (!element) return;
+    const style = element.style;
+    const parent = node.parent;
+    const offX = parent && parent.geom ? parent.geom.x : 0;
+    const offY = parent && parent.geom ? parent.geom.y : 0;
+    style.position = "absolute";
+    style.left = `${node.geom.x - offX}px`;
+    style.top = `${node.geom.y - offY}px`;
+    style.width = `${node.geom.width}px`;
+    style.height = `${node.geom.height}px`;
+    style.boxSizing = "border-box";
+    style.opacity = String(node.props.opacity === undefined ? 1 : node.props.opacity);
+    style.zIndex = String(Number(node.props.z) || 0);
+    style.display = node.props.visible === false ? "none" : "block";
+    style.overflow = node.props.clip ? "hidden" : "visible";
+    style.transformOrigin = "0 0";
+    style.transform = transformCss(node);
+
+    if (node.type === "Rectangle") renderRectangle(node, style);
+    else if (node.type === "Text") renderText(node, style);
+    else if (node.type === "Image") renderImage(node, element, style);
+    else if (node.type === "MouseArea") renderMouseArea(node, element, style);
+    else if (node.type === "TextInput" || node.type === "TextEdit") {
+      renderTextInput(node, element, style);
+    } else if (node.type === "ListView") renderListView(node, element, style);
+    else if (node.type === "ShaderEffect") {
+      style.background = colorToCss(node.props.color || "#ffffff");
+    }
+
+    attachElement(node);
+    for (const child of node.children) renderNode(child);
+    for (const child of node.generated) renderNode(child);
+  }
+
+  function renderWindow(node) {
+    if (!documentRoot) return;
+    documentRoot.style.position = "relative";
+    documentRoot.style.width = `${Math.max(1, node.geom.width)}px`;
+    documentRoot.style.height = `${Math.max(1, node.geom.height)}px`;
+    documentRoot.style.overflow = "hidden";
+    documentRoot.style.background = colorToCss(node.props.color || "#ffffff");
+    if (node.cssClass) documentRoot.classList.add(node.cssClass);
+  }
+
+  function renderRectangle(node, style) {
+    const gradient = asNode(node.props.gradient);
+    if (gradient) {
+      const stops = gradient.children
+        .filter((child) => child.type === "GradientStop")
+        .map((child) => [Number(child.props.position) || 0, child.props.color])
+        .sort((left, right) => left[0] - right[0]);
+      if (stops.length) {
+        const direction = Number(gradient.props.orientation) === 1 ? "to right" : "to bottom";
+        const stopCss = stops
+          .map(([position, color]) => colorToCss(color) + " " + position * 100 + "%")
+          .join(", ");
+        style.background = "linear-gradient(" + direction + ", " + stopCss + ")";
+        return;
+      }
+    }
+    style.background = colorToCss(node.props.color || "#ffffff");
+    style.borderRadius = `${Number(node.props.radius) || 0}px`;
+    const borderWidth = Number(node.props["border.width"]) || 0;
+    style.border =
+      borderWidth > 0
+        ? `${borderWidth}px solid ${colorToCss(node.props["border.color"] || "#000000")}`
+        : "";
+  }
+
+  function renderText(node, style) {
+    style.color = colorToCss(node.props.color || "#000000");
+    style.fontSize = `${Number(node.props["font.pixelSize"]) || 16}px`;
+    style.fontFamily = node.props["font.family"] || "sans-serif";
+    style.fontWeight = node.props["font.bold"]
+      ? "700"
+      : String(Number(node.props["font.weight"]) || 400);
+    style.fontStyle = node.props["font.italic"] ? "italic" : "normal";
+    style.lineHeight = String(Number(node.props.lineHeight) || 1.25);
+    style.whiteSpace = Number(node.props.wrapMode) ? "pre-wrap" : "pre";
+    const alignment = Number(node.props.horizontalAlignment) || 0;
+    style.textAlign = alignment & 0x2 ? "right" : alignment & 0x4 ? "center" : "left";
+    const vertical = Number(node.props.verticalAlignment) || 0;
+    style.display = "flex";
+    style.flexDirection = "column";
+    style.justifyContent = vertical & 0x40 ? "flex-end" : vertical & 0x80 ? "center" : "flex-start";
+    style.overflow = "hidden";
+    if (node.element.textContent !== text(node.props.text)) {
+      node.element.textContent = text(node.props.text);
+    }
+  }
+
+  function renderImage(node, element, style) {
+    const fillMode = Number(node.props.fillMode) || 0;
+    style.objectFit =
+      fillMode === 1 ? "contain" : fillMode === 2 ? "cover" : fillMode === 3 ? "none" : "fill";
+    const source = text(node.props.source);
+    if (source && element.getAttribute("src") !== source) {
+      element.setAttribute("src", source);
+      element.onload = () => {
+        node.naturalWidth = element.naturalWidth || 0;
+        node.naturalHeight = element.naturalHeight || 0;
+        requestRender();
+      };
+    }
+  }
+
+  function renderMouseArea(node, element, style) {
+    style.background = "transparent";
+    style.cursor = cursorName(Number(node.props.cursorShape) || 0);
+    if (node._listeners) return;
+    node._listeners = true;
+    element.addEventListener("pointerdown", (event) => {
+      node._pointerDown = true;
+      node.store("pressed", true);
+      node.emit("pressed", mouseEvent(node, element, event));
+      if (element.setPointerCapture) element.setPointerCapture(event.pointerId);
+      event.stopPropagation();
+    });
+    element.addEventListener("pointerup", (event) => {
+      const wasDown = node._pointerDown;
+      node._pointerDown = false;
+      node.store("pressed", false);
+      node.emit("released", mouseEvent(node, element, event));
+      if (wasDown) node.emit("clicked", mouseEvent(node, element, event));
+      event.stopPropagation();
+    });
+    element.addEventListener("pointerenter", () => {
+      if (node.props.hoverEnabled) node.set("containsMouse", true);
+    });
+    element.addEventListener("pointerleave", () => {
+      if (node.props.hoverEnabled) node.set("containsMouse", false);
+    });
+  }
+
+  function mouseEvent(node, element, event) {
+    const bounds = element.getBoundingClientRect
+      ? element.getBoundingClientRect()
+      : { left: 0, top: 0 };
+    return {
+      x: event.clientX - bounds.left,
+      y: event.clientY - bounds.top,
+      button: event.button,
+      buttons: event.buttons,
+      accepted: true,
+    };
+  }
+
+  function cursorName(shape) {
+    if (shape === 2) return "pointer";
+    if (shape === 3) return "text";
+    if (shape === 13) return "crosshair";
+    if (shape === 17) return "move";
+    return "default";
+  }
+
+  function renderTextInput(node, element, style) {
+    style.color = colorToCss(node.props.color || "#000000");
+    style.fontSize = `${Number(node.props["font.pixelSize"]) || 16}px`;
+    style.fontFamily = node.props["font.family"] || "sans-serif";
+    style.fontWeight = node.props["font.bold"] ? "700" : "400";
+    style.fontStyle = node.props["font.italic"] ? "italic" : "normal";
+    style.background = "transparent";
+    style.border = "none";
+    style.outline = "none";
+    style.padding = "0";
+    const alignment = Number(node.props.horizontalAlignment) || 0;
+    style.textAlign = alignment & 0x2 ? "right" : alignment & 0x4 ? "center" : "left";
+    element.readOnly = Boolean(node.props.readOnly);
+    element.placeholder = text(node.props.placeholderText);
+    if (element.value !== text(node.props.text)) element.value = text(node.props.text);
+    if (node._listeners) return;
+    node._listeners = true;
+    element.addEventListener("input", () => node.set("text", element.value));
+    element.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        node.emit("accepted");
+        event.stopPropagation();
+      }
+    });
+    element.addEventListener("focus", () => node.set("activeFocus", true));
+    element.addEventListener("blur", () => node.set("activeFocus", false));
+  }
+
+  function renderListView(node, element, style) {
+    style.overflow = "hidden";
+    if (node._listeners) return;
+    node._listeners = true;
+    element.addEventListener(
+      "wheel",
+      (event) => {
+        const contentHeight = Number(node.props.contentHeight) || 0;
+        const max = Math.max(0, contentHeight - node.geom.height);
+        node.set(
+          "contentY",
+          Math.max(0, Math.min(max, (Number(node.props.contentY) || 0) + event.deltaY)),
+        );
+        event.preventDefault();
+      },
+      { passive: false },
+    );
+  }
+
+  function transformCss(node) {
+    const width = node.geom.width || effectiveWidth(node);
+    const height = node.geom.height || effectiveHeight(node);
+    let matrix = identity();
+    const rotation = Number(node.props.rotation) || 0;
+    const scale = Number(node.props.scale) || 1;
+    if (rotation || scale !== 1) {
+      matrix = multiply(matrix, translation(-width / 2, -height / 2));
+      matrix = multiply(matrix, rotationMatrix(rotation));
+      matrix = multiply(matrix, scaleMatrix(scale, scale));
+      matrix = multiply(matrix, translation(width / 2, height / 2));
+    }
+    for (const resource of node.resources) {
+      if (resource.type === "Rotation") {
+        const originX = Number(resource.props["origin.x"]) || 0;
+        const originY = Number(resource.props["origin.y"]) || 0;
+        matrix = multiply(matrix, translation(-originX, -originY));
+        matrix = multiply(matrix, rotationMatrix(Number(resource.props.angle) || 0));
+        matrix = multiply(matrix, translation(originX, originY));
+      } else if (resource.type === "Scale") {
+        const originX = Number(resource.props["origin.x"]) || 0;
+        const originY = Number(resource.props["origin.y"]) || 0;
+        matrix = multiply(matrix, translation(-originX, -originY));
+        matrix = multiply(
+          matrix,
+          scaleMatrix(Number(resource.props.xScale) || 1, Number(resource.props.yScale) || 1),
+        );
+        matrix = multiply(matrix, translation(originX, originY));
+      } else if (resource.type === "Translate") {
+        matrix = multiply(
+          matrix,
+          translation(Number(resource.props.x) || 0, Number(resource.props.y) || 0),
+        );
+      }
+    }
+    if (
+      matrix[0] === 1 &&
+      matrix[1] === 0 &&
+      matrix[2] === 0 &&
+      matrix[3] === 1 &&
+      matrix[4] === 0 &&
+      matrix[5] === 0
+    ) {
+      return "none";
+    }
+    return `matrix(${matrix.map((value) => Number(value.toFixed(5))).join(",")})`;
+  }
+
+  function identity() {
+    return [1, 0, 0, 1, 0, 0];
+  }
+  function translation(x, y) {
+    return [1, 0, 0, 1, x, y];
+  }
+  function rotationMatrix(degrees) {
+    const radians = (degrees * Math.PI) / 180;
+    const sin = Math.sin(radians);
+    const cos = Math.cos(radians);
+    return [cos, sin, -sin, cos, 0, 0];
+  }
+  function scaleMatrix(x, y) {
+    return [x, 0, 0, y, 0, 0];
+  }
+  function multiply(first, second) {
+    const [a0, b0, c0, d0, e0, f0] = first;
+    const [a1, b1, c1, d1, e1, f1] = second;
+    return [
+      a1 * a0 + c1 * b0,
+      b1 * a0 + d1 * b0,
+      a1 * c0 + c1 * d0,
+      b1 * c0 + d1 * d0,
+      a1 * e0 + c1 * f0 + e1,
+      b1 * e0 + d1 * f0 + f1,
+    ];
+  }
+
+  // -------------------------------------------------------------------------
+  // Handlers
+  // -------------------------------------------------------------------------
+
+  function executeHandler(node, handler, args) {
+    const scope = node.scope();
+    const names =
+      handler.params && handler.params.length ? handler.params : signalParams(handler.signal);
+    for (let index = 0; index < names.length; index += 1) {
+      defineValue(scope, names[index], args[index]);
+    }
+    const previous = tracking;
+    tracking = null;
+    try {
+      handler.compiled.call(node.proxy, scope);
+    } catch (error) {
+      reportError(error, `in signal handler on ${node.type}`);
+    } finally {
+      tracking = previous;
+    }
+  }
+
+  function signalParams(signal) {
+    return ["clicked", "pressed", "released", "positionChanged"].includes(signal) ? ["mouse"] : [];
+  }
+
+  // -------------------------------------------------------------------------
+  // Animations
+  // -------------------------------------------------------------------------
+
+  function startAnimation(node) {
+    if (!node.initialized || node.animState) return;
+    const state = { active: true, node, tweens: [] };
+    node.animState = state;
+    runAnimation(node, state, () => {
+      state.active = false;
+      node.animState = null;
+      node.props.running = false;
+      requestRender();
+    });
+  }
+
+  function stopAnimation(node) {
+    if (!node.animState) return;
+    node.animState.active = false;
+    for (const tween of node.animState.tweens) tweens.delete(tween);
+    node.animState = null;
+  }
+
+  function runAnimation(node, state, done) {
+    if (
+      ANIMATIONS.has(node.type) &&
+      (node.type === "SequentialAnimation" || node.type === "ParallelAnimation")
+    ) {
+      runGroup(node, state, done);
+    } else {
+      runSimpleAnimation(node, state, done);
+    }
+  }
+
+  function runGroup(group, state, done) {
+    const children = group.children.filter((child) => ANIMATIONS.has(child.type));
+    const loops = group.props.loops === undefined ? 1 : Number(group.props.loops);
+    let iteration = 0;
+    const runOnce = (finished) => {
+      if (!state.active) return;
+      if (!children.length) {
+        finished();
+        return;
+      }
+      if (group.type === "SequentialAnimation") {
+        const next = (index) => {
+          if (!state.active) return;
+          if (index >= children.length) {
+            finished();
+            return;
+          }
+          runChild(group, state, children[index], () => next(index + 1));
+        };
+        next(0);
+      } else {
+        let pending = children.length;
+        for (const child of children) {
+          runChild(group, state, child, () => {
+            pending -= 1;
+            if (pending === 0) finished();
+          });
+        }
+      }
+    };
+    const loop = () => {
+      if (!state.active) return;
+      runOnce(() => {
+        if (!state.active) return;
+        iteration += 1;
+        if (loops === -1 || iteration < loops) loop();
+        else done();
+      });
+    };
+    loop();
+  }
+
+  function runChild(group, state, child, done) {
+    const childState = { active: true, node: child, tweens: [] };
+    child.animState = childState;
+    runAnimation(child, childState, () => {
+      childState.active = false;
+      child.animState = null;
+      done();
+    });
+  }
+
+  function runSimpleAnimation(node, state, done) {
+    const targets = animationTargets(node);
+    if (!targets.length) {
+      done();
+      return;
+    }
+    const duration = Math.max(0, Number(node.props.duration) || 0);
+    const delay = Math.max(0, Number(node.props.delay) || 0);
+    const loops = node.props.loops === undefined ? 1 : Number(node.props.loops);
+    const easing = Number(node.props.easing) || 0;
+    const color =
+      node.type === "ColorAnimation" ||
+      targets.some(({ target, property }) => parseColor(target.props[property]) !== null);
+    let iteration = 0;
+
+    const startIteration = () => {
+      if (!state.active) return;
+      for (const tween of state.tweens) tweens.delete(tween);
+      state.tweens = [];
+      let pending = targets.length;
+      const start = performance.now() + delay;
+      for (const { target, property } of targets) {
+        const current = target.props[property];
+        const from =
+          node.props.from === undefined || node.props.from === null ? current : node.props.from;
+        const to = node.props.to === undefined ? current : node.props.to;
+        const tween = {
+          target,
+          property,
+          from,
+          to,
+          start,
+          duration,
+          easing,
+          color,
+          done: false,
+          onDone: () => {
+            pending -= 1;
+            if (pending === 0 && state.active) {
+              iteration += 1;
+              if (loops === -1 || iteration < loops) {
+                startIteration();
+              } else {
+                done();
+              }
+            }
+          },
+        };
+        tweens.add(tween);
+        state.tweens.push(tween);
+      }
+      if (duration === 0) {
+        for (const tween of state.tweens) {
+          if (!tween.done) {
+            tween.done = true;
+            tween.onDone();
+          }
+        }
+      }
+    };
+    startIteration();
+  }
+
+  function animationTargets(node) {
+    const target = asNode(node.props.target);
+    if (!target) return [];
+    return text(node.props.property || node.props.properties || "")
+      .split(",")
+      .map((property) => property.trim())
+      .filter(Boolean)
+      .map((property) => ({ target, property }));
+  }
+
+  function startBehavior(target, property, value, behavior) {
+    const animation = behavior.children.find((child) => ANIMATIONS.has(child.type));
+    const from = target.props[property];
+    const duration = Math.max(0, Number(animation ? animation.props.duration : 200) || 0);
+    const easing = Number(animation ? animation.props.easing : 5) || 0;
+    for (const tween of tweens) {
+      if (tween.target === target && tween.property === property) {
+        tweens.delete(tween);
+        if (tween.state) tween.state.tweens = tween.state.tweens.filter((item) => item !== tween);
+      }
+    }
+    const tween = {
+      target,
+      property,
+      from,
+      to: value,
+      start: performance.now(),
+      duration,
+      easing,
+      color: parseColor(from) !== null && parseColor(value) !== null,
+      behavior: true,
+      done: false,
+      state: null,
+    };
+    tweens.add(tween);
+    requestRender();
+  }
+
+  function updateTweens(now) {
+    for (const tween of [...tweens]) {
+      if (tween.done) continue;
+      if (now < tween.start) continue;
+      const t = tween.duration <= 0 ? 1 : Math.min(1, (now - tween.start) / tween.duration);
+      const eased = ease(tween.easing, t);
+      let value;
+      if (tween.color) {
+        const from = parseColor(tween.from) || [0, 0, 0, 255];
+        const to = parseColor(tween.to) || [0, 0, 0, 255];
+        value =
+          `rgba(${Math.round(from[0] + (to[0] - from[0]) * eased)},` +
+          `${Math.round(from[1] + (to[1] - from[1]) * eased)},` +
+          `${Math.round(from[2] + (to[2] - from[2]) * eased)},` +
+          `${((from[3] + (to[3] - from[3]) * eased) / 255).toFixed(3)})`;
+      } else {
+        value = Number(tween.from) + (Number(tween.to) - Number(tween.from)) * eased;
+      }
+      tween.target.store(tween.property, value, {
+        fromAnimation: true,
+        silent: true,
+      });
+      if (t >= 1) {
+        tween.done = true;
+        tweens.delete(tween);
+        if (tween.onDone) tween.onDone();
+        else requestRender();
+      }
+    }
+  }
+
+  function startFrameLoop() {
+    if (frameLoopStarted || typeof globalThis.requestAnimationFrame !== "function") return;
+    frameLoopStarted = true;
+    let lastFpsUpdate = performance.now();
+    let frames = 0;
+    const tick = (now) => {
+      globalThis.requestAnimationFrame(tick);
+      updateTweens(now);
+      frames += 1;
+      if (now - lastFpsUpdate >= 500) {
+        const fps = Math.round((frames * 1000) / (now - lastFpsUpdate));
+        for (const animation of frameAnimations) {
+          animation.store("fps", fps, { silent: true });
+        }
+        frames = 0;
+        lastFpsUpdate = now;
+      }
+      if (renderRequested) render();
+    };
+    globalThis.requestAnimationFrame(tick);
+  }
+
+  // -------------------------------------------------------------------------
+  // States (basic PropertyChanges support)
+  // -------------------------------------------------------------------------
+
+  function applyState(node, stateName) {
+    const states = node.props.states;
+    if (!Array.isArray(states)) return;
+    if (node._stateRestores) {
+      for (const restore of node._stateRestores) {
+        if (restore.source) {
+          restore.target.addBinding(restore.name, restore.source);
+        } else {
+          restore.target.set(restore.name, restore.value, { fromAnimation: true });
+        }
+      }
+      node._stateRestores = null;
+    }
+    const previousName = node._activeStateName || "";
+    node._activeStateName = stateName;
+    if (!stateName) return;
+    const state = states
+      .map(asNode)
+      .find((candidate) => candidate && candidate.props.name === stateName);
+    if (!state) return;
+
+    const restores = [];
+    const changes = [];
+    for (const change of state.children) {
+      if (change.type !== "PropertyChanges") continue;
+      const target = asNode(change.props.target) || node;
+      for (const [name, value] of change.def.a || []) {
+        if (name === "target" || value.e === undefined) continue;
+        const binding = target.bindings.get(name);
+        restores.push({
+          target,
+          name,
+          source: binding ? binding.source : null,
+          value: target.props[name],
+        });
+        const next = evaluateExpression(change, value.e);
+        changes.push({
+          target,
+          name,
+          previous: target.props[name],
+          value: next,
+        });
+        if (binding) target.removeBinding(binding);
+      }
+    }
+    node._stateRestores = restores;
+
+    const transition = findTransition(node, previousName, stateName);
+    const animations = transition
+      ? transition.children.filter((child) => ANIMATIONS.has(child.type))
+      : [];
+    for (const change of changes) {
+      const animation =
+        animations.find((candidate) => animationMatches(candidate, change.name)) ||
+        animations.find(
+          (candidate) => !text(candidate.props.property) && !text(candidate.props.properties),
+        );
+      if (
+        animation &&
+        (parseColor(change.previous) !== null || typeof change.previous === "number") &&
+        (parseColor(change.value) !== null || typeof change.value === "number")
+      ) {
+        startTween(change.target, change.name, change.previous, change.value, animation);
+      } else {
+        change.target.set(change.name, change.value, { fromAnimation: true });
+      }
+    }
+  }
+
+  function findTransition(node, from, to) {
+    const transitions = node.props.transitions;
+    if (!Array.isArray(transitions)) return null;
+    return (
+      transitions.map(asNode).find((transition) => {
+        if (!transition) return false;
+        const transitionFrom = text(transition.props.from) || "*";
+        const transitionTo = text(transition.props.to) || "*";
+        return (
+          (transitionFrom === "*" || transitionFrom === from) &&
+          (transitionTo === "*" || transitionTo === to)
+        );
+      }) || null
+    );
+  }
+
+  function animationMatches(animation, property) {
+    const names = `${text(animation.props.property)},${text(animation.props.properties)}`;
+    return names
+      .split(",")
+      .map((name) => name.trim())
+      .filter(Boolean)
+      .includes(property);
+  }
+
+  function startTween(target, property, from, to, animation) {
+    for (const tween of [...tweens]) {
+      if (tween.target === target && tween.property === property) tweens.delete(tween);
+    }
+    const duration = Math.max(0, Number(animation.props.duration) || 0);
+    const easing = Number(animation.props.easing) || 0;
+    tweens.add({
+      target,
+      property,
+      from,
+      to,
+      start: performance.now(),
+      duration,
+      easing,
+      color: parseColor(from) !== null && parseColor(to) !== null,
+      done: false,
+      state: null,
+    });
+    requestRender();
+  }
+
+  // -------------------------------------------------------------------------
+  // Public API
+  // -------------------------------------------------------------------------
+
+  // -------------------------------------------------------------------------
+  // WebAssembly backend bridge
+  // -------------------------------------------------------------------------
+
+  class WasmModel {
+    constructor(name, call) {
+      this.__qmlrsModel = name;
+      this._callBackend = call;
+      this._rows = null;
+    }
+
+    get rows() {
+      if (!this._rows) {
+        this._rows = this._callBackend({ op: "model_rows", model: this.__qmlrsModel });
+      }
+      return this._rows;
+    }
+
+    get count() {
+      return this.rows.length;
+    }
+
+    get(index) {
+      return this.rows[index];
+    }
+
+    invalidate() {
+      this._rows = null;
+    }
+  }
+
+  function invalidateWasm() {
+    if (wasmModels) {
+      for (const model of wasmModels.values()) model.invalidate();
+    }
+    for (const binding of allBindings) dirtyBindings.add(binding);
+    flushBindings();
+    refreshModels();
+    requestRender();
+  }
+
+  function installWasmBackend(exports) {
+    if (!exports || typeof exports.qmlrs_call !== "function") return null;
+    if (typeof exports.qmlrs_init === "function") exports.qmlrs_init();
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const call = (request) => {
+      const bytes = encoder.encode(JSON.stringify(request));
+      const pointer = exports.qmlrs_alloc(bytes.length);
+      new Uint8Array(exports.memory.buffer, pointer, bytes.length).set(bytes);
+      const packed = exports.qmlrs_call(pointer, bytes.length);
+      exports.qmlrs_free(pointer, bytes.length);
+      const resultPointer = Number(packed >> 32n);
+      const resultLength = Number(packed & 0xffffffffn);
+      const result = decoder.decode(
+        new Uint8Array(exports.memory.buffer, resultPointer, resultLength),
+      );
+      exports.qmlrs_free(resultPointer, resultLength);
+      const value = JSON.parse(result);
+      if (value && value.error) throw new Error(value.error);
+      return value;
+    };
+
+    const descriptor = call({ op: "context" });
+    const models = new Map();
+    wasmModels = models;
+    for (const name of descriptor.models || []) {
+      models.set(name, new WasmModel(name, call));
+    }
+    const fromWasm = (value) => {
+      if (value && typeof value === "object" && value.__model) {
+        let model = models.get(value.__model);
+        if (!model) {
+          model = new WasmModel(value.__model, call);
+          models.set(value.__model, model);
+        }
+        return model;
+      }
+      return value;
+    };
+
+    const context = Object.create(null);
+    for (const object of descriptor.objects || []) {
+      const proxy = Object.create(null);
+      for (const property of object.properties || []) {
+        Object.defineProperty(proxy, property, {
+          get: () => fromWasm(call({ op: "get", object: object.name, property })),
+          set: (value) => {
+            call({ op: "set", object: object.name, property, value });
+            invalidateWasm();
+          },
+          configurable: true,
+          enumerable: true,
+        });
+      }
+      for (const method of object.methods || []) {
+        proxy[method] = (...args) => {
+          const result = fromWasm(call({ op: "call", object: object.name, method, args }));
+          invalidateWasm();
+          return result;
+        };
+      }
+      context[object.name] = proxy;
+    }
+    return context;
+  }
+
+  function flush() {
+    if (flushing) return;
+    flushing = true;
+    try {
+      flushBindings();
+      layoutWithBindings();
+      renderAll();
+      renderRequested = false;
+    } finally {
+      flushing = false;
+    }
+  }
+
+  function renderAll() {
+    if (!rootNode) return;
+    renderNode(rootNode);
+  }
+
+  function render() {
+    const previous = flushing;
+    flushing = true;
+    try {
+      layoutWithBindings();
+      renderAll();
+    } finally {
+      flushing = previous;
+    }
+    renderRequested = false;
+  }
+
+  function run(options) {
+    components = options.components || {};
+    defaults = options.defaults || {};
+    wasmExports = options.wasm || null;
+    wasmContext = wasmExports ? installWasmBackend(wasmExports) : null;
+    documentRoot = globalThis.document ? globalThis.document.getElementById("qmlrs-root") : null;
+    if (options.title && globalThis.document) globalThis.document.title = options.title;
+    rootNode = instantiateComponent(options.root, null, null, null, null);
+    prepareNode(rootNode);
+    flushBindings();
+    initNode(rootNode);
+    flushBindings();
+    flush();
+    startFrameLoop();
+  }
+
+  function findById(id) {
+    const search = (node) => {
+      if (!node) return null;
+      if (node.def && node.def.id === id) return node;
+      for (const child of node.children) {
+        const found = search(child);
+        if (found) return found;
+      }
+      for (const child of node.generated) {
+        const found = search(child);
+        if (found) return found;
+      }
+      return null;
+    };
+    const node = search(rootNode);
+    return node ? node.proxy : null;
+  }
+
+  const api = {
+    run,
+    flush,
+    render,
+    findById,
+    get root() {
+      return rootNode ? rootNode.proxy : null;
+    },
+    quitRequested: false,
+  };
+  globalThis.QmlRs = api;
+  return api;
+})();
+
+export default QmlRs;

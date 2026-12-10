@@ -111,6 +111,26 @@ fn parses_multiline_ternary_bindings() {
 }
 
 #[test]
+fn comments_after_bindings_do_not_extend_the_expression() {
+    let document = parse_document(
+        r##"
+        Rectangle {
+            color: "#123456"
+
+            // A comment after a binding.
+            property int count: 1
+        }
+        "##,
+    )
+    .unwrap();
+    assert_eq!(
+        document.root.assignment("color").unwrap().value,
+        ValueExpr::Binding("\"#123456\"".into())
+    );
+    assert_eq!(document.root.properties.len(), 1);
+}
+
+#[test]
 fn reports_parse_errors() {
     let error = parse_document("Rectangle { width: 10 ").unwrap_err();
     assert!(error.to_string().contains("unterminated"));

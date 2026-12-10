@@ -1,3 +1,5 @@
+#![cfg(feature = "engine")]
+
 use std::fs;
 
 use qmlrs::{JsImportMode, QmlEngine, Value};

@@ -1,0 +1,12 @@
+[project]
+name = "texttransforms"
+entry = "Main.qml"
+title = "qmlrs — Transformed Text & Selection"
+
+[imports]
+paths = ["../common"]
+
+[web]
+output = "dist"
+minify = false
+js-imports = "esm"

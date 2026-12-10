@@ -1,0 +1,12 @@
+[project]
+name = "jsimport"
+entry = "Main.qml"
+title = "qmlrs — JavaScript Imports"
+
+[imports]
+paths = ["../common"]
+
+[web]
+output = "dist"
+minify = false
+js-imports = "esm"

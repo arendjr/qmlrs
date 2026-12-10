@@ -880,12 +880,15 @@ impl<'a> Parser<'a> {
         }) {
             return true;
         }
-        let mut chars = self.source[self.pos + 1..].chars().peekable();
-        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
-            chars.next();
+        let rest = self.source[self.pos + 1..].trim_start();
+        let mut chars = rest.chars();
+        let first = chars.next();
+        let second = chars.next();
+        if first == Some('/') && matches!(second, Some('/') | Some('*')) {
+            return false;
         }
         matches!(
-            chars.peek().copied(),
+            first,
             Some('?')
                 | Some(':')
                 | Some('+')

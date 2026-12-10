@@ -1,0 +1,12 @@
+[project]
+name = "gradients"
+entry = "Main.qml"
+title = "qmlrs — Gradients"
+
+[imports]
+paths = ["../common"]
+
+[web]
+output = "dist"
+minify = false
+js-imports = "esm"

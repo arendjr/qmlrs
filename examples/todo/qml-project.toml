@@ -1,0 +1,10 @@
+[project]
+name = "todo"
+entry = "Main.qml"
+title = "qmlrs — Todo"
+backend = "backend.rs"
+
+[web]
+output = "dist"
+minify = false
+js-imports = "esm"
