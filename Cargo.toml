@@ -28,8 +28,20 @@ image = { version = "0.25", default-features = false, features = [
 indexmap = "2.7"
 pollster = { version = "0.4", optional = true }
 thiserror = "2"
-wgpu = { version = "25", optional = true }
-winit = { version = "0.30", optional = true }
+wgpu = { version = "25", optional = true, default-features = false, features = [
+    "dx12",
+    "gles",
+    "metal",
+    "vulkan",
+    "wgsl",
+] }
+winit = { version = "0.30", optional = true, default-features = false, features = [
+    "rwh_06",
+    "x11",
+    "wayland",
+    "wayland-dlopen",
+    "wayland-csd-adwaita",
+] }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = [
@@ -93,4 +105,11 @@ harness = false
 required-features = ["renderer"]
 
 [profile.release]
-lto = "thin"
+# Size-oriented release profile: fat LTO plus one codegen unit remove
+# cross-crate duplication, while `opt-level = "s"` and stripped symbols
+# roughly halve the binary compared with the default release settings.
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+panic = "abort"
+strip = "symbols"

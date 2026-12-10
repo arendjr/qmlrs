@@ -404,13 +404,32 @@ The following are measurements from an Intel-based Framework laptop with an i7-1
 
 | Measurement                                        | Time        |
 | -------------------------------------------------- | ----------- |
-| Reactive full frame (counter + advance + GPU wait) | ~2–4 ms     |
-| Reactive p95 in the budget test                    | ~3–7.5 ms   |
-| Feature-example p95 range (release run)            | ~3.2–5.2 ms |
+| Reactive full frame (counter + advance + GPU wait) | ~1–2 ms     |
+| Reactive p95 in the budget test                    | ~2.8 ms     |
+| Feature-example p95 range (release run)            | ~1.3–2.8 ms |
 | 120 fps budget                                     | 8.33 ms     |
 
 That leaves substantial headroom at p95; the exact numbers vary with GPU,
 driver and system load.
+
+### Binary size
+
+Release builds use a size-oriented profile: fat LTO, a single codegen unit,
+`opt-level = "s"`, abort-on-panic, and symbol stripping. On Linux x86-64 the
+`jsimport` example is about **12 MB**, down from roughly 30 MB with the previous
+thin-LTO profile, while all feature examples still run well inside the 120 fps
+budget.
+
+```sh
+cargo build --release --example jsimport
+ls -lh target/release/examples/jsimport
+```
+
+The wgpu dependency enables the native backends (`vulkan`, `gles`, `dx12`,
+`metal`) plus the WGSL frontend; the wasm-only `webgpu` feature is not compiled.
+Winit keeps its normal X11 and Wayland support. `panic = "abort"` means
+release binaries cannot catch panics; downstream workspaces that need
+unwinding can override the release profile.
 
 ## Tests
 
