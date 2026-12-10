@@ -9,11 +9,8 @@ use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use cosmic_text::{
-    Align, Attrs, Buffer, Color as CosmicColor, Family, FontSystem, Metrics, Shaping, Style,
-    SwashCache, Weight,
-};
-use glyphon::{
-    Cache, ColorMode, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
+    Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache,
+    SwashContent, Weight,
 };
 use wgpu::util::DeviceExt;
 
@@ -143,6 +140,68 @@ fn vs_main(
 }
 "#;
 
+const TEXT_SHADER: &str = r#"
+struct Globals {
+    resolution: vec2<f32>,
+    padding: vec2<f32>,
+};
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(1) @binding(0) var glyph_atlas: texture_2d<f32>;
+@group(1) @binding(1) var glyph_sampler: sampler;
+
+struct VsIn {
+    @location(0) pos: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) clip: vec4<f32>,
+    @location(4) mode: f32,
+};
+
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) world: vec2<f32>,
+    @location(3) @interpolate(flat) clip: vec4<f32>,
+    @location(4) @interpolate(flat) mode: f32,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    let ndc = vec2<f32>(
+        in.pos.x / globals.resolution.x * 2.0 - 1.0,
+        1.0 - in.pos.y / globals.resolution.y * 2.0
+    );
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = in.uv;
+    out.color = in.color;
+    out.world = in.pos;
+    out.clip = in.clip;
+    out.mode = in.mode;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (
+        in.world.x < in.clip.x || in.world.y < in.clip.y
+        || in.world.x > in.clip.z || in.world.y > in.clip.w
+    ) {
+        discard;
+    }
+    if (in.mode < 0.5) {
+        let mask = textureSample(glyph_atlas, glyph_sampler, in.uv).a;
+        return vec4<f32>(in.color.rgb, in.color.a * mask);
+    }
+    if (in.mode < 1.5) {
+        let sample = textureSample(glyph_atlas, glyph_sampler, in.uv);
+        return vec4<f32>(sample.rgb * in.color.rgb, sample.a * in.color.a);
+    }
+    return in.color;
+}
+"#;
+
 const IMAGE_SHADER: &str = r#"
 struct Globals {
     resolution: vec2<f32>,
@@ -249,13 +308,47 @@ struct TextShapeKey {
     alignment: i32,
 }
 
-struct PreparedText {
+struct PreparedTextLayout<'a> {
     key: TextShapeKey,
     buffer: Buffer,
     left: f32,
     top: f32,
-    bounds: TextBounds,
-    color: CosmicColor,
+    text: &'a SceneText,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TextVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    color: [f32; 4],
+    clip: [f32; 4],
+    mode: f32,
+    _padding: [f32; 3],
+}
+
+#[derive(Clone, Copy)]
+struct AtlasGlyph {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    left: i32,
+    top: i32,
+    color: bool,
+}
+
+struct GlyphAtlas {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    size: u32,
+    glyphs: HashMap<CacheKey, AtlasGlyph>,
+    shelf_x: u32,
+    shelf_y: u32,
+    shelf_height: u32,
 }
 
 /// A renderer for QML scenes.  It owns pipelines and glyph atlases but not a
@@ -287,12 +380,238 @@ pub struct WgpuRenderer {
     quad_buffer: wgpu::Buffer,
     font_system: FontSystem,
     swash_cache: SwashCache,
-    atlas: TextAtlas,
-    text_renderer: TextRenderer,
-    viewport: Viewport,
-    _cache: Cache,
+    glyph_atlas: GlyphAtlas,
+    text_pipeline: wgpu::RenderPipeline,
+    text_vertex_buffer: wgpu::Buffer,
+    text_vertex_capacity: usize,
     text_cache: HashMap<TextShapeKey, Buffer>,
     format: wgpu::TextureFormat,
+}
+
+impl GlyphAtlas {
+    fn new(device: &wgpu::Device) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("qmlrs glyph atlas layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("qmlrs glyph sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let size = 1024;
+        let (texture, view, bind_group) = create_glyph_texture(device, size, &layout, &sampler);
+        Self {
+            texture,
+            view,
+            bind_group,
+            layout,
+            sampler,
+            size,
+            glyphs: HashMap::new(),
+            shelf_x: 0,
+            shelf_y: 0,
+            shelf_height: 0,
+        }
+    }
+
+    fn grow(&mut self, device: &wgpu::Device) -> bool {
+        if self.size >= 4096 {
+            return false;
+        }
+        self.size *= 2;
+        let (texture, view, bind_group) =
+            create_glyph_texture(device, self.size, &self.layout, &self.sampler);
+        self.texture = texture;
+        self.view = view;
+        self.bind_group = bind_group;
+        self.glyphs.clear();
+        self.shelf_x = 0;
+        self.shelf_y = 0;
+        self.shelf_height = 0;
+        true
+    }
+
+    fn ensure_glyph(
+        &mut self,
+        queue: &wgpu::Queue,
+        font_system: &mut FontSystem,
+        cache: &mut SwashCache,
+        key: CacheKey,
+    ) -> Option<AtlasGlyph> {
+        if let Some(glyph) = self.glyphs.get(&key) {
+            return Some(*glyph);
+        }
+        let image = cache.get_image(font_system, key).as_ref()?;
+        let width = image.placement.width;
+        let height = image.placement.height;
+        if width == 0 || height == 0 {
+            let glyph = AtlasGlyph {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                left: image.placement.left,
+                top: image.placement.top,
+                color: false,
+            };
+            self.glyphs.insert(key, glyph);
+            return Some(glyph);
+        }
+
+        const PADDING: u32 = 1;
+        let allocation_width = width + PADDING * 2;
+        let allocation_height = height + PADDING * 2;
+        if self.shelf_x + allocation_width > self.size {
+            self.shelf_x = 0;
+            self.shelf_y += self.shelf_height;
+            self.shelf_height = 0;
+        }
+        if self.shelf_y + allocation_height > self.size {
+            return None;
+        }
+
+        let glyph = AtlasGlyph {
+            x: self.shelf_x + PADDING,
+            y: self.shelf_y + PADDING,
+            width,
+            height,
+            left: image.placement.left,
+            top: image.placement.top,
+            color: matches!(image.content, SwashContent::Color),
+        };
+
+        let pixel_count = (width * height) as usize;
+        let mut pixels = vec![0u8; pixel_count * 4];
+        match image.content {
+            SwashContent::Color => {
+                let copy = image.data.len().min(pixels.len());
+                pixels[..copy].copy_from_slice(&image.data[..copy]);
+            }
+            _ => {
+                let channels = (image.data.len() / pixel_count.max(1)).max(1);
+                for index in 0..pixel_count {
+                    let alpha = image.data[index * channels];
+                    pixels[index * 4] = 255;
+                    pixels[index * 4 + 1] = 255;
+                    pixels[index * 4 + 2] = 255;
+                    pixels[index * 4 + 3] = alpha;
+                }
+            }
+        }
+        write_glyph_pixels(
+            queue,
+            &self.texture,
+            glyph.x,
+            glyph.y,
+            width,
+            height,
+            &pixels,
+        );
+
+        self.shelf_x += allocation_width;
+        self.shelf_height = self.shelf_height.max(allocation_height);
+        self.glyphs.insert(key, glyph);
+        Some(glyph)
+    }
+}
+
+fn create_glyph_texture(
+    device: &wgpu::Device,
+    size: u32,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("qmlrs glyph atlas"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("qmlrs glyph atlas bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (texture, view, bind_group)
+}
+
+fn write_glyph_pixels(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+) {
+    let unpadded_row = width * 4;
+    let padded_row = unpadded_row.div_ceil(256) * 256;
+    let mut padded = vec![0u8; (padded_row * height) as usize];
+    for row in 0..height as usize {
+        let source = row * unpadded_row as usize;
+        let destination = row * padded_row as usize;
+        padded[destination..destination + unpadded_row as usize]
+            .copy_from_slice(&pixels[source..source + unpadded_row as usize]);
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        &padded,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded_row),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 impl WgpuRenderer {
@@ -570,14 +889,65 @@ impl WgpuRenderer {
             ..Default::default()
         });
 
-        let cache = Cache::new(device);
-        let mut atlas = TextAtlas::with_color_mode(device, queue, &cache, format, ColorMode::Web);
-        let mut text_renderer =
-            TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
-        let viewport = Viewport::new(device, &cache);
-        let mut font_system = FontSystem::new();
+        let font_system = FontSystem::new();
         let swash_cache = SwashCache::new();
-        let _ = (&mut text_renderer, &mut font_system);
+        let glyph_atlas = GlyphAtlas::new(device);
+
+        let text_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("qmlrs text shader"),
+            source: wgpu::ShaderSource::Wgsl(TEXT_SHADER.into()),
+        });
+        let text_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("qmlrs text pipeline layout"),
+            bind_group_layouts: &[&uniform_bind_group_layout, &glyph_atlas.layout],
+            push_constant_ranges: &[],
+        });
+        let text_attributes = wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Float32x2,
+            2 => Float32x4,
+            3 => Float32x4,
+            4 => Float32
+        ];
+        let text_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("qmlrs text pipeline"),
+            layout: Some(&text_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &text_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: size_of::<TextVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &text_attributes,
+                }],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &text_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+        let text_vertex_capacity = 4096;
+        let text_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("qmlrs text vertices"),
+            size: (text_vertex_capacity * size_of::<TextVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         Ok(Self {
             rect_pipeline,
@@ -606,10 +976,10 @@ impl WgpuRenderer {
             quad_buffer,
             font_system,
             swash_cache,
-            atlas,
-            text_renderer,
-            viewport,
-            _cache: cache,
+            glyph_atlas,
+            text_pipeline,
+            text_vertex_buffer,
+            text_vertex_capacity,
             text_cache: HashMap::new(),
             format,
         })
@@ -860,47 +1230,7 @@ impl WgpuRenderer {
             );
         }
 
-        self.viewport.update(
-            queue,
-            Resolution {
-                width: width.max(1),
-                height: height.max(1),
-            },
-        );
-
-        let (mut prepared, mut text_cache) = self.prepare_text(text_items, width, height)?;
-        {
-            let text_areas: Vec<TextArea<'_>> = prepared
-                .iter()
-                .map(|prepared| TextArea {
-                    buffer: &prepared.buffer,
-                    left: prepared.left,
-                    top: prepared.top,
-                    scale: 1.0,
-                    bounds: prepared.bounds,
-                    default_color: prepared.color,
-                    custom_glyphs: &[],
-                })
-                .collect();
-            self.text_renderer
-                .prepare(
-                    device,
-                    queue,
-                    &mut self.font_system,
-                    &mut self.atlas,
-                    &self.viewport,
-                    text_areas,
-                    &mut self.swash_cache,
-                )
-                .map_err(|error| Error::Renderer(error.to_string()))?;
-        }
-        if text_cache.len() + prepared.len() > 512 {
-            text_cache.clear();
-        }
-        for prepared in prepared.drain(..) {
-            text_cache.insert(prepared.key, prepared.buffer);
-        }
-        self.text_cache = text_cache;
+        let text_vertex_count = self.prepare_text(device, queue, text_items, width, height)?;
 
         let background = scene.background.to_linear();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -954,12 +1284,15 @@ impl WgpuRenderer {
                     }
                 }
             }
-            self.text_renderer
-                .render(&self.atlas, &self.viewport, &mut pass)
-                .map_err(|error| Error::Renderer(error.to_string()))?;
+            if text_vertex_count > 0 {
+                pass.set_pipeline(&self.text_pipeline);
+                pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                pass.set_bind_group(1, &self.glyph_atlas.bind_group, &[]);
+                pass.set_vertex_buffer(0, self.text_vertex_buffer.slice(..));
+                pass.draw(0..text_vertex_count as u32, 0..1);
+            }
         }
         queue.submit(Some(encoder.finish()));
-        self.atlas.trim();
         drop(image_textures);
         Ok(())
     }
@@ -1026,14 +1359,17 @@ impl WgpuRenderer {
 
     fn prepare_text(
         &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         text_items: Vec<&SceneText>,
         width: u32,
         height: u32,
-    ) -> Result<(Vec<PreparedText>, HashMap<TextShapeKey, Buffer>)> {
-        let mut prepared = Vec::new();
+    ) -> Result<usize> {
         let mut cache = std::mem::take(&mut self.text_cache);
+        let mut layouts = Vec::new();
+
         for text in text_items {
-            if text.text.is_empty() {
+            if text.text.is_empty() && text.cursor.is_none() {
                 continue;
             }
             let font_size = text.font_size.max(1.0);
@@ -1113,32 +1449,235 @@ impl WgpuRenderer {
             } else {
                 0.0
             };
-            let bounds = match text.clip {
-                Some(clip) => TextBounds {
-                    left: clip.x.max(0.0) as i32,
-                    top: clip.y.max(0.0) as i32,
-                    right: clip.right().min(width as f32) as i32,
-                    bottom: clip.bottom().min(height as f32) as i32,
-                },
-                None => TextBounds {
-                    left: 0,
-                    top: 0,
-                    right: width as i32,
-                    bottom: height as i32,
-                },
-            };
-            let [r, g, b, a] = text.color.to_rgba8();
-            prepared.push(PreparedText {
+            layouts.push(PreparedTextLayout {
                 key,
                 buffer,
                 left: text.bounds.x + horizontal_shift,
                 top: text.bounds.y + vertical_shift,
-                bounds,
-                color: CosmicColor::rgba(r, g, b, a),
+                text,
             });
         }
-        Ok((prepared, cache))
+
+        let vertices = loop {
+            if let Some(vertices) = self.build_text_vertices(&layouts, width, height, queue) {
+                break vertices;
+            }
+            if !self.glyph_atlas.grow(device) {
+                break Vec::new();
+            }
+        };
+
+        if cache.len() + layouts.len() > 512 {
+            cache.clear();
+        }
+        for layout in layouts.drain(..) {
+            cache.insert(layout.key, layout.buffer);
+        }
+        self.text_cache = cache;
+
+        if vertices.len() > self.text_vertex_capacity {
+            self.text_vertex_capacity = vertices.len().next_power_of_two();
+            self.text_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("qmlrs text vertices"),
+                size: (self.text_vertex_capacity * size_of::<TextVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !vertices.is_empty() {
+            queue.write_buffer(&self.text_vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        }
+        Ok(vertices.len())
     }
+
+    fn build_text_vertices(
+        &mut self,
+        layouts: &[PreparedTextLayout<'_>],
+        width: u32,
+        height: u32,
+        queue: &wgpu::Queue,
+    ) -> Option<Vec<TextVertex>> {
+        let mut vertices = Vec::new();
+        let page_clip = Rect::new(0.0, 0.0, width as f32, height as f32);
+
+        for layout in layouts {
+            let text = layout.text;
+            let clip = text.clip.unwrap_or(page_clip);
+            let clip_array = [clip.x, clip.y, clip.right(), clip.bottom()];
+            let [r, g, b, a] = text.color.to_linear();
+            let color = [r, g, b, a * text.opacity];
+            let [sr, sg, sb, sa] = text.selection_color.to_linear();
+            let selection_color = [sr, sg, sb, sa * text.opacity];
+            let [cr, cg, cb, _] = text.color.to_linear();
+            let cursor_color = [cr, cg, cb, text.opacity];
+            let selection = text.selection.map(|(start, end)| {
+                (
+                    char_to_byte(&text.text, start),
+                    char_to_byte(&text.text, end),
+                )
+            });
+            let line_starts = line_char_starts(&layout.buffer);
+
+            if let Some((selection_start, selection_end)) = selection {
+                for run in layout.buffer.layout_runs() {
+                    let line_start = line_starts.get(run.line_i).copied().unwrap_or(0);
+                    for glyph in run.glyphs {
+                        let start = glyph.start.min(run.text.len());
+                        let end = glyph.end.min(run.text.len());
+                        let glyph_start = line_start + run.text[..start].chars().count();
+                        let glyph_end = line_start + run.text[..end].chars().count();
+                        if glyph_start < selection_end && glyph_end > selection_start {
+                            push_text_quad(
+                                text.transform,
+                                TextQuad {
+                                    rect: [
+                                        layout.left + glyph.x,
+                                        layout.top + run.line_top,
+                                        layout.left + glyph.x + glyph.w,
+                                        layout.top + run.line_top + run.line_height,
+                                    ],
+                                    uv: [[0.0, 0.0]; 4],
+                                    color: selection_color,
+                                    clip: clip_array,
+                                    mode: 2.0,
+                                },
+                                &mut vertices,
+                            );
+                        }
+                    }
+                }
+            }
+
+            for run in layout.buffer.layout_runs() {
+                for glyph in run.glyphs {
+                    let physical = glyph.physical((layout.left, layout.top), 1.0);
+                    let atlas = self.glyph_atlas.ensure_glyph(
+                        queue,
+                        &mut self.font_system,
+                        &mut self.swash_cache,
+                        physical.cache_key,
+                    )?;
+                    if atlas.width == 0 || atlas.height == 0 {
+                        continue;
+                    }
+                    let x0 = physical.x as f32 + atlas.left as f32;
+                    let y0 = physical.y as f32 + run.line_y.round() - atlas.top as f32;
+                    let x1 = x0 + atlas.width as f32;
+                    let y1 = y0 + atlas.height as f32;
+                    let size = self.glyph_atlas.size as f32;
+                    let u0 = (atlas.x as f32 + 0.5) / size;
+                    let v0 = (atlas.y as f32 + 0.5) / size;
+                    let u1 = (atlas.x as f32 + atlas.width as f32 - 0.5) / size;
+                    let v1 = (atlas.y as f32 + atlas.height as f32 - 0.5) / size;
+                    push_text_quad(
+                        text.transform,
+                        TextQuad {
+                            rect: [x0, y0, x1, y1],
+                            uv: [[u0, v0], [u1, v0], [u0, v1], [u1, v1]],
+                            color,
+                            clip: clip_array,
+                            mode: if atlas.color { 1.0 } else { 0.0 },
+                        },
+                        &mut vertices,
+                    );
+                }
+            }
+
+            if let Some(cursor) = text.cursor {
+                let caret = text
+                    .carets
+                    .iter()
+                    .rfind(|caret| caret.index == cursor)
+                    .or_else(|| {
+                        text.carets
+                            .iter()
+                            .min_by_key(|caret| caret.index.abs_diff(cursor))
+                    });
+                if let Some(caret) = caret {
+                    push_text_quad(
+                        text.transform,
+                        TextQuad {
+                            rect: [
+                                text.bounds.x + caret.x,
+                                text.bounds.y + caret.y,
+                                text.bounds.x + caret.x + 1.2,
+                                text.bounds.y + caret.y + caret.line_height,
+                            ],
+                            uv: [[0.0, 0.0]; 4],
+                            color: cursor_color,
+                            clip: clip_array,
+                            mode: 2.0,
+                        },
+                        &mut vertices,
+                    );
+                }
+            }
+        }
+        Some(vertices)
+    }
+}
+
+struct TextQuad {
+    rect: [f32; 4],
+    uv: [[f32; 2]; 4],
+    color: [f32; 4],
+    clip: [f32; 4],
+    mode: f32,
+}
+
+fn push_text_quad(
+    transform: crate::scene::Transform2D,
+    quad: TextQuad,
+    vertices: &mut Vec<TextVertex>,
+) {
+    let TextQuad {
+        rect: [x0, y0, x1, y1],
+        uv: [uv0, uv1, uv2, uv3],
+        color,
+        clip,
+        mode,
+    } = quad;
+    let point = |x: f32, y: f32| {
+        let (x, y) = transform.apply(x, y);
+        [x, y]
+    };
+    let top_left = point(x0, y0);
+    let top_right = point(x1, y0);
+    let bottom_left = point(x0, y1);
+    let bottom_right = point(x1, y1);
+    let vertex = |pos: [f32; 2], uv: [f32; 2]| TextVertex {
+        pos,
+        uv,
+        color,
+        clip,
+        mode,
+        _padding: [0.0; 3],
+    };
+    vertices.extend_from_slice(&[
+        vertex(top_left, uv0),
+        vertex(top_right, uv1),
+        vertex(bottom_left, uv2),
+        vertex(top_right, uv1),
+        vertex(bottom_right, uv3),
+        vertex(bottom_left, uv2),
+    ]);
+}
+
+fn char_to_byte(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+fn line_char_starts(buffer: &Buffer) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(buffer.lines.len());
+    let mut offset = 0usize;
+    for line in &buffer.lines {
+        starts.push(offset);
+        offset += line.text().chars().count() + 1;
+    }
+    starts
 }
 
 fn push_shader_effect_vertices(

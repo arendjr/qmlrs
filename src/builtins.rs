@@ -228,6 +228,16 @@ pub(crate) fn default_properties(type_name: &str) -> IndexMap<String, PropertySl
                     props.insert("wrapMode".into(), number(0.0));
                     props.insert("readOnly".into(), boolean(false));
                     props.insert("activeFocus".into(), boolean(false));
+                    props.insert("cursorPosition".into(), number(0.0));
+                    props.insert("cursorVisible".into(), boolean(true));
+                    props.insert("selectionStart".into(), number(-1.0));
+                    props.insert("selectionEnd".into(), number(-1.0));
+                    props.insert("selectedText".into(), string(""));
+                    props.insert("selectByMouse".into(), boolean(true));
+                    props.insert(
+                        "selectionColor".into(),
+                        color(Color::rgba(0.2, 0.45, 0.95, 0.35)),
+                    );
                 }
                 "TextInput" => {
                     props.insert("text".into(), string(""));
@@ -235,11 +245,15 @@ pub(crate) fn default_properties(type_name: &str) -> IndexMap<String, PropertySl
                     props.insert("color".into(), color(Color::BLACK));
                     props.insert(
                         "selectionColor".into(),
-                        color(Color::from_rgba8(0, 120, 215, 255)),
+                        color(Color::rgba(0.2, 0.45, 0.95, 0.35)),
                     );
                     props.insert("selectedTextColor".into(), color(Color::WHITE));
                     props.insert("cursorVisible".into(), boolean(true));
                     props.insert("cursorPosition".into(), number(0.0));
+                    props.insert("selectionStart".into(), number(-1.0));
+                    props.insert("selectionEnd".into(), number(-1.0));
+                    props.insert("selectedText".into(), string(""));
+                    props.insert("selectByMouse".into(), boolean(true));
                     props.insert("readOnly".into(), boolean(false));
                     props.insert("activeFocus".into(), boolean(false));
                     props.insert("echoMode".into(), number(0.0));

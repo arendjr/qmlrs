@@ -7,7 +7,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 use crate::engine::QmlEngine;
@@ -47,6 +47,7 @@ pub(crate) fn run(engine: QmlEngine, options: RunOptions) -> Result<()> {
         options,
         gpu: None,
         cursor: (0.0, 0.0),
+        modifiers: ModifiersState::default(),
         last_frame: Instant::now(),
         frame_interval: Duration::from_secs_f64(1.0 / target_fps as f64),
         error: None,
@@ -65,6 +66,7 @@ struct App {
     options: RunOptions,
     gpu: Option<GpuState>,
     cursor: (f32, f32),
+    modifiers: ModifiersState,
     last_frame: Instant,
     frame_interval: Duration,
     error: Option<Error>,
@@ -186,6 +188,9 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
@@ -193,9 +198,11 @@ impl ApplicationHandler for App {
             } => {
                 if let Some(engine) = self.engine.as_mut() {
                     let result = match state {
-                        ElementState::Pressed => {
-                            engine.pointer_pressed(self.cursor.0, self.cursor.1)
-                        }
+                        ElementState::Pressed => engine.pointer_pressed_with_modifiers(
+                            self.cursor.0,
+                            self.cursor.1,
+                            self.modifiers.shift_key(),
+                        ),
                         ElementState::Released => {
                             engine.pointer_released(self.cursor.0, self.cursor.1)
                         }
@@ -219,21 +226,31 @@ impl ApplicationHandler for App {
                 window.request_redraw();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let control = self.modifiers.control_key();
                 let key = match &event.logical_key {
                     Key::Named(NamedKey::Backspace) => Some("Backspace"),
                     Key::Named(NamedKey::Delete) => Some("Delete"),
                     Key::Named(NamedKey::ArrowLeft) => Some("Left"),
                     Key::Named(NamedKey::ArrowRight) => Some("Right"),
+                    Key::Named(NamedKey::Home) => Some("Home"),
+                    Key::Named(NamedKey::End) => Some("End"),
                     Key::Named(NamedKey::Enter) => Some("Enter"),
                     Key::Named(NamedKey::Escape) => Some("Escape"),
+                    Key::Character(text) if control && text.as_str().eq_ignore_ascii_case("a") => {
+                        Some("SelectAll")
+                    }
                     _ => None,
                 };
                 if let Some(engine) = self.engine.as_mut() {
                     let result = if let Some(key) = key {
-                        engine.handle_key(key)
-                    } else if let Some(text) = event.text.as_ref() {
-                        if text.chars().any(|c| !c.is_control()) {
-                            engine.insert_text(text)
+                        engine.handle_key_with_modifiers(key, self.modifiers.shift_key(), control)
+                    } else if !control {
+                        if let Some(text) = event.text.as_ref() {
+                            if text.chars().any(|c| !c.is_control()) {
+                                engine.insert_text(text)
+                            } else {
+                                Ok(false)
+                            }
                         } else {
                             Ok(false)
                         }

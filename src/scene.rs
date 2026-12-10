@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, Weight};
+use cosmic_text::{Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, Weight};
 
 use crate::model::model_from_value;
 use crate::object::{ObjectData, QmlObject};
@@ -157,6 +157,27 @@ pub struct ImageData {
     pub pixels: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextCaret {
+    /// Character index in the text.
+    pub index: usize,
+    /// Caret x offset from the text layout origin.
+    pub x: f32,
+    /// Top of the caret line.
+    pub y: f32,
+    pub line_height: f32,
+}
+
+struct CaretLayout<'a> {
+    text: &'a str,
+    font_size: f32,
+    family: &'a str,
+    bold: bool,
+    italic: bool,
+    wrap_width: Option<f32>,
+    alignment: i32,
+}
+
 #[derive(Debug, Clone)]
 pub struct SceneText {
     pub bounds: Rect,
@@ -171,6 +192,11 @@ pub struct SceneText {
     pub wrap_mode: i32,
     pub clip: Option<Rect>,
     pub opacity: f32,
+    pub transform: Transform2D,
+    pub carets: Vec<TextCaret>,
+    pub cursor: Option<usize>,
+    pub selection: Option<(usize, usize)>,
+    pub selection_color: Color,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +279,17 @@ impl Scene {
         })
     }
 
+    /// Caret positions for a text input/editor, in its local (untransformed)
+    /// coordinate space relative to the item rectangle.
+    pub fn text_carets(&self, node_id: u64) -> Option<&[TextCaret]> {
+        self.items.iter().find_map(|item| match item {
+            SceneItem::Text { node_id: id, text } if *id == node_id && !text.carets.is_empty() => {
+                Some(text.carets.as_slice())
+            }
+            _ => None,
+        })
+    }
+
     pub fn input_at(&self, x: f32, y: f32, kind: InputKind) -> Option<&InputArea> {
         self.input_areas.iter().rev().find(|area| {
             let (local_x, local_y) = area.transform.inverse().apply(x, y);
@@ -273,9 +310,21 @@ struct TextMeasureKey {
     wrap_width: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextCaretKey {
+    text: String,
+    font_size: u32,
+    family: String,
+    bold: bool,
+    italic: bool,
+    wrap_width: Option<u32>,
+    alignment: i32,
+}
+
 pub(crate) struct TextMeasurer {
     font_system: FontSystem,
     cache: HashMap<TextMeasureKey, (f32, f32)>,
+    carets: HashMap<TextCaretKey, Vec<TextCaret>>,
 }
 
 impl TextMeasurer {
@@ -283,6 +332,7 @@ impl TextMeasurer {
         Self {
             font_system: FontSystem::new(),
             cache: HashMap::new(),
+            carets: HashMap::new(),
         }
     }
 
@@ -348,6 +398,70 @@ impl TextMeasurer {
         self.cache.insert(key, measurement);
         measurement
     }
+
+    fn caret_positions(&mut self, spec: CaretLayout<'_>) -> Vec<TextCaret> {
+        let CaretLayout {
+            text,
+            font_size,
+            family,
+            bold,
+            italic,
+            wrap_width,
+            alignment,
+        } = spec;
+        let font_size = font_size.max(1.0);
+        let wrap_width = wrap_width.map(|width| width.max(0.0));
+        let key = TextCaretKey {
+            text: text.to_string(),
+            font_size: font_size.to_bits(),
+            family: family.to_string(),
+            bold,
+            italic,
+            wrap_width: wrap_width.map(f32::to_bits),
+            alignment,
+        };
+        if let Some(carets) = self.carets.get(&key) {
+            return carets.clone();
+        }
+
+        let line_height = (font_size * 1.25).max(1.0);
+        let metrics = Metrics::new(font_size, line_height);
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_size(&mut self.font_system, wrap_width, None);
+        let family = match family {
+            "" | "sans-serif" | "Sans" => Family::SansSerif,
+            "serif" => Family::Serif,
+            "monospace" => Family::Monospace,
+            other => Family::Name(other),
+        };
+        let mut attrs = Attrs::new().family(family);
+        if bold {
+            attrs = attrs.weight(Weight::BOLD);
+        }
+        if italic {
+            attrs = attrs.style(Style::Italic);
+        }
+        let align = match alignment & 0xF {
+            2 => Some(Align::Right),
+            4 => Some(Align::Center),
+            8 => Some(Align::Justified),
+            _ => Some(Align::Left),
+        };
+        buffer.set_rich_text(
+            &mut self.font_system,
+            [(text, attrs.clone())],
+            &attrs,
+            Shaping::Advanced,
+            align,
+        );
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        let carets = layout_carets(&buffer, line_height);
+        if self.carets.len() >= 512 {
+            self.carets.clear();
+        }
+        self.carets.insert(key, carets.clone());
+        carets
+    }
 }
 
 pub(crate) fn build(
@@ -387,6 +501,7 @@ pub(crate) fn build(
     let mut painter = Painter {
         scene: &mut scene,
         map: layout.map,
+        text: layout.text,
         image_cache: layout.image_cache,
     };
     let clip = if bool_prop(root, "clip") {
@@ -887,6 +1002,7 @@ impl<'a> Layout<'a> {
 struct Painter<'a> {
     scene: &'a mut Scene,
     map: HashMap<u64, Rect>,
+    text: &'a mut TextMeasurer,
     image_cache: HashMap<PathBuf, Option<Rc<ImageData>>>,
 }
 
@@ -1052,6 +1168,11 @@ impl<'a> Painter<'a> {
                         wrap_mode,
                         clip: inherited_clip,
                         opacity,
+                        transform,
+                        carets: Vec::new(),
+                        cursor: None,
+                        selection: None,
+                        selection_color: Color::TRANSPARENT,
                     };
                     self.scene.items.push(SceneItem::Text {
                         node_id,
@@ -1082,7 +1203,81 @@ impl<'a> Painter<'a> {
                 } else {
                     text.clone()
                 };
-                if !display.is_empty() {
+                if !display.is_empty() || has_focus {
+                    let font_size = data
+                        .property("font.pixelSize")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(16.0) as f32;
+                    let font_family = data
+                        .property("font.family")
+                        .and_then(Value::as_str)
+                        .unwrap_or("sans-serif")
+                        .to_string();
+                    let bold = data
+                        .property("font.bold")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let italic = data
+                        .property("font.italic")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let horizontal_alignment = data
+                        .property("horizontalAlignment")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(1) as i32;
+                    let vertical_alignment = 0x80;
+                    let wrap_mode = 0;
+                    let wrap_width = None;
+                    let (text_width, text_height) = self.text.measure(
+                        &display,
+                        font_size,
+                        &font_family,
+                        bold,
+                        italic,
+                        wrap_width,
+                    );
+                    let horizontal_shift = match horizontal_alignment & 0xF {
+                        2 => (rect.width - text_width).max(0.0),
+                        4 => ((rect.width - text_width) / 2.0).max(0.0),
+                        _ => 0.0,
+                    };
+                    let vertical_shift = ((rect.height - text_height) / 2.0).max(0.0);
+                    let mut carets = self.text.caret_positions(CaretLayout {
+                        text: &display,
+                        font_size,
+                        family: &font_family,
+                        bold,
+                        italic,
+                        wrap_width,
+                        alignment: horizontal_alignment,
+                    });
+                    for caret in &mut carets {
+                        caret.x += horizontal_shift;
+                        caret.y += vertical_shift;
+                    }
+                    let cursor_position = data
+                        .property("cursorPosition")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0) as usize;
+                    let cursor_visible = data
+                        .property("cursorVisible")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let selection_start = data
+                        .property("selectionStart")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(-1);
+                    let selection_end = data
+                        .property("selectionEnd")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(-1);
+                    let selection = (selection_start >= 0 && selection_end >= 0)
+                        .then_some((
+                            selection_start.min(selection_end) as usize,
+                            selection_start.max(selection_end) as usize,
+                        ))
+                        .filter(|(start, end)| start != end);
                     self.scene.items.push(SceneItem::Text {
                         node_id,
                         text: SceneText {
@@ -1093,58 +1288,24 @@ impl<'a> Painter<'a> {
                                 .and_then(color_value)
                                 .unwrap_or(Color::BLACK)
                                 .with_alpha(if text.is_empty() { 0.45 } else { 1.0 }),
-                            font_size: data
-                                .property("font.pixelSize")
-                                .and_then(Value::as_f64)
-                                .unwrap_or(16.0) as f32,
-                            font_family: data
-                                .property("font.family")
-                                .and_then(Value::as_str)
-                                .unwrap_or("sans-serif")
-                                .to_string(),
-                            bold: data
-                                .property("font.bold")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            italic: data
-                                .property("font.italic")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            horizontal_alignment: data
-                                .property("horizontalAlignment")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(1)
-                                as i32,
-                            vertical_alignment: 0x80,
-                            wrap_mode: 0,
+                            font_size,
+                            font_family,
+                            bold,
+                            italic,
+                            horizontal_alignment,
+                            vertical_alignment,
+                            wrap_mode,
                             clip: Some(rect),
                             opacity,
+                            transform,
+                            carets,
+                            cursor: (has_focus && cursor_visible).then_some(cursor_position),
+                            selection,
+                            selection_color: data
+                                .property("selectionColor")
+                                .and_then(color_value)
+                                .unwrap_or(Color::rgba(0.2, 0.45, 0.95, 0.35)),
                         },
-                    });
-                }
-                if has_focus {
-                    let cursor_pos = data
-                        .property("cursorPosition")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0) as usize;
-                    let cursor_x = rect.x + 2.0 + cursor_pos as f32 * 8.0;
-                    self.scene.items.push(SceneItem::Rect {
-                        node_id,
-                        bounds: Rect::new(
-                            cursor_x,
-                            rect.y + 2.0,
-                            1.0,
-                            (rect.height - 4.0).max(1.0),
-                        ),
-                        color: data
-                            .property("color")
-                            .and_then(color_value)
-                            .unwrap_or(Color::BLACK),
-                        gradient: None,
-                        radius: 0.0,
-                        clip: Some(rect),
-                        opacity,
-                        transform,
                     });
                 }
             }
@@ -1367,6 +1528,99 @@ fn transform_bounds(rect: Rect, transform: Transform2D) -> Rect {
         .map(|p| p.1)
         .fold(f32::NEG_INFINITY, f32::max);
     Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+pub(crate) fn layout_carets(buffer: &Buffer, default_line_height: f32) -> Vec<TextCaret> {
+    let mut line_starts = Vec::with_capacity(buffer.lines.len());
+    let mut char_offset = 0usize;
+    for line in &buffer.lines {
+        line_starts.push(char_offset);
+        char_offset += line.text().chars().count() + 1;
+    }
+    let total_chars = char_offset.saturating_sub(1);
+
+    let mut carets = Vec::new();
+    let mut saw_run = false;
+    let mut last_run = None;
+    for run in buffer.layout_runs() {
+        saw_run = true;
+        last_run = Some((run.line_top, run.line_height, run.line_w));
+        let Some(&line_start) = line_starts.get(run.line_i) else {
+            continue;
+        };
+        for glyph in run.glyphs {
+            let start = glyph.start.min(run.text.len());
+            let end = glyph.end.min(run.text.len());
+            push_caret(
+                &mut carets,
+                TextCaret {
+                    index: line_start + run.text[..start].chars().count(),
+                    x: glyph.x,
+                    y: run.line_top,
+                    line_height: run.line_height,
+                },
+            );
+            let end_x = if run.rtl { glyph.x } else { glyph.x + glyph.w };
+            push_caret(
+                &mut carets,
+                TextCaret {
+                    index: line_start + run.text[..end].chars().count(),
+                    x: end_x,
+                    y: run.line_top,
+                    line_height: run.line_height,
+                },
+            );
+        }
+        let run_end_index = run
+            .glyphs
+            .last()
+            .map(|glyph| line_start + run.text[..glyph.end.min(run.text.len())].chars().count())
+            .unwrap_or(line_start);
+        push_caret(
+            &mut carets,
+            TextCaret {
+                index: run_end_index,
+                x: run.line_w,
+                y: run.line_top,
+                line_height: run.line_height,
+            },
+        );
+    }
+
+    if !saw_run {
+        push_caret(
+            &mut carets,
+            TextCaret {
+                index: 0,
+                x: 0.0,
+                y: 0.0,
+                line_height: default_line_height,
+            },
+        );
+    } else if !carets.iter().any(|caret| caret.index == total_chars) {
+        let (y, line_height, width) = last_run.unwrap_or((0.0, default_line_height, 0.0));
+        push_caret(
+            &mut carets,
+            TextCaret {
+                index: total_chars,
+                x: width,
+                y,
+                line_height,
+            },
+        );
+    }
+    carets
+}
+
+fn push_caret(carets: &mut Vec<TextCaret>, caret: TextCaret) {
+    if carets.iter().any(|existing| {
+        existing.index == caret.index
+            && (existing.x - caret.x).abs() < 0.01
+            && (existing.y - caret.y).abs() < 0.01
+    }) {
+        return;
+    }
+    carets.push(caret);
 }
 
 fn visual_children(node: &QmlObject) -> Vec<QmlObject> {

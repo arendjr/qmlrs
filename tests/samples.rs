@@ -171,6 +171,90 @@ fn transforms_example_builds_non_identity_transforms() {
 }
 
 #[test]
+fn texttransforms_example_transforms_glyphs_and_supports_selection() {
+    use std::time::Duration;
+
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_file("examples/qml/texttransforms.qml")
+        .expect("text transforms sample loads");
+
+    let text_transform = |scene: &Scene, value: &str| {
+        scene
+            .items
+            .iter()
+            .find_map(|item| match item {
+                qmlrs::SceneItem::Text { text, .. } if text.text == value => Some(text.transform),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("text item {value:?}"))
+    };
+
+    let scene = engine.scene();
+    let initial = text_transform(&scene, "GLYPHS");
+    assert!(
+        !initial.is_identity(),
+        "direct text rotation/scale was not applied to glyphs"
+    );
+    let inherited = text_transform(&scene, "inherited transform");
+    assert!(
+        !inherited.is_identity(),
+        "text did not inherit its rotated container transform"
+    );
+    assert!(!text_transform(&scene, "SCALED").is_identity());
+
+    engine.advance(Duration::from_millis(300)).unwrap();
+    let animated = text_transform(&engine.scene(), "GLYPHS");
+    assert_ne!(
+        animated, initial,
+        "animating the text rotation did not update its glyph transform"
+    );
+
+    let input = find_by_id(&root, "selectionInput").expect("selection input exists");
+    let content = engine.get_property(&input, "text").display_string();
+    let count = content.chars().count();
+    engine.focus_node(input.node_id()).unwrap();
+    engine.handle_key_with_modifiers("a", false, true).unwrap();
+    assert_eq!(
+        engine.get_property(&input, "selectionStart"),
+        Value::Number(0.0)
+    );
+    assert_eq!(
+        engine.get_property(&input, "selectionEnd"),
+        Value::Number(count as f64)
+    );
+    assert_eq!(
+        engine.get_property(&input, "selectedText"),
+        Value::String(content.clone())
+    );
+    let scene = engine.scene();
+    let text = scene
+        .items
+        .iter()
+        .find_map(|item| match item {
+            qmlrs::SceneItem::Text { node_id, text }
+                if *node_id == input.node_id() && text.selection.is_some() =>
+            {
+                Some(text)
+            }
+            _ => None,
+        })
+        .expect("selection is painted for the input");
+    assert_eq!(text.selection, Some((0, count)));
+
+    let mut renderer = match HeadlessRenderer::new(960, 640) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("skipping text transforms example render: {error}");
+            return;
+        }
+    };
+    renderer
+        .render(&scene)
+        .expect("text transforms example renders");
+}
+
+#[test]
 fn gradients_example_contains_gradient_fills() {
     let mut engine = QmlEngine::new();
     engine

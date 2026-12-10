@@ -61,13 +61,13 @@ fn main() -> Result<()> {
 | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | `Item`, `FocusScope`                                                                                                   | geometry, visibility, opacity, z-order, clipping, anchors, `rotation`, `scale`, `transform` |
 | `Rectangle`                                                                                                            | color, radius, border color/width, linear gradients                                         |
-| `Text`                                                                                                                 | shaping, wrapping, alignment, font size/family/bold/italic, color                           |
+| `Text`                                                                                                                 | shaping, wrapping, alignment, font size/family/bold/italic, color, transforms               |
 | `Image`                                                                                                                | PNG/JPEG decoding, aspect fit/crop                                                          |
 | `MouseArea`                                                                                                            | press/release/click, hover, containsMouse, pressed (transform-aware)                        |
 | `Row`, `Column`, `Grid`                                                                                                | spacing, implicit sizing and child placement                                                |
 | `Repeater`                                                                                                             | number, array, QML `ListModel`, and Rust models                                             |
 | `ListView`                                                                                                             | vertical delegates, spacing, contentY, clipping, wheel scrolling                            |
-| `TextInput`, `TextEdit`                                                                                                | text, placeholder, focus, typing, backspace/delete, arrows                                  |
+| `TextInput`, `TextEdit`                                                                                                | text, placeholder, focus, typing, shaped caret measurement, mouse/keyboard selection        |
 | `Timer`                                                                                                                | interval, repeat, running, `onTriggered`                                                    |
 | `Window` / `ApplicationWindow`                                                                                         | native window, title, size, background color                                                |
 | `Component`                                                                                                            | inline delegate and reusable object templates                                               |
@@ -329,8 +329,8 @@ graph TD
     C --> E["Dependency graph"]
     E --> D
     C --> F["Scene + layout"]
-    F --> G["wgpu rectangle image pipelines"]
-    F --> H["glyphon / cosmic-text"]
+    F --> G["wgpu rectangle/image/shader pipelines"]
+    F --> H["cosmic-text shaping + glyph atlas"]
     G --> I["Window or headless texture"]
     H --> I
 ```
@@ -357,6 +357,7 @@ cargo run --example gradients
 cargo run --example jsimport
 cargo run --example shaders
 cargo run --example states
+cargo run --example texttransforms
 cargo run --example todo
 cargo run --example transforms
 ```
@@ -382,8 +383,8 @@ The following are measurements from an Intel-based Framework laptop with an i7-1
 | Measurement                                        | Time        |
 | -------------------------------------------------- | ----------- |
 | Reactive full frame (counter + advance + GPU wait) | ~2–4 ms     |
-| Reactive p95 in the budget test                    | ~3–6 ms     |
-| Feature-example p95 range (all six examples)       | ~1.4–3.7 ms |
+| Reactive p95 in the budget test                    | ~3–7.5 ms   |
+| Feature-example p95 range (release run)            | ~3.2–5.2 ms |
 | 120 fps budget                                     | 8.33 ms     |
 
 That leaves substantial headroom at p95; the exact numbers vary with GPU,
@@ -402,7 +403,7 @@ cargo test --no-default-features # excludes renderer
 
 ## Compatibility status
 
-This is a significant subset of QML, but **not** yet a drop-in replacement
+This is a significant subset of QML, but **not** a full drop-in replacement
 for Qt. Full QtQuick compatibility is a very large surface area. In
 particular, the following are not yet implemented:
 
@@ -410,8 +411,6 @@ particular, the following are not yet implemented:
 - `AnchorChanges`, `ParentChange`, `StateChangeScript` and `State.extend`
 - re-applying `PropertyChanges` bindings when their dependencies change while
   the state is already active (they are evaluated when the state is entered)
-- transforms applied to text glyphs (transformed containers move/scale
-  rectangles and images, but text inside them is not transformed)
 - `ShaderEffect` clipping (the clip rectangle is stored in the scene but not
   applied to shader output)
 - Qt-style binding restoration after an animation ends; animations write to the
@@ -424,7 +423,8 @@ particular, the following are not yet implemented:
 - model grouping in `DelegateModel`, `ObjectModel` rows, and virtualized
   ListView item reuse
 - accessibility, focus traversal, drag/drop, and platform-native dialogs
-- rich text and full cursor/selection editing
+- rich text, copy/paste clipboard integration, IME input, word double-click
+  selection, vertical caret movement, and bidirectional text/grapheme editing
 
 The API and QML coverage are structured to grow without replacing the core
 architecture.

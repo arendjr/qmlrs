@@ -482,6 +482,8 @@ pub struct QmlEngine {
     property_tweens: Vec<PropertyTween>,
     active_states: HashMap<u64, String>,
     state_restores: HashMap<u64, Vec<StateRestore>>,
+    selection_anchors: HashMap<u64, usize>,
+    text_drag: Option<u64>,
     frame_counters: HashMap<u64, (f64, u32)>,
     #[cfg(feature = "renderer")]
     pub(crate) pointer_target: Option<u64>,
@@ -526,6 +528,8 @@ impl QmlEngine {
             property_tweens: Vec::new(),
             active_states: HashMap::new(),
             state_restores: HashMap::new(),
+            selection_anchors: HashMap::new(),
+            text_drag: None,
             frame_counters: HashMap::new(),
             #[cfg(feature = "renderer")]
             pointer_target: None,
@@ -821,6 +825,8 @@ impl QmlEngine {
         self.property_tweens.clear();
         self.active_states.clear();
         self.state_restores.clear();
+        self.selection_anchors.clear();
+        self.text_drag = None;
         self.frame_counters.clear();
 
         let component = ComponentInstance::new(base_dir.clone(), source_file.clone(), None);
@@ -2444,9 +2450,15 @@ impl QmlEngine {
 
     #[cfg(feature = "renderer")]
     pub fn pointer_pressed(&mut self, x: f32, y: f32) -> Result<bool> {
+        self.pointer_pressed_with_modifiers(x, y, false)
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn pointer_pressed_with_modifiers(&mut self, x: f32, y: f32, shift: bool) -> Result<bool> {
         use crate::scene::InputKind;
         let hit = self.scene().hit_test(x, y).cloned();
         let Some(area) = hit else {
+            self.text_drag = None;
             self.clear_focus()?;
             return Ok(false);
         };
@@ -2472,6 +2484,18 @@ impl QmlEngine {
             }
             InputKind::TextInput => {
                 self.focus_node(area.node_id)?;
+                let Some(node) = self.state.borrow().node(area.node_id) else {
+                    return Ok(false);
+                };
+                let index = text_index_in_scene(&self.scene(), &area, x, y);
+                self.set_text_cursor(&node, index, shift)?;
+                if node.property("selectByMouse").as_bool().unwrap_or(true) {
+                    self.selection_anchors.entry(area.node_id).or_insert(index);
+                    self.text_drag = Some(area.node_id);
+                } else {
+                    self.text_drag = None;
+                }
+                self.flush()?;
                 Ok(true)
             }
             InputKind::ListView => Ok(false),
@@ -2480,6 +2504,9 @@ impl QmlEngine {
 
     #[cfg(feature = "renderer")]
     pub fn pointer_released(&mut self, x: f32, y: f32) -> Result<bool> {
+        if self.text_drag.take().is_some() {
+            return Ok(true);
+        }
         let Some(target) = self.pointer_target.take() else {
             return Ok(false);
         };
@@ -2517,6 +2544,26 @@ impl QmlEngine {
     pub fn pointer_moved(&mut self, x: f32, y: f32) -> Result<bool> {
         use crate::scene::InputKind;
         let scene = self.scene();
+        let mut text_update = None;
+        if let Some(drag_id) = self.text_drag {
+            if let Some(area) = scene
+                .input_areas
+                .iter()
+                .find(|area| area.node_id == drag_id && area.kind == InputKind::TextInput)
+                .cloned()
+            {
+                let index = text_index_in_scene(&scene, &area, x, y);
+                text_update = Some((drag_id, index));
+            }
+        }
+        let mut changed = false;
+        if let Some((id, index)) = text_update {
+            let node = { self.state.borrow().node(id) };
+            if let Some(node) = node {
+                self.set_text_cursor(&node, index, true)?;
+                changed = true;
+            }
+        }
         let mut updates = Vec::new();
         let mut seen = HashSet::new();
         for area in &scene.input_areas {
@@ -2528,7 +2575,6 @@ impl QmlEngine {
                 && area.clip.map(|clip| clip.contains(x, y)).unwrap_or(true);
             updates.push((area.node_id, inside));
         }
-        let mut changed = false;
         for (id, inside) in updates {
             let Some(node) = self.state.borrow().node(id) else {
                 continue;
@@ -2630,6 +2676,104 @@ impl QmlEngine {
     }
 
     #[cfg(feature = "renderer")]
+    fn update_text_selection(
+        &mut self,
+        node: &QmlObject,
+        start: usize,
+        end: usize,
+        cursor: usize,
+    ) -> Result<()> {
+        let text = node.property("text").display_string();
+        let char_count = text.chars().count();
+        let start = start.min(char_count);
+        let end = end.min(char_count).max(start);
+        let cursor = cursor.min(char_count);
+        let selected = if start < end {
+            let start_byte = char_byte_index(&text, start);
+            let end_byte = char_byte_index(&text, end);
+            text[start_byte..end_byte].to_string()
+        } else {
+            String::new()
+        };
+        let has_selection = start < end;
+        let mut state = self.state.borrow_mut();
+        state.set_property_value(
+            node,
+            "cursorPosition",
+            Value::Number(cursor as f64),
+            false,
+            true,
+        )?;
+        state.set_property_value(
+            node,
+            "selectionStart",
+            Value::Number(if has_selection { start as f64 } else { -1.0 }),
+            false,
+            true,
+        )?;
+        state.set_property_value(
+            node,
+            "selectionEnd",
+            Value::Number(if has_selection { end as f64 } else { -1.0 }),
+            false,
+            true,
+        )?;
+        state.set_property_value(node, "selectedText", Value::String(selected), false, true)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "renderer")]
+    fn set_text_cursor(&mut self, node: &QmlObject, cursor: usize, extend: bool) -> Result<()> {
+        let char_count = node.property("text").display_string().chars().count();
+        let cursor = cursor.min(char_count);
+        let old_cursor = node
+            .property("cursorPosition")
+            .as_i64()
+            .unwrap_or(cursor as i64)
+            .clamp(0, char_count as i64) as usize;
+        if extend {
+            let anchor = *self
+                .selection_anchors
+                .entry(node.node_id())
+                .or_insert(old_cursor);
+            let (start, end) = (anchor.min(cursor), anchor.max(cursor));
+            self.update_text_selection(node, start, end, cursor)
+        } else {
+            self.selection_anchors.remove(&node.node_id());
+            self.update_text_selection(node, cursor, cursor, cursor)
+        }
+    }
+
+    #[cfg(feature = "renderer")]
+    fn edit_text(
+        &mut self,
+        node: &QmlObject,
+        start: usize,
+        end: usize,
+        replacement: &str,
+    ) -> Result<()> {
+        let mut text = node.property("text").display_string();
+        let char_count = text.chars().count();
+        let start = start.min(char_count);
+        let end = end.min(char_count).max(start);
+        let start_byte = char_byte_index(&text, start);
+        let end_byte = char_byte_index(&text, end);
+        text.replace_range(start_byte..end_byte, replacement);
+        let cursor = start + replacement.chars().count();
+        let node_id = node.node_id();
+        self.state.borrow_mut().set_property_value(
+            node,
+            "text",
+            Value::String(text),
+            false,
+            true,
+        )?;
+        self.selection_anchors.remove(&node_id);
+        self.update_text_selection(node, cursor, cursor, cursor)?;
+        self.flush()
+    }
+
+    #[cfg(feature = "renderer")]
     pub fn insert_text(&mut self, text: &str) -> Result<bool> {
         let Some(node_id) = self.keyboard_focus else {
             return Ok(false);
@@ -2640,43 +2784,32 @@ impl QmlEngine {
         if node.type_name() != "TextInput" && node.type_name() != "TextEdit" {
             return Ok(false);
         }
-        let mut value = node.property("text").display_string();
-        let read_only = node.property("readOnly").as_bool().unwrap_or(false);
-        if read_only {
+        if node.property("readOnly").as_bool().unwrap_or(false) {
             return Ok(false);
         }
+        let value = node.property("text").display_string();
         let cursor = node
             .property("cursorPosition")
             .as_i64()
             .unwrap_or(value.chars().count() as i64)
             .clamp(0, value.chars().count() as i64) as usize;
-        let byte_index = value
-            .char_indices()
-            .nth(cursor)
-            .map(|(index, _)| index)
-            .unwrap_or(value.len());
-        value.insert_str(byte_index, text);
-        let new_cursor = cursor + text.chars().count();
-        self.state.borrow_mut().set_property_value(
-            &node,
-            "text",
-            Value::String(value),
-            false,
-            true,
-        )?;
-        self.state.borrow_mut().set_property_value(
-            &node,
-            "cursorPosition",
-            Value::Number(new_cursor as f64),
-            false,
-            true,
-        )?;
-        self.flush()?;
+        let (start, end) = text_selection_range(&node).unwrap_or((cursor, cursor));
+        self.edit_text(&node, start, end, text)?;
         Ok(true)
     }
 
     #[cfg(feature = "renderer")]
     pub fn handle_key(&mut self, key: &str) -> Result<bool> {
+        self.handle_key_with_modifiers(key, false, false)
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn handle_key_with_modifiers(
+        &mut self,
+        key: &str,
+        shift: bool,
+        control: bool,
+    ) -> Result<bool> {
         let Some(node_id) = self.keyboard_focus else {
             return Ok(false);
         };
@@ -2687,61 +2820,48 @@ impl QmlEngine {
             self.clear_focus()?;
             return Ok(true);
         }
-        let mut text = node.property("text").display_string();
-        let mut cursor = node
+        let text = node.property("text").display_string();
+        let char_count = text.chars().count();
+        let cursor = node
             .property("cursorPosition")
             .as_i64()
-            .unwrap_or(text.chars().count() as i64)
-            .clamp(0, text.chars().count() as i64) as usize;
-        let mut changed = false;
-        match key {
-            "Backspace" if cursor > 0 => {
-                let start = text
-                    .char_indices()
-                    .nth(cursor - 1)
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-                let end = text
-                    .char_indices()
-                    .nth(cursor)
-                    .map(|(i, _)| i)
-                    .unwrap_or(text.len());
-                text.replace_range(start..end, "");
-                cursor -= 1;
-                changed = true;
-            }
-            "Delete" if cursor < text.chars().count() => {
-                let start = text
-                    .char_indices()
-                    .nth(cursor)
-                    .map(|(i, _)| i)
-                    .unwrap_or(text.len());
-                let end = text
-                    .char_indices()
-                    .nth(cursor + 1)
-                    .map(|(i, _)| i)
-                    .unwrap_or(text.len());
-                text.replace_range(start..end, "");
-                changed = true;
-            }
-            "Left" if cursor > 0 => {
-                cursor -= 1;
-                changed = true;
-            }
-            "Right" if cursor < text.chars().count() => {
-                cursor += 1;
-                changed = true;
-            }
+            .unwrap_or(char_count as i64)
+            .clamp(0, char_count as i64) as usize;
+        let selection = text_selection_range(&node);
+
+        if control && (key == "SelectAll" || key.eq_ignore_ascii_case("a")) {
+            self.selection_anchors.insert(node_id, 0);
+            self.set_text_cursor(&node, char_count, true)?;
+            self.flush()?;
+            return Ok(true);
+        }
+
+        let edit_range = match key {
+            "Backspace" => Some(selection.unwrap_or_else(|| (cursor.saturating_sub(1), cursor))),
+            "Delete" => Some(selection.unwrap_or((cursor, (cursor + 1).min(char_count)))),
             "Return" | "Enter" if node.type_name() == "TextEdit" => {
-                let index = text
-                    .char_indices()
-                    .nth(cursor)
-                    .map(|(i, _)| i)
-                    .unwrap_or(text.len());
-                text.insert(index, '\n');
-                cursor += 1;
-                changed = true;
+                Some(selection.unwrap_or((cursor, cursor)))
             }
+            _ => None,
+        };
+        if let Some((start, end)) = edit_range {
+            if start != end || matches!(key, "Return" | "Enter") {
+                let replacement = if matches!(key, "Return" | "Enter") {
+                    "\n"
+                } else {
+                    ""
+                };
+                self.edit_text(&node, start, end, replacement)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        let new_cursor = match key {
+            "Left" => cursor.saturating_sub(1),
+            "Right" => (cursor + 1).min(char_count),
+            "Home" => line_home(&text, cursor),
+            "End" => line_end(&text, cursor),
             "Return" | "Enter" => {
                 self.state
                     .borrow_mut()
@@ -2749,26 +2869,11 @@ impl QmlEngine {
                 self.flush()?;
                 return Ok(true);
             }
-            _ => {}
-        }
-        if changed {
-            self.state.borrow_mut().set_property_value(
-                &node,
-                "text",
-                Value::String(text),
-                false,
-                true,
-            )?;
-            self.state.borrow_mut().set_property_value(
-                &node,
-                "cursorPosition",
-                Value::Number(cursor as f64),
-                false,
-                true,
-            )?;
-            self.flush()?;
-        }
-        Ok(changed)
+            _ => return Ok(false),
+        };
+        self.set_text_cursor(&node, new_cursor, shift)?;
+        self.flush()?;
+        Ok(true)
     }
 
     #[cfg(feature = "renderer")]
@@ -3088,6 +3193,68 @@ fn collect_subtree(root: &QmlObject) -> Vec<QmlObject> {
     let mut result = Vec::new();
     visit(root, &mut result);
     result
+}
+
+#[cfg(feature = "renderer")]
+fn text_selection_range(node: &QmlObject) -> Option<(usize, usize)> {
+    let start = node.property("selectionStart").as_i64().unwrap_or(-1);
+    let end = node.property("selectionEnd").as_i64().unwrap_or(-1);
+    (start >= 0 && end >= 0 && start != end)
+        .then_some((start.min(end) as usize, start.max(end) as usize))
+}
+
+#[cfg(feature = "renderer")]
+fn char_byte_index(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+#[cfg(feature = "renderer")]
+fn line_home(text: &str, cursor: usize) -> usize {
+    let byte = char_byte_index(text, cursor);
+    let start = text[..byte].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    text[..start].chars().count()
+}
+
+#[cfg(feature = "renderer")]
+fn line_end(text: &str, cursor: usize) -> usize {
+    let byte = char_byte_index(text, cursor);
+    let end = text[byte..]
+        .find('\n')
+        .map(|offset| byte + offset)
+        .unwrap_or(text.len());
+    text[..end].chars().count()
+}
+
+#[cfg(feature = "renderer")]
+fn text_index_in_scene(
+    scene: &crate::scene::Scene,
+    area: &crate::scene::InputArea,
+    x: f32,
+    y: f32,
+) -> usize {
+    let Some(carets) = scene.text_carets(area.node_id) else {
+        return 0;
+    };
+    let (local_x, local_y) = area.transform.inverse().apply(x, y);
+    let relative_x = local_x - area.bounds.x;
+    let relative_y = local_y - area.bounds.y;
+    let mut best: Option<(f32, usize)> = None;
+    for caret in carets {
+        let vertical_penalty =
+            if relative_y >= caret.y - 2.0 && relative_y <= caret.y + caret.line_height + 2.0 {
+                0.0
+            } else {
+                (caret.y + caret.line_height / 2.0 - relative_y).abs() + 1000.0
+            };
+        let score = vertical_penalty + (caret.x - relative_x).abs();
+        if best.is_none_or(|(best_score, _)| score < best_score) {
+            best = Some((score, caret.index));
+        }
+    }
+    best.map(|(_, index)| index).unwrap_or(0)
 }
 
 fn is_js_script_import(import: &parser::Import) -> bool {

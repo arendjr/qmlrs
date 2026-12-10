@@ -228,7 +228,7 @@ impl QmlObject {
         self.inner.borrow_mut()
     }
 
-    pub(crate) fn node_id(&self) -> u64 {
+    pub fn node_id(&self) -> u64 {
         self.inner.borrow().id
     }
 

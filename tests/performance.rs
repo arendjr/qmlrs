@@ -111,6 +111,7 @@ fn feature_examples_sustain_120_fps() {
         ("shaders", "examples/qml/shaders.qml"),
         ("states", "examples/qml/states.qml"),
         ("jsimport", "examples/qml/jsimport.qml"),
+        ("texttransforms", "examples/qml/texttransforms.qml"),
     ];
     let mut measured = 0;
     for (name, file) in examples {
