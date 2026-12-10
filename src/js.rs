@@ -6,15 +6,18 @@
 //! update the QML property, and methods/signals are native functions.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::future::{self, Future};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use boa_engine::builtins::promise::PromiseState;
+use boa_engine::module::{ModuleLoader, ModuleRequest, Referrer};
 use boa_engine::object::builtins::{JsArray, JsFunction};
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
 use boa_engine::{
-    js_string, Context, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
-    Source,
+    js_string, Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Module,
+    NativeFunction, Source,
 };
 use boa_gc::{empty_trace, Finalize, Trace};
 use indexmap::IndexMap;
@@ -464,6 +467,145 @@ fn define_scope_value(
         .configurable(true);
     object.define_property_or_throw(JsString::from(name), descriptor, context)?;
     Ok(())
+}
+
+/// Selects how JavaScript files imported by QML documents are evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JsImportMode {
+    /// Parse imported files as ECMAScript modules.  Only names marked with
+    /// `export` are visible to QML, and the file may use standard `import`
+    /// statements to load other JavaScript files.
+    #[default]
+    Esm,
+    /// Emulate Qt's JavaScript imports: every top-level variable, function and
+    /// class declaration is exposed through the import alias (or the QML
+    /// scope for unqualified imports).
+    QtStyle,
+}
+
+/// Loads ES modules from the filesystem for `import` statements inside
+/// imported `.js` files.
+///
+/// Specifiers are resolved relative to the importing module.  Bare names
+/// fall back to the engine's current base directory.  Parsed modules are
+/// cached by canonical path so a dependency is evaluated only once per QML
+/// load.
+pub(crate) struct QmlModuleLoader {
+    root: RefCell<PathBuf>,
+    modules: RefCell<HashMap<PathBuf, Module>>,
+}
+
+impl Default for QmlModuleLoader {
+    fn default() -> Self {
+        Self {
+            root: RefCell::new(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+            modules: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+impl QmlModuleLoader {
+    pub fn set_root(&self, root: PathBuf) {
+        *self.root.borrow_mut() = root;
+    }
+
+    pub fn clear(&self) {
+        self.modules.borrow_mut().clear();
+    }
+
+    pub fn get(&self, path: &Path) -> Option<Module> {
+        self.modules.borrow().get(path).cloned()
+    }
+
+    pub fn insert(&self, path: PathBuf, module: Module) {
+        self.modules.borrow_mut().insert(path, module);
+    }
+}
+
+impl ModuleLoader for QmlModuleLoader {
+    fn load_imported_module(
+        self: Rc<Self>,
+        referrer: Referrer,
+        request: ModuleRequest,
+        context: &RefCell<&mut Context>,
+    ) -> impl Future<Output = JsResult<Module>> {
+        let result = (|| {
+            let specifier = request.specifier().to_std_string_escaped();
+            let requested = resolve_module_path(referrer.path(), &self.root.borrow(), &specifier);
+            let key = std::fs::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+            if let Some(module) = self.modules.borrow().get(&key) {
+                return Ok(module.clone());
+            }
+            let source = Source::from_filepath(&key).map_err(|error| {
+                JsError::from(JsNativeError::typ().with_message(format!(
+                    "could not load JavaScript module `{}`: {error}",
+                    requested.display()
+                )))
+            })?;
+            let module =
+                Module::parse(source, None, &mut context.borrow_mut()).map_err(|error| {
+                    JsError::from(JsNativeError::syntax().with_message(format!(
+                        "could not parse JavaScript module `{}`: {error}",
+                        requested.display()
+                    )))
+                })?;
+            self.modules.borrow_mut().insert(key, module.clone());
+            Ok(module)
+        })();
+        future::ready(result)
+    }
+}
+
+fn resolve_module_path(referrer: Option<&Path>, root: &Path, specifier: &str) -> PathBuf {
+    let requested = Path::new(specifier);
+    if requested.is_absolute() {
+        return requested.to_path_buf();
+    }
+    let base = referrer
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.to_path_buf());
+    base.join(requested)
+}
+
+/// Evaluate a `.js` file imported by a QML document as an ECMAScript module
+/// and return its module namespace object.
+///
+/// Only names marked with `export` are exposed to QML.  The module may use
+/// standard `import` statements to load other JavaScript files relative to
+/// its own location.
+pub(crate) fn eval_esm_module(
+    context: &mut Context,
+    loader: &Rc<QmlModuleLoader>,
+    path: &Path,
+) -> Result<JsObject> {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(module) = loader.get(&key) {
+        return Ok(module.namespace(context));
+    }
+    let source = Source::from_filepath(&key).map_err(|error| Error::io(path, error))?;
+    let module = Module::parse(source, None, context)
+        .map_err(|error| Error::JavaScript(format!("{}: {error}", path.display())))?;
+    loader.insert(key, module.clone());
+
+    let promise = module.load_link_evaluate(context);
+    context
+        .run_jobs()
+        .map_err(|error| Error::JavaScript(format!("{}: {error}", path.display())))?;
+    match promise.state() {
+        PromiseState::Fulfilled(_) => Ok(module.namespace(context)),
+        PromiseState::Rejected(value) => {
+            let message = value
+                .to_string(context)
+                .map(|message| message.to_std_string_escaped())
+                .unwrap_or_else(|_| "module evaluation failed".to_string());
+            Err(Error::JavaScript(format!("{}: {message}", path.display())))
+        }
+        PromiseState::Pending => Err(Error::JavaScript(format!(
+            "{}: module evaluation did not finish",
+            path.display()
+        ))),
+    }
 }
 
 /// Evaluate a `.js` file imported by a QML document and return its namespace.

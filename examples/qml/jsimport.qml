@@ -23,7 +23,7 @@ Window {
     Text {
         x: 48
         y: 34
-        text: "JavaScript module imports"
+        text: "JavaScript ES modules"
         color: window.accent
         font.pixelSize: 30
         font.bold: true
@@ -31,7 +31,7 @@ Window {
     Text {
         x: 48
         y: 74
-        text: "import \"js/toolbox.js\" as Toolbox"
+        text: "import \"js/toolbox.js\" as Toolbox  ·  ESM by default"
         color: "#6879a3"
         font.pixelSize: 14
     }
@@ -49,7 +49,7 @@ Window {
         Text {
             x: 24
             y: 18
-            text: "Functions from the module"
+            text: "Exported functions"
             color: "#d8e1ff"
             font.pixelSize: 17
             font.bold: true
@@ -164,7 +164,7 @@ Window {
         Text {
             x: 24
             y: 62
-            text: "visitCount stays inside toolbox.js"
+            text: "visitCount stays private to toolbox.js"
             color: "#6879a3"
             font.pixelSize: 13
         }
@@ -230,7 +230,7 @@ Window {
             y: 282
             width: 364
             height: 76
-            text: "The module is evaluated once per engine. Top-level functions and variables are exposed through live getters, so Toolbox.visits() sees updates made by Toolbox.nextVisit()."
+            text: "JavaScript files are ES modules by default: only exported names are exposed through the alias, and toolbox.js imports curve.js with a standard import statement. Modules are evaluated once per engine."
             color: "#60719b"
             font.pixelSize: 13
             wrapMode: Text.WordWrap
@@ -242,7 +242,7 @@ Window {
         y: 548
         width: 864
         height: 56
-        text: "JavaScript imports are isolated per component and support both aliased namespaces (import \"file.js\" as Alias) and unqualified imports. Modules can use Math, JSON and the other ECMAScript built-ins."
+        text: "ESM imports use standard export and import syntax, including imports between JavaScript files. Aliased and unqualified QML imports both work; select JsImportMode::QtStyle to expose every top-level declaration like Qt's .js imports."
         color: "#60719b"
         font.pixelSize: 13
         wrapMode: Text.WordWrap

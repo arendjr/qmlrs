@@ -37,7 +37,7 @@ fn main() -> Result<()> {
 ### QML language
 
 - `import` declarations (QtQuick, QtQml, local component directories and
-  Qt-style JavaScript script modules)
+  JavaScript modules; ES modules by default, Qt-style imports optional)
 - Nested object declarations, IDs, child objects, inline `Component` objects
 - Property declarations (`property int`, `real`, `bool`, `string`, `color`,
   `url`, `var`, lists, `readonly`, `required`, `default`)
@@ -103,30 +103,6 @@ Rectangle {
     }
 }
 ```
-
-### JavaScript imports
-
-QML documents and file-based components can import Qt-style JavaScript
-script modules:
-
-```qml
-import "js/toolbox.js" as Toolbox
-
-Text { text: Toolbox.describe(count) }
-```
-
-Top-level `function`, `class`, `var`, `let` and `const` declarations are
-exposed through the alias with live getters, so module state changed by one
-function is visible through the namespace. Omitting `as Alias` adds the
-exported names directly to the component scope. Relative paths resolve from
-the importing `.qml` file. Modules are evaluated once per engine, cached by
-canonical path, and their declarations are isolated from the global scope.
-Imports are scoped to the component; inline components inherit their file's
-imports.
-
-A JavaScript import file uses Qt's script syntax: top-level function and
-variable declarations are exported; ES module `import`/`export` syntax and
-`.mjs` files are not (yet) supported.
 
 ### States, transitions and Behavior
 
@@ -309,6 +285,52 @@ engine.load_str(r#"
 Mutations made through QML automatically invalidate bindings. Mutations made
 directly from Rust should be followed by `engine.notify_external_changed()`.
 
+### JavaScript modules
+
+QML documents can import JavaScript files:
+
+```qml
+import "js/toolbox.js" as Toolbox
+import "js/format.js"
+
+Text { text: Toolbox.describe(count) + formatLabel(count) }
+```
+
+Imports are **ES modules by default**. The file may use standard `export` and
+`import` statements, and modules can import other JavaScript files relative to
+their own location:
+
+```js
+// js/curve.js
+export function wave(seed) {
+  return 0.5 + 0.5 * Math.sin(seed * 0.7);
+}
+
+// js/toolbox.js
+import { wave } from "./curve.js";
+export { wave as phase } from "./curve.js";
+export function describe(count) {
+  /* ... */
+}
+```
+
+Only exported names are visible through the alias; omitting `as Alias` adds the
+module's exports directly to the component scope. Namespace reads are live, so
+state mutated through exported functions is visible immediately.
+
+Qt's script-style imports remain available by switching the engine mode:
+
+```rust
+use qmlrs::{JsImportMode, QmlEngine};
+
+let mut engine = QmlEngine::new();
+engine.set_js_import_mode(JsImportMode::QtStyle);
+```
+
+In `QtStyle` mode every top-level `function`, `class`, `var`, `let` and `const`
+declaration is exposed through the alias with live getters, whether or not the
+file contains `export` statements.
+
 ### Rendering and hosting
 
 - `QmlEngine::scene()` builds a renderer-independent scene graph. It is useful
@@ -342,7 +364,7 @@ The Rust layers are:
 - `engine.rs`: object construction, binding evaluation, signals, repeaters,
   timers, input and the public hosting API.
 - `js.rs`: bidirectional QML/JavaScript object bridge, dependency recording
-  and Qt-style JavaScript module imports.
+  and ES/Qt-style JavaScript module loading.
 - `scene.rs`: layout, anchors, text measurement and scene generation.
 - `renderer.rs`: wgpu pipelines, glyph atlas, images and headless readback.
 - `window.rs`: winit event loop and surface management.
@@ -416,8 +438,8 @@ particular, the following are not yet implemented:
 - Qt-style binding restoration after an animation ends; animations write to the
   target binding permanently
 - `QtQuick.Controls`, `QtQuick.Layouts`, and most specialized QtQuick types
-- `qmldir`/plugin modules, ES module `import`/`export` syntax, and the legacy
-  `Qt.include()` function
+- `qmldir`/plugin modules, package-style bare specifier resolution, and the
+  legacy `Qt.include()` function
 - reactive QML bindings on imported JavaScript module variables (namespace
   reads are live, but module mutations do not dirty QML bindings)
 - model grouping in `DelegateModel`, `ObjectModel` rows, and virtualized

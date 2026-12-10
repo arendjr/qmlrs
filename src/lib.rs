@@ -37,6 +37,7 @@ mod window;
 pub use component::Component;
 pub use engine::{QmlEngine, WindowProperties};
 pub use error::{Error, Result};
+pub use js::JsImportMode;
 pub use model::{ListModel, ModelHandle, QmlListModel};
 pub use object::{ExternalObject, QObject, QmlObject, RustObject};
 pub use parser::{

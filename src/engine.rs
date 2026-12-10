@@ -475,6 +475,8 @@ pub struct QmlEngine {
     search_paths: Vec<PathBuf>,
     component_cache: HashMap<PathBuf, Rc<ComponentFile>>,
     js_module_cache: HashMap<PathBuf, JsObject>,
+    js_module_loader: Rc<js::QmlModuleLoader>,
+    js_import_mode: js::JsImportMode,
     timer_elapsed: HashMap<u64, f64>,
     timer_started: HashMap<u64, bool>,
     animation_states: HashMap<u64, AnimationState>,
@@ -508,7 +510,11 @@ impl Default for QmlEngine {
 
 impl QmlEngine {
     pub fn new() -> Self {
-        let mut context = Context::default();
+        let loader = Rc::new(js::QmlModuleLoader::default());
+        let mut context = Context::builder()
+            .module_loader(loader.clone())
+            .build()
+            .expect("JavaScript context");
         js::install_prelude(&mut context).expect("QML JavaScript prelude is valid");
         let state = Rc::new(RefCell::new(EngineState::default()));
         js::install_globals(&mut context, state.clone());
@@ -521,6 +527,8 @@ impl QmlEngine {
             search_paths: Vec::new(),
             component_cache: HashMap::new(),
             js_module_cache: HashMap::new(),
+            js_module_loader: loader,
+            js_import_mode: js::JsImportMode::default(),
             timer_elapsed: HashMap::new(),
             timer_started: HashMap::new(),
             animation_states: HashMap::new(),
@@ -542,6 +550,25 @@ impl QmlEngine {
             #[cfg(feature = "renderer")]
             scene_cache: None,
         }
+    }
+
+    /// Selects how `.js` files imported by QML documents are evaluated.
+    ///
+    /// [`JsImportMode::Esm`] is the default: imported files are parsed as
+    /// ECMAScript modules, only names marked with `export` are visible to QML,
+    /// and modules may import other JavaScript files with standard `import`
+    /// statements.
+    ///
+    /// [`JsImportMode::QtStyle`] emulates Qt's JavaScript imports, where every
+    /// top-level variable, function and class declaration is exposed through
+    /// the import.
+    pub fn set_js_import_mode(&mut self, mode: js::JsImportMode) {
+        self.js_import_mode = mode;
+    }
+
+    /// Returns the current JavaScript import mode.
+    pub fn js_import_mode(&self) -> js::JsImportMode {
+        self.js_import_mode
     }
 
     /// Build (or reuse) the current scene.
@@ -818,6 +845,8 @@ impl QmlEngine {
         self.source_file = source_file.clone();
         self.component_cache.clear();
         self.js_module_cache.clear();
+        self.js_module_loader.set_root(base_dir.clone());
+        self.js_module_loader.clear();
         self.timer_elapsed.clear();
         self.timer_started.clear();
         self.animation_states.clear();
@@ -1226,8 +1255,15 @@ impl QmlEngine {
         if let Some(module) = self.js_module_cache.get(&key) {
             return Ok(module.clone());
         }
-        let source = fs::read_to_string(path).map_err(|error| Error::io(path, error))?;
-        let module = js::eval_script_module(&mut self.context, &source, path)?;
+        let module = match self.js_import_mode {
+            js::JsImportMode::Esm => {
+                js::eval_esm_module(&mut self.context, &self.js_module_loader, path)?
+            }
+            js::JsImportMode::QtStyle => {
+                let source = fs::read_to_string(path).map_err(|error| Error::io(path, error))?;
+                js::eval_script_module(&mut self.context, &source, path)?
+            }
+        };
         self.js_module_cache.insert(key, module.clone());
         Ok(module)
     }
