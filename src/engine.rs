@@ -60,6 +60,12 @@ struct StateEntry {
     property: String,
     value: Value,
     restore_entry_values: bool,
+    state_binding: Option<Binding>,
+}
+
+struct AnimationBindingCapture {
+    binding: Option<Binding>,
+    owners: HashSet<u64>,
 }
 
 struct PropertyTween {
@@ -73,6 +79,7 @@ struct PropertyTween {
     easing: i32,
     from_binding: bool,
     restore_binding: Option<Binding>,
+    activate_binding: Option<Binding>,
 }
 
 enum TransitionAnimation {
@@ -395,21 +402,24 @@ impl EngineState {
     }
 
     fn detach_binding(&mut self, object: &QmlObject, name: &str) {
-        let (node_id, dependencies) = {
+        let _ = self.take_binding(object, name);
+    }
+
+    pub(crate) fn take_binding(&mut self, object: &QmlObject, name: &str) -> Option<Binding> {
+        let (node_id, binding) = {
             let mut data = object.inner.borrow_mut();
-            let Some(binding) = data.bindings.remove(name) else {
-                return;
-            };
-            (data.id, binding.dependencies)
+            let binding = data.bindings.remove(name)?;
+            (data.id, binding)
         };
-        for dependency in dependencies {
+        for dependency in &binding.dependencies {
             if let Some(set) = self
                 .reverse_dependencies
-                .get_mut(&(dependency.node, dependency.property))
+                .get_mut(&(dependency.node, dependency.property.clone()))
             {
                 set.remove(&(node_id, name.to_string()));
             }
         }
+        Some(binding)
     }
 
     pub fn queue_signal(&mut self, node: u64, signal: impl Into<String>, args: Vec<Value>) {
@@ -484,7 +494,9 @@ pub struct QmlEngine {
     property_tweens: Vec<PropertyTween>,
     active_states: HashMap<u64, String>,
     state_restores: HashMap<u64, Vec<StateRestore>>,
+    state_owned: HashMap<u64, Vec<(QmlObject, String)>>,
     when_states: HashMap<u64, Option<String>>,
+    animation_bindings: HashMap<(u64, String), AnimationBindingCapture>,
     selection_anchors: HashMap<u64, usize>,
     text_drag: Option<u64>,
     frame_counters: HashMap<u64, (f64, u32)>,
@@ -551,7 +563,9 @@ impl QmlEngine {
             property_tweens: Vec::new(),
             active_states: HashMap::new(),
             state_restores: HashMap::new(),
+            state_owned: HashMap::new(),
             when_states: HashMap::new(),
+            animation_bindings: HashMap::new(),
             selection_anchors: HashMap::new(),
             text_drag: None,
             frame_counters: HashMap::new(),
@@ -870,7 +884,9 @@ impl QmlEngine {
         self.property_tweens.clear();
         self.active_states.clear();
         self.state_restores.clear();
+        self.state_owned.clear();
         self.when_states.clear();
+        self.animation_bindings.clear();
         self.selection_anchors.clear();
         self.text_drag = None;
         self.frame_counters.clear();
@@ -1375,6 +1391,8 @@ impl QmlEngine {
                         line: assignment.line,
                         dependencies: Vec::new(),
                         evaluating: false,
+                        scope_node: None,
+                        state_owner: None,
                     },
                 );
                 drop(data);
@@ -1403,6 +1421,8 @@ impl QmlEngine {
                             line: assignment.line,
                             dependencies: Vec::new(),
                             evaluating: false,
+                            scope_node: None,
+                            state_owner: None,
                         },
                     );
                     self.state
@@ -1632,7 +1652,11 @@ impl QmlEngine {
             });
         }
 
-        let result = self.evaluate_expression_inner(&node, &binding.source, &[]);
+        let scope_node = binding
+            .scope_node
+            .and_then(|scope| self.state.borrow().node(scope))
+            .unwrap_or_else(|| node.clone());
+        let result = self.evaluate_expression_inner(&scope_node, &binding.source, &[]);
         let dependencies = {
             let mut state = self.state.borrow_mut();
             state
@@ -1721,6 +1745,7 @@ impl QmlEngine {
             easing,
             from_binding: request.from_binding,
             restore_binding: None,
+            activate_binding: None,
         });
         Ok(())
     }
@@ -1750,6 +1775,7 @@ impl QmlEngine {
         }
 
         let old_restores = self.state_restores.remove(&owner_id).unwrap_or_default();
+        let old_owned = self.state_owned.remove(&owner_id).unwrap_or_default();
         let (new_entries, new_scripts) = if let Some(state) = find_state(&owner, &new_name) {
             (
                 self.collect_state_entries(&owner, &state),
@@ -1793,21 +1819,45 @@ impl QmlEngine {
             bindings.insert(key.clone(), restore.binding.clone());
         }
         for (key, entry) in &new_entries {
-            bindings
-                .entry(key.clone())
-                .or_insert_with(|| entry.target.data().bindings.get(&entry.property).cloned());
+            bindings.entry(key.clone()).or_insert_with(|| {
+                entry
+                    .target
+                    .data()
+                    .bindings
+                    .get(&entry.property)
+                    .filter(|binding| binding.state_owner.is_none())
+                    .cloned()
+            });
+        }
+
+        // A property previously owned by this state must stop updating before a
+        // new state or the base configuration takes over.
+        let affected: HashSet<(u64, String)> = old_owned
+            .iter()
+            .map(|(target, property)| (target.node_id(), property.clone()))
+            .chain(new_entries.keys().cloned())
+            .collect();
+        self.property_tweens
+            .retain(|tween| !affected.contains(&(tween.target.node_id(), tween.property.clone())));
+        for (target, property) in &old_owned {
+            self.take_state_binding(target, property, owner_id);
         }
 
         let mut next_restores = Vec::new();
+        let new_owned: Vec<(QmlObject, String)> = new_entries
+            .values()
+            .map(|entry| (entry.target.clone(), entry.property.clone()))
+            .collect();
+        self.state_owned.insert(owner_id, new_owned);
         let mut final_values: IndexMap<(u64, String), (QmlObject, String, Value)> = IndexMap::new();
-        for (key, entry) in new_entries {
+        for (key, entry) in &new_entries {
             if entry.restore_entry_values {
-                let (value, binding) = if let Some(old) = old_map.get(&key) {
+                let (value, binding) = if let Some(old) = old_map.get(key) {
                     (old.value.clone(), old.binding.clone())
                 } else {
                     (
-                        current.get(&key).cloned().unwrap_or(entry.value.clone()),
-                        bindings.get(&key).cloned().flatten(),
+                        current.get(key).cloned().unwrap_or(entry.value.clone()),
+                        bindings.get(key).cloned().flatten(),
                     )
                 };
                 next_restores.push(StateRestore {
@@ -1817,9 +1867,16 @@ impl QmlEngine {
                     binding,
                 });
             }
-            final_values.insert(key, (entry.target, entry.property, entry.value));
+            final_values.insert(
+                key.clone(),
+                (
+                    entry.target.clone(),
+                    entry.property.clone(),
+                    entry.value.clone(),
+                ),
+            );
         }
-        let new_keys: HashSet<(u64, String)> = final_values.keys().cloned().collect();
+        let new_keys: HashSet<(u64, String)> = new_entries.keys().cloned().collect();
         for (key, restore) in &old_map {
             if !new_keys.contains(key) {
                 final_values.insert(
@@ -1833,19 +1890,42 @@ impl QmlEngine {
             }
         }
 
-        for (key, (target, property, value)) in final_values {
+        for (key, (target, property, entry_value)) in final_values {
+            let new_entry = new_entries.get(&key);
             let from = current
                 .get(&key)
                 .cloned()
                 .unwrap_or_else(|| target.property(&property));
-            let resume_binding = if new_keys.contains(&key) {
+            let resume_binding = if new_entry.is_some() {
                 None
             } else {
                 bindings.get(&key).cloned().flatten()
             };
-            self.property_tweens.retain(|tween| {
-                tween.target.node_id() != target.node_id() || tween.property != property
-            });
+
+            // The state owns the property while active; any previous binding was
+            // captured above and will be restored on exit.
+            if new_entry.is_some() {
+                let _ = self.state.borrow_mut().take_binding(&target, &property);
+            }
+
+            let mut value = entry_value;
+            let mut state_binding = None;
+            if let Some(entry) = new_entry {
+                if let Some(binding) = entry.state_binding.clone() {
+                    let scope = self
+                        .state
+                        .borrow()
+                        .node(binding.scope_node.unwrap_or_else(|| target.node_id()))
+                        .unwrap_or_else(|| target.clone());
+                    if let Ok(current_value) =
+                        self.evaluate_expression(&scope, &binding.source, &[])
+                    {
+                        value = current_value;
+                    }
+                    state_binding = Some(binding);
+                }
+            }
+
             let configuration = transition
                 .as_ref()
                 .map(|transition| transition_animation(transition, target.node_id(), &property))
@@ -1875,6 +1955,7 @@ impl QmlEngine {
                         easing,
                         from_binding: false,
                         restore_binding: resume_binding.clone(),
+                        activate_binding: state_binding.clone(),
                     });
                     true
                 } else {
@@ -1884,11 +1965,15 @@ impl QmlEngine {
                 false
             };
             if !animated {
-                self.state
-                    .borrow_mut()
-                    .write_property_value(&target, &property, value, false, true)?;
-                if let Some(binding) = resume_binding {
-                    self.restore_binding(&target, &property, binding);
+                if let Some(binding) = state_binding {
+                    self.install_state_binding(&target, &property, binding);
+                } else {
+                    self.state
+                        .borrow_mut()
+                        .write_property_value(&target, &property, value, false, true)?;
+                    if let Some(binding) = resume_binding {
+                        self.restore_binding(&target, &property, binding);
+                    }
                 }
             }
         }
@@ -1899,6 +1984,39 @@ impl QmlEngine {
             self.run_state_change_script(&script)?;
         }
         Ok(())
+    }
+
+    fn take_state_binding(&mut self, target: &QmlObject, property: &str, owner_id: u64) {
+        let owned = target
+            .data()
+            .bindings
+            .get(property)
+            .is_some_and(|binding| binding.state_owner == Some(owner_id));
+        if owned {
+            let _ = self.state.borrow_mut().take_binding(target, property);
+        }
+    }
+
+    fn install_state_binding(&mut self, target: &QmlObject, property: &str, binding: Binding) {
+        let Some(owner_id) = binding.state_owner else {
+            return;
+        };
+        let still_owned = self.state_owned.get(&owner_id).is_some_and(|keys| {
+            keys.iter()
+                .any(|(candidate, name)| candidate == target && name == property)
+        });
+        if !still_owned {
+            return;
+        }
+        let _ = self.state.borrow_mut().take_binding(target, property);
+        target
+            .inner
+            .borrow_mut()
+            .bindings
+            .insert(property.to_string(), binding);
+        self.state
+            .borrow_mut()
+            .mark_dirty(target.node_id(), property);
     }
 
     fn collect_state_entries(
@@ -1927,6 +2045,13 @@ impl QmlEngine {
                     if is_property_change_reserved(name) || slot.value.is_undefined() {
                         continue;
                     }
+                    let state_binding = data.bindings.get(name).cloned().map(|mut binding| {
+                        binding.dependencies.clear();
+                        binding.evaluating = false;
+                        binding.scope_node = Some(changes.node_id());
+                        binding.state_owner = Some(owner.node_id());
+                        binding
+                    });
                     entries.insert(
                         (target.node_id(), name.clone()),
                         StateEntry {
@@ -1934,6 +2059,7 @@ impl QmlEngine {
                             property: name.clone(),
                             value: slot.value.clone(),
                             restore_entry_values,
+                            state_binding,
                         },
                     );
                 }
@@ -1984,6 +2110,7 @@ impl QmlEngine {
 
     fn restore_binding(&mut self, target: &QmlObject, property: &str, binding: Binding) {
         let node_id = target.node_id();
+        let _ = self.state.borrow_mut().take_binding(target, property);
         target
             .inner
             .borrow_mut()
@@ -2358,7 +2485,8 @@ impl QmlEngine {
             }
             let running = node.property("running").as_bool().unwrap_or(false);
             if !running {
-                self.animation_states.remove(&node.node_id());
+                changed |= self.release_animation_bindings(node.node_id());
+                self.clear_animation_captures(node);
                 continue;
             }
             if node.property("paused").as_bool().unwrap_or(false) {
@@ -2385,10 +2513,12 @@ impl QmlEngine {
 
         if total <= 0.0 {
             if is_group {
-                let _ = self.apply_group_at(node, 0.0)?;
+                let _ = self.apply_group_at(node, 0.0, id)?;
             } else {
-                let _ = self.apply_leaf_at(node, 0.0)?;
+                let _ = self.apply_leaf_at(node, 0.0, id)?;
             }
+            self.release_animation_bindings(id);
+            self.clear_animation_captures(node);
             let _ = self.state.borrow_mut().set_property_value(
                 node,
                 "running",
@@ -2407,10 +2537,12 @@ impl QmlEngine {
         let finite_loops = loops.max(1) as u64;
         if loops >= 0 && cycle >= finite_loops {
             if is_group {
-                let _ = self.apply_group_at(node, total)?;
+                let _ = self.apply_group_at(node, total, id)?;
             } else {
-                let _ = self.apply_leaf_at(node, total)?;
+                let _ = self.apply_leaf_at(node, total, id)?;
             }
+            self.release_animation_bindings(id);
+            self.clear_animation_captures(node);
             let _ = self.state.borrow_mut().set_property_value(
                 node,
                 "running",
@@ -2423,15 +2555,15 @@ impl QmlEngine {
 
         let local = state.elapsed_ms - cycle as f64 * total;
         changed |= if is_group {
-            self.apply_group_at(node, local)?
+            self.apply_group_at(node, local, id)?
         } else {
-            self.apply_leaf_at(node, local)?
+            self.apply_leaf_at(node, local, id)?
         };
         self.animation_states.insert(id, state);
         Ok(changed)
     }
 
-    fn apply_group_at(&mut self, group: &QmlObject, local_ms: f64) -> Result<bool> {
+    fn apply_group_at(&mut self, group: &QmlObject, local_ms: f64, owner_id: u64) -> Result<bool> {
         let sequential = group.type_name() == "SequentialAnimation";
         let children: Vec<QmlObject> = group
             .children()
@@ -2444,25 +2576,31 @@ impl QmlEngine {
             let total = animation_total_duration(&child);
             if sequential {
                 if local_ms >= offset {
-                    changed |= self.apply_animation_at(&child, (local_ms - offset).min(total))?;
+                    changed |=
+                        self.apply_animation_at(&child, (local_ms - offset).min(total), owner_id)?;
                 }
                 offset += total;
             } else {
-                changed |= self.apply_animation_at(&child, local_ms.min(total))?;
+                changed |= self.apply_animation_at(&child, local_ms.min(total), owner_id)?;
             }
         }
         Ok(changed)
     }
 
-    fn apply_animation_at(&mut self, node: &QmlObject, local_ms: f64) -> Result<bool> {
+    fn apply_animation_at(
+        &mut self,
+        node: &QmlObject,
+        local_ms: f64,
+        owner_id: u64,
+    ) -> Result<bool> {
         if builtins::is_animation_group(&node.type_name()) {
-            self.apply_group_at(node, local_ms)
+            self.apply_group_at(node, local_ms, owner_id)
         } else {
-            self.apply_leaf_at(node, local_ms)
+            self.apply_leaf_at(node, local_ms, owner_id)
         }
     }
 
-    fn apply_leaf_at(&mut self, node: &QmlObject, local_ms: f64) -> Result<bool> {
+    fn apply_leaf_at(&mut self, node: &QmlObject, local_ms: f64, owner_id: u64) -> Result<bool> {
         let Some(target) = node
             .property("target")
             .as_object()
@@ -2475,6 +2613,7 @@ impl QmlEngine {
         if property.is_empty() {
             return Ok(false);
         }
+        self.acquire_animation_binding(owner_id, &target, &property);
         let duration = node.property("duration").as_f64().unwrap_or(250.0).max(0.0);
         let delay = node.property("delay").as_f64().unwrap_or(0.0).max(0.0);
         let mut progress = if duration <= 0.0 {
@@ -2508,7 +2647,7 @@ impl QmlEngine {
         };
         self.state
             .borrow_mut()
-            .write_property_value(&target, &property, value, false, true)?;
+            .write_property_value(&target, &property, value, true, true)?;
         Ok(true)
     }
 
@@ -2519,6 +2658,70 @@ impl QmlEngine {
         for child in node.children() {
             self.clear_animation_captures(&child);
         }
+    }
+
+    fn acquire_animation_binding(&mut self, owner_id: u64, target: &QmlObject, property: &str) {
+        let key = (target.node_id(), property.to_string());
+        if let Some(capture) = self.animation_bindings.get_mut(&key) {
+            capture.owners.insert(owner_id);
+            return;
+        }
+        let binding = self.state.borrow_mut().take_binding(target, property);
+        let mut owners = HashSet::new();
+        owners.insert(owner_id);
+        self.animation_bindings
+            .insert(key, AnimationBindingCapture { binding, owners });
+    }
+
+    fn release_animation_bindings(&mut self, owner_id: u64) -> bool {
+        let mut changed = false;
+        let keys: Vec<(u64, String)> = self
+            .animation_bindings
+            .iter()
+            .filter(|(_, capture)| capture.owners.contains(&owner_id))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            let finished = {
+                let Some(capture) = self.animation_bindings.get_mut(&key) else {
+                    continue;
+                };
+                capture.owners.remove(&owner_id);
+                capture.owners.is_empty()
+            };
+            if !finished {
+                continue;
+            }
+            let Some(capture) = self.animation_bindings.remove(&key) else {
+                continue;
+            };
+            let Some(binding) = capture.binding else {
+                continue;
+            };
+            let Some(target) = self.state.borrow().node(key.0) else {
+                continue;
+            };
+            // A state or binding installed while the animation was running
+            // owns the property now; do not clobber it with the old binding.
+            if target.data().bindings.contains_key(&key.1) {
+                continue;
+            }
+            if let Some(owner) = binding.state_owner {
+                if !self.state_owns(owner, &target, &key.1) {
+                    continue;
+                }
+            }
+            self.restore_binding(&target, &key.1, binding);
+            changed = true;
+        }
+        changed
+    }
+
+    fn state_owns(&self, owner_id: u64, target: &QmlObject, property: &str) -> bool {
+        self.state_owned.get(&owner_id).is_some_and(|keys| {
+            keys.iter()
+                .any(|(candidate, name)| candidate == target && name == property)
+        })
     }
 
     fn advance_tweens(&mut self, delta_ms: f64) -> Result<bool> {
@@ -2565,6 +2768,9 @@ impl QmlEngine {
                 }
                 if let Some(binding) = tween.restore_binding.take() {
                     self.restore_binding(&tween.target, &tween.property, binding);
+                }
+                if let Some(binding) = tween.activate_binding.take() {
+                    self.install_state_binding(&tween.target, &tween.property, binding);
                 }
             } else {
                 remaining.push(tween);

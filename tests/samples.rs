@@ -525,6 +525,77 @@ fn states_example_covers_when_extend_and_change_scripts() {
 }
 
 #[test]
+fn ownership_example_covers_live_state_bindings_and_animation_restoration() {
+    use std::time::Duration;
+
+    let mut engine = engine();
+    let root = engine
+        .load_file("examples/ownership/Main.qml")
+        .expect("ownership sample loads");
+    let live_box = find_by_id(&root, "liveBox").expect("live box exists");
+    let animation_box = find_by_id(&root, "animationBox").expect("animation box exists");
+
+    assert_eq!(engine.get_property(&live_box, "width"), Value::Number(40.0));
+    engine.invoke(&root, "toggleWide", &[]).unwrap();
+    engine.advance(Duration::from_millis(300)).unwrap();
+    assert_eq!(engine.get_property(&live_box, "width"), Value::Number(80.0));
+
+    engine.invoke(&root, "increaseBaseWidth", &[]).unwrap();
+    assert_eq!(
+        engine.get_property(&live_box, "width"),
+        Value::Number(100.0),
+        "PropertyChanges must stay live while the state is active"
+    );
+    engine.invoke(&root, "toggleWide", &[]).unwrap();
+    engine.advance(Duration::from_millis(300)).unwrap();
+    assert_eq!(engine.get_property(&live_box, "width"), Value::Number(50.0));
+    engine.invoke(&root, "increaseBaseWidth", &[]).unwrap();
+    assert_eq!(
+        engine.get_property(&live_box, "width"),
+        Value::Number(60.0),
+        "the base binding must be restored after leaving the state"
+    );
+
+    assert_eq!(
+        engine.get_property(&animation_box, "x"),
+        Value::Number(20.0)
+    );
+    engine.invoke(&root, "startSlide", &[]).unwrap();
+    engine.advance(Duration::from_millis(300)).unwrap();
+    let mid_x = engine.get_property(&animation_box, "x").as_f64().unwrap();
+    assert!((mid_x - 150.0).abs() < 3.0, "expected x≈150, got {mid_x}");
+
+    engine.invoke(&root, "increaseBaseX", &[]).unwrap();
+    assert_eq!(
+        engine.get_property(&animation_box, "x"),
+        Value::Number(mid_x),
+        "the baseX binding must be suspended while the animation runs"
+    );
+    engine.advance(Duration::from_millis(400)).unwrap();
+    assert_eq!(
+        engine.get_property(&animation_box, "x"),
+        Value::Number(30.0),
+        "completing the animation must restore the baseX binding"
+    );
+    engine.invoke(&root, "increaseBaseX", &[]).unwrap();
+    assert_eq!(
+        engine.get_property(&animation_box, "x"),
+        Value::Number(40.0)
+    );
+
+    engine.invoke(&root, "startSlide", &[]).unwrap();
+    engine.advance(Duration::from_millis(100)).unwrap();
+    engine.invoke(&root, "stopSlide", &[]).unwrap();
+    engine.advance(Duration::from_millis(1)).unwrap();
+    assert_eq!(
+        engine.get_property(&animation_box, "x"),
+        Value::Number(40.0),
+        "stopping the animation must restore the baseX binding"
+    );
+    assert!(engine.scene().items.len() > 20);
+}
+
+#[test]
 fn gallery_example_loads_image_and_repeater_grid() {
     let mut engine = engine();
     engine

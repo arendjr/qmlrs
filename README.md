@@ -108,9 +108,10 @@ Rectangle {
 Items have a built-in `state` string. The default state is `""`; assigning a
 state name applies the matching `State` from the item's `states` list. Each
 `State` contains `PropertyChanges` entries that temporarily override target
-properties. When the state changes, previous property changes are restored
-(including any bindings that were replaced), and `restoreEntryValues: false`
-keeps a change instead.
+properties. While a state is active, its `PropertyChanges` expressions remain
+live bindings and re-evaluate when their dependencies change. When the state
+changes, previous property changes are restored (including any bindings that
+were replaced), and `restoreEntryValues: false` keeps a change instead.
 
 `transitions` select a `Transition` by `from`/`to` (exact names, comma lists,
 `"*"`, or `""` for the base state). Changed properties are animated with the
@@ -377,7 +378,7 @@ cargo run -- web examples/counter
 ```
 
 Available projects: `animations`, `counter`, `gallery`, `gradients`, `jsimport`,
-`shaders`, `states`, `texttransforms`, `todo`, and `transforms`.
+`ownership`, `shaders`, `states`, `texttransforms`, `todo`, and `transforms`.
 
 The todo example uses a Rust `ListModel` and `QObject` backend behind a QML
 `ListView`; the same `backend.rs` drives the native engine and the wasm bundle.
@@ -472,12 +473,8 @@ for Qt. Full QtQuick compatibility is a very large surface area. In
 particular, the following are not yet implemented:
 
 - `AnchorChanges` and `ParentChange`
-- re-applying `PropertyChanges` bindings when their dependencies change while
-  the state is already active (they are evaluated when the state is entered)
 - `ShaderEffect` clipping (the clip rectangle is stored in the scene but not
   applied to shader output)
-- Qt-style binding restoration after an animation ends; animations write to the
-  target binding permanently
 - `QtQuick.Controls`, `QtQuick.Layouts`, and most specialized QtQuick types
 - `qmldir`/plugin modules, package-style bare specifier resolution, and the
   legacy `Qt.include()` function

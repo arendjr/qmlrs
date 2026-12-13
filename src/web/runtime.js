@@ -188,6 +188,7 @@ const QmlRs = (() => {
   let frameLoopStarted = false;
   const tweens = new Set();
   const frameAnimations = new Set();
+  const animationBindingCaptures = new Map();
 
   const exprCache = new Map();
   const statementCache = new Map();
@@ -643,6 +644,8 @@ const QmlRs = (() => {
         deps: new Set(),
         value: undefined,
         initial: Boolean(options && options.initial),
+        scopeNode: (options && options.scopeNode) || null,
+        stateOwner: (options && options.stateOwner) || null,
       };
       this.bindings.set(name, binding);
       allBindings.add(binding);
@@ -1034,7 +1037,8 @@ const QmlRs = (() => {
     tracking = new Set();
     let value;
     try {
-      value = binding.fn.call(binding.node.proxy, binding.node.scope());
+      const scopeNode = binding.scopeNode || binding.node;
+      value = binding.fn.call(scopeNode.proxy, scopeNode.scope());
     } catch (error) {
       value = binding.value;
       reportError(error, `while evaluating '${binding.source}'`);
@@ -1089,10 +1093,7 @@ const QmlRs = (() => {
               node.set("state", desired);
               changed = true;
             }
-          } else if (
-            previous != null &&
-            text(node.props.state) === previous
-          ) {
+          } else if (previous != null && text(node.props.state) === previous) {
             node.set("state", "");
             changed = true;
           }
@@ -1893,8 +1894,7 @@ const QmlRs = (() => {
 
   function executeHandler(node, handler, args) {
     const scope = node.scope();
-    const names =
-      handler.params?.length ? handler.params : signalParams(handler.signal);
+    const names = handler.params?.length ? handler.params : signalParams(handler.signal);
     for (let index = 0; index < names.length; index += 1) {
       defineValue(scope, names[index], args[index]);
     }
@@ -1919,11 +1919,12 @@ const QmlRs = (() => {
 
   function startAnimation(node) {
     if (!node.initialized || node.animState) return;
-    const state = { active: true, node, tweens: [] };
+    const state = { active: true, node, tweens: [], owner: node.uid };
     node.animState = state;
     runAnimation(node, state, () => {
       state.active = false;
       node.animState = null;
+      releaseAnimationBindings(state.owner);
       node.props.running = false;
       requestRender();
     });
@@ -1933,10 +1934,12 @@ const QmlRs = (() => {
     if (!node.animState) return;
     node.animState.active = false;
     for (const tween of node.animState.tweens) tweens.delete(tween);
+    releaseAnimationBindings(node.animState.owner);
     node.animState = null;
   }
 
   function runAnimation(node, state, done) {
+    if (!state.owner) state.owner = node.uid;
     if (
       ANIMATIONS.has(node.type) &&
       (node.type === "SequentialAnimation" || node.type === "ParallelAnimation")
@@ -1990,7 +1993,7 @@ const QmlRs = (() => {
   }
 
   function runChild(group, state, child, done) {
-    const childState = { active: true, node: child, tweens: [] };
+    const childState = { active: true, node: child, tweens: [], owner: state.owner };
     child.animState = childState;
     runAnimation(child, childState, () => {
       childState.active = false;
@@ -2018,6 +2021,9 @@ const QmlRs = (() => {
       if (!state.active) return;
       for (const tween of state.tweens) tweens.delete(tween);
       state.tweens = [];
+      for (const { target, property } of targets) {
+        acquireAnimationBinding(state.owner, target, property);
+      }
       let pending = targets.length;
       const start = performance.now() + delay;
       for (const { target, property } of targets) {
@@ -2100,6 +2106,45 @@ const QmlRs = (() => {
     requestRender();
   }
 
+  function acquireAnimationBinding(owner, target, property) {
+    const key = `${target.uid}\u0000${property}`;
+    let capture = animationBindingCaptures.get(key);
+    if (!capture) {
+      const binding = target.bindings.get(property);
+      if (binding) target.removeBinding(binding);
+      capture = {
+        target,
+        property,
+        binding: binding
+          ? {
+              source: binding.source,
+              scopeNode: binding.scopeNode,
+              stateOwner: binding.stateOwner,
+            }
+          : null,
+        owners: new Set(),
+      };
+      animationBindingCaptures.set(key, capture);
+    }
+    capture.owners.add(owner);
+  }
+
+  function releaseAnimationBindings(owner) {
+    for (const [key, capture] of [...animationBindingCaptures]) {
+      if (!capture.owners.has(owner)) continue;
+      capture.owners.delete(owner);
+      if (capture.owners.size) continue;
+      animationBindingCaptures.delete(key);
+      const { target, property, binding } = capture;
+      if (!binding || target.bindings.has(property)) continue;
+      if (binding.stateOwner && !stateOwns(binding.stateOwner, target, property)) continue;
+      target.addBinding(property, binding.source, {
+        scopeNode: binding.scopeNode,
+        stateOwner: binding.stateOwner,
+      });
+    }
+  }
+
   function updateTweens(now) {
     for (const tween of [...tweens]) {
       if (tween.done) continue;
@@ -2125,6 +2170,7 @@ const QmlRs = (() => {
       if (t >= 1) {
         tween.done = true;
         tweens.delete(tween);
+        activateTweenBinding(tween);
         if (tween.onDone) tween.onDone();
         else requestRender();
       }
@@ -2160,10 +2206,14 @@ const QmlRs = (() => {
   function applyState(node, stateName) {
     const states = node.props.states;
     if (!Array.isArray(states)) return;
+    releaseStateBindings(node);
     if (node._stateRestores) {
       for (const restore of node._stateRestores) {
+        cancelTweens(restore.target, restore.name);
         if (restore.source) {
-          restore.target.addBinding(restore.name, restore.source);
+          restore.target.addBinding(restore.name, restore.source, {
+            scopeNode: restore.scopeNode,
+          });
         } else {
           restore.target.set(restore.name, restore.value, { fromAnimation: true });
         }
@@ -2176,7 +2226,7 @@ const QmlRs = (() => {
     const state = findState(node, stateName);
     if (!state) return;
 
-    const restores = [];
+    const restores = new Map();
     const changes = new Map();
     const scripts = [];
     for (const current of stateChain(node, state)) {
@@ -2187,32 +2237,45 @@ const QmlRs = (() => {
         }
         if (change.type !== "PropertyChanges") continue;
         const target = asNode(change.props.target) || node;
+        const restoreEntryValues = change.props.restoreEntryValues !== false;
         for (const [name, value] of change.def.a || []) {
           if (name === "target" || value.e === undefined) continue;
           const key = `${target.uid}\u0000${name}`;
           const existing = changes.get(key);
           if (existing) {
-            existing.value = evaluateExpression(change, value.e);
+            existing.source = value.e;
+            existing.scopeNode = change;
+            existing.restoreEntryValues = restoreEntryValues;
             continue;
           }
           const binding = target.bindings.get(name);
-          restores.push({
-            target,
-            name,
-            source: binding ? binding.source : null,
-            value: target.props[name],
-          });
+          if (restoreEntryValues) {
+            restores.set(key, {
+              target,
+              name,
+              source: binding ? binding.source : null,
+              scopeNode: binding ? binding.scopeNode : null,
+              value: target.props[name],
+            });
+          }
+          cancelTweens(target, name);
           changes.set(key, {
             target,
             name,
             previous: target.props[name],
-            value: evaluateExpression(change, value.e),
+            source: value.e,
+            scopeNode: change,
+            restoreEntryValues,
           });
           if (binding) target.removeBinding(binding);
         }
       }
     }
-    node._stateRestores = restores;
+    node._stateRestores = [...changes.entries()]
+      .filter(([, change]) => change.restoreEntryValues)
+      .map(([key]) => restores.get(key))
+      .filter(Boolean);
+    node._stateOwned = [...changes.values()].map(({ target, name }) => ({ target, name }));
 
     const transition = findTransition(node, previousName, stateName);
     const animations = transition?.children.filter((child) => ANIMATIONS.has(child.type)) || [];
@@ -2222,17 +2285,65 @@ const QmlRs = (() => {
         animations.find(
           (candidate) => !text(candidate.props.property) && !text(candidate.props.properties),
         );
+      const value = evaluateExpression(change.scopeNode, change.source);
       if (
         animation &&
         (parseColor(change.previous) !== null || typeof change.previous === "number") &&
-        (parseColor(change.value) !== null || typeof change.value === "number")
+        (parseColor(value) !== null || typeof value === "number")
       ) {
-        startTween(change.target, change.name, change.previous, change.value, animation);
+        startTween(change.target, change.name, change.previous, value, animation, {
+          activateBinding: {
+            source: change.source,
+            scopeNode: change.scopeNode,
+            stateOwner: node,
+          },
+        });
       } else {
-        change.target.set(change.name, change.value, { fromAnimation: true });
+        change.target.addBinding(change.name, change.source, {
+          scopeNode: change.scopeNode,
+          stateOwner: node,
+        });
       }
     }
     for (const script of scripts) runStateChangeScript(script);
+  }
+
+  function cancelTweens(target, property) {
+    for (const tween of [...tweens]) {
+      if (tween.target !== target || tween.property !== property) continue;
+      tweens.delete(tween);
+      if (tween.state) {
+        tween.state.tweens = tween.state.tweens.filter((item) => item !== tween);
+      }
+    }
+  }
+
+  function stateOwns(node, target, property) {
+    return Boolean(
+      node &&
+      node._stateOwned &&
+      node._stateOwned.some((entry) => entry.target === target && entry.name === property),
+    );
+  }
+
+  function releaseStateBindings(node) {
+    if (!node._stateOwned) return;
+    for (const { target, name } of node._stateOwned) {
+      cancelTweens(target, name);
+      const binding = target.bindings.get(name);
+      if (binding && binding.stateOwner === node) target.removeBinding(binding);
+    }
+    node._stateOwned = null;
+  }
+
+  function activateTweenBinding(tween) {
+    const binding = tween.activateBinding;
+    if (!binding) return;
+    if (!stateOwns(binding.stateOwner, tween.target, tween.property)) return;
+    tween.target.addBinding(tween.property, binding.source, {
+      scopeNode: binding.scopeNode,
+      stateOwner: binding.stateOwner,
+    });
   }
 
   function findState(node, name) {
@@ -2306,7 +2417,7 @@ const QmlRs = (() => {
       .includes(property);
   }
 
-  function startTween(target, property, from, to, animation) {
+  function startTween(target, property, from, to, animation, options) {
     for (const tween of [...tweens]) {
       if (tween.target === target && tween.property === property) tweens.delete(tween);
     }
@@ -2323,6 +2434,7 @@ const QmlRs = (() => {
       color: parseColor(from) !== null && parseColor(to) !== null,
       done: false,
       state: null,
+      activateBinding: (options && options.activateBinding) || null,
     });
     requestRender();
   }

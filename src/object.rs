@@ -47,6 +47,12 @@ pub(crate) struct Binding {
     pub line: usize,
     pub dependencies: Vec<Dependency>,
     pub evaluating: bool,
+    /// Node whose JavaScript scope evaluates the expression. `None` means the
+    /// binding target's own scope.
+    pub scope_node: Option<u64>,
+    /// Set while a state temporarily owns the property. The value is the state
+    /// group's node id.
+    pub state_owner: Option<u64>,
 }
 
 #[derive(Debug, Clone)]

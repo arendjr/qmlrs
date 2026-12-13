@@ -131,6 +131,18 @@ fn project_manifest_rejects_absolute_entry() {
 }
 
 #[test]
+fn ownership_example_runs_on_the_web_target() {
+    let (_output, report) = build_example("ownership", false);
+    let Some(output) = run_harness(&report.output_dir, "ownership") else {
+        return;
+    };
+    assert!(
+        output.contains("\"animation\":40"),
+        "ownership example result was {output}"
+    );
+}
+
+#[test]
 fn every_example_builds_and_boots_for_web() {
     let mut built = 0;
     for directory in example_dirs() {

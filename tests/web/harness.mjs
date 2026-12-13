@@ -351,6 +351,62 @@ if (mode === "states") {
   process.exit(0);
 }
 
+if (mode === "ownership") {
+  const windowNode = Qml.findById("window");
+  const liveBox = Qml.findById("liveBox");
+  const animationBox = Qml.findById("animationBox");
+  assert(windowNode && liveBox && animationBox, "ownership ids were not registered");
+  assert(liveBox.width === 40, `initial live width was ${liveBox.width}`);
+
+  windowNode.toggleWide();
+  Qml.flush();
+  tick(300);
+  Qml.flush();
+  assert(liveBox.width === 80, `state width was ${liveBox.width}`);
+  windowNode.increaseBaseWidth();
+  Qml.flush();
+  assert(liveBox.width === 100, `PropertyChanges did not stay live while active: ${liveBox.width}`);
+
+  windowNode.toggleWide();
+  Qml.flush();
+  tick(600);
+  Qml.flush();
+  assert(liveBox.width === 50, `base width after leaving state was ${liveBox.width}`);
+  windowNode.increaseBaseWidth();
+  Qml.flush();
+  assert(liveBox.width === 60, `restored binding width was ${liveBox.width}`);
+
+  assert(animationBox.x === 20, `initial animation x was ${animationBox.x}`);
+  windowNode.startSlide();
+  Qml.flush();
+  tick(900);
+  Qml.flush();
+  const midX = animationBox.x;
+  assert(Math.abs(midX - 150) < 3, `expected animation x≈150, got ${midX}`);
+  windowNode.increaseBaseX();
+  Qml.flush();
+  assert(animationBox.x === midX, `binding was not suspended: ${animationBox.x}`);
+  tick(1300);
+  Qml.flush();
+  assert(animationBox.x === 30, `restored animation x was ${animationBox.x}`);
+  windowNode.increaseBaseX();
+  Qml.flush();
+  assert(animationBox.x === 40, `live baseX binding x was ${animationBox.x}`);
+
+  windowNode.startSlide();
+  Qml.flush();
+  tick(1400);
+  Qml.flush();
+  windowNode.stopSlide();
+  Qml.flush();
+  assert(
+    animationBox.x === 40,
+    `stopping the animation did not restore the binding: ${animationBox.x}`,
+  );
+  console.log(JSON.stringify({ live: liveBox.width, animation: animationBox.x }));
+  process.exit(0);
+}
+
 if (mode === "stateops") {
   const root = Qml.findById("root");
   const box = Qml.findById("box");

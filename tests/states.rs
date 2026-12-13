@@ -179,6 +179,118 @@ fn state_change_scripts_run_on_entry_and_follow_extend() {
 }
 
 #[test]
+fn property_changes_stay_reactive_while_the_state_is_active() {
+    use std::time::Duration;
+
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            Item {
+                id: root
+                width: 300
+                height: 200
+                property int baseWidth: 40
+                property bool wide: false
+                Rectangle {
+                    id: box
+                    width: root.baseWidth
+                    height: 10
+                }
+                states: [
+                    State {
+                        name: "wide"
+                        when: root.wide
+                        PropertyChanges { target: box; width: root.baseWidth * 2 }
+                    }
+                ]
+                transitions: [
+                    Transition {
+                        from: "*"
+                        to: "wide"
+                        NumberAnimation {
+                            property: "width"
+                            duration: 100
+                            easing: Easing.Linear
+                        }
+                    }
+                ]
+            }
+            "##,
+        )
+        .unwrap();
+    let box_ = child_with_id(&root, "box");
+
+    assert_eq!(engine.get_property(&box_, "width"), Value::Number(40.0));
+    engine.set_property(&root, "wide", true).unwrap();
+    engine.advance(Duration::from_millis(120)).unwrap();
+    assert_eq!(engine.get_property(&box_, "width"), Value::Number(80.0));
+
+    engine.set_property(&root, "baseWidth", 60).unwrap();
+    assert_eq!(
+        engine.get_property(&box_, "width"),
+        Value::Number(120.0),
+        "PropertyChanges must re-evaluate while the state is active"
+    );
+
+    engine.set_property(&root, "wide", false).unwrap();
+    assert_eq!(
+        engine.get_property(&box_, "width"),
+        Value::Number(60.0),
+        "leaving the state must restore the original binding"
+    );
+    engine.set_property(&root, "baseWidth", 25).unwrap();
+    assert_eq!(engine.get_property(&box_, "width"), Value::Number(25.0));
+}
+
+#[test]
+fn property_changes_can_restore_without_keeping_a_binding() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            Item {
+                id: root
+                width: 300
+                height: 200
+                property int baseWidth: 40
+                Rectangle {
+                    id: box
+                    width: root.baseWidth
+                    height: 10
+                }
+                states: [
+                    State {
+                        name: "pinned"
+                        PropertyChanges {
+                            target: box
+                            width: root.baseWidth * 3
+                            restoreEntryValues: false
+                        }
+                    }
+                ]
+            }
+            "##,
+        )
+        .unwrap();
+    let box_ = child_with_id(&root, "box");
+
+    engine.set_property(&root, "state", "pinned").unwrap();
+    assert_eq!(engine.get_property(&box_, "width"), Value::Number(120.0));
+    engine.set_property(&root, "baseWidth", 50).unwrap();
+    assert_eq!(engine.get_property(&box_, "width"), Value::Number(150.0));
+
+    engine.set_property(&root, "state", "").unwrap();
+    assert_eq!(
+        engine.get_property(&box_, "width"),
+        Value::Number(150.0),
+        "restoreEntryValues: false must keep the value and stop state updates"
+    );
+    engine.set_property(&root, "baseWidth", 10).unwrap();
+    assert_eq!(engine.get_property(&box_, "width"), Value::Number(150.0));
+}
+
+#[test]
 fn state_changes_apply_and_restore_properties() {
     let mut engine = QmlEngine::new();
     let root = engine
