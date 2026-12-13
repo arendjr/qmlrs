@@ -977,6 +977,16 @@ const QmlRs = (() => {
   }
 
   function applyAssignment(node, name, value) {
+    if (
+      node.type === "StateChangeScript" &&
+      (name === "script" || name === "source") &&
+      value.e !== undefined
+    ) {
+      // Scripts are code, not expressions to evaluate as bindings. Keep the
+      // source text and run it when the owning state is entered.
+      node.props[name] = value.e;
+      return;
+    }
     if (value.e !== undefined) {
       node.addBinding(name, value.e);
     } else if (value.t !== undefined) {
@@ -1044,13 +1054,56 @@ const QmlRs = (() => {
 
   function flushBindings() {
     let guard = 0;
-    while (dirtyBindings.size && guard < 200) {
+    while (guard < 200) {
       guard += 1;
-      const batch = [...dirtyBindings];
-      dirtyBindings.clear();
-      for (const binding of batch) evaluateBinding(binding);
+      if (dirtyBindings.size) {
+        const batch = [...dirtyBindings];
+        dirtyBindings.clear();
+        for (const binding of batch) evaluateBinding(binding);
+        continue;
+      }
+      if (updateWhenStates()) continue;
+      break;
     }
     if (guard >= 200) console.error("qmlrs: binding loop detected");
+  }
+
+  function updateWhenStates() {
+    let changed = false;
+    const visit = (node) => {
+      if (!node) return;
+      if (node.initialized && Array.isArray(node.props.states)) {
+        let desired = null;
+        for (const item of node.props.states) {
+          const state = asNode(item);
+          if (state && state.type === "State" && state.props.when === true) {
+            desired = text(state.props.name);
+            break;
+          }
+        }
+        const previous = node._whenState;
+        if (previous === undefined || previous !== desired) {
+          node._whenState = desired;
+          if (desired !== null) {
+            if (text(node.props.state) !== desired) {
+              node.set("state", desired);
+              changed = true;
+            }
+          } else if (
+            previous != null &&
+            text(node.props.state) === previous
+          ) {
+            node.set("state", "");
+            changed = true;
+          }
+        }
+      }
+      for (const child of node.children) visit(child);
+      for (const child of node.generated) visit(child);
+      for (const resource of node.resources) visit(resource);
+    };
+    visit(rootNode);
+    return changed;
   }
 
   // -------------------------------------------------------------------------
@@ -1841,7 +1894,7 @@ const QmlRs = (() => {
   function executeHandler(node, handler, args) {
     const scope = node.scope();
     const names =
-      handler.params && handler.params.length ? handler.params : signalParams(handler.signal);
+      handler.params?.length ? handler.params : signalParams(handler.signal);
     for (let index = 0; index < names.length; index += 1) {
       defineValue(scope, names[index], args[index]);
     }
@@ -2120,42 +2173,50 @@ const QmlRs = (() => {
     const previousName = node._activeStateName || "";
     node._activeStateName = stateName;
     if (!stateName) return;
-    const state = states
-      .map(asNode)
-      .find((candidate) => candidate && candidate.props.name === stateName);
+    const state = findState(node, stateName);
     if (!state) return;
 
     const restores = [];
-    const changes = [];
-    for (const change of state.children) {
-      if (change.type !== "PropertyChanges") continue;
-      const target = asNode(change.props.target) || node;
-      for (const [name, value] of change.def.a || []) {
-        if (name === "target" || value.e === undefined) continue;
-        const binding = target.bindings.get(name);
-        restores.push({
-          target,
-          name,
-          source: binding ? binding.source : null,
-          value: target.props[name],
-        });
-        const next = evaluateExpression(change, value.e);
-        changes.push({
-          target,
-          name,
-          previous: target.props[name],
-          value: next,
-        });
-        if (binding) target.removeBinding(binding);
+    const changes = new Map();
+    const scripts = [];
+    for (const current of stateChain(node, state)) {
+      for (const change of current.children) {
+        if (change.type === "StateChangeScript") {
+          scripts.push(change);
+          continue;
+        }
+        if (change.type !== "PropertyChanges") continue;
+        const target = asNode(change.props.target) || node;
+        for (const [name, value] of change.def.a || []) {
+          if (name === "target" || value.e === undefined) continue;
+          const key = `${target.uid}\u0000${name}`;
+          const existing = changes.get(key);
+          if (existing) {
+            existing.value = evaluateExpression(change, value.e);
+            continue;
+          }
+          const binding = target.bindings.get(name);
+          restores.push({
+            target,
+            name,
+            source: binding ? binding.source : null,
+            value: target.props[name],
+          });
+          changes.set(key, {
+            target,
+            name,
+            previous: target.props[name],
+            value: evaluateExpression(change, value.e),
+          });
+          if (binding) target.removeBinding(binding);
+        }
       }
     }
     node._stateRestores = restores;
 
     const transition = findTransition(node, previousName, stateName);
-    const animations = transition
-      ? transition.children.filter((child) => ANIMATIONS.has(child.type))
-      : [];
-    for (const change of changes) {
+    const animations = transition?.children.filter((child) => ANIMATIONS.has(child.type)) || [];
+    for (const change of changes.values()) {
       const animation =
         animations.find((candidate) => animationMatches(candidate, change.name)) ||
         animations.find(
@@ -2170,6 +2231,53 @@ const QmlRs = (() => {
       } else {
         change.target.set(change.name, change.value, { fromAnimation: true });
       }
+    }
+    for (const script of scripts) runStateChangeScript(script);
+  }
+
+  function findState(node, name) {
+    const states = node.props.states;
+    if (!Array.isArray(states) || !name) return null;
+    return (
+      states
+        .map(asNode)
+        .find((state) => state && state.type === "State" && text(state.props.name) === name) || null
+    );
+  }
+
+  function stateChain(node, state) {
+    const chain = [];
+    const seen = new Set();
+    let current = state;
+    while (current) {
+      const name = text(current.props.name);
+      if (name && seen.has(name)) break;
+      if (name) seen.add(name);
+      chain.push(current);
+      const extend = text(current.props.extend);
+      current = extend ? findState(node, extend) : null;
+    }
+    chain.reverse();
+    return chain;
+  }
+
+  function runStateChangeScript(script) {
+    const name = text(script.props.name);
+    try {
+      const raw = script.props.script;
+      if (raw !== undefined) {
+        const source = text(raw);
+        if (source.trim()) compileStatements(source).call(script.proxy, script.scope());
+        return;
+      }
+      const expression = script.props.source;
+      if (expression === undefined) return;
+      const code = evaluateExpression(script, text(expression));
+      if (typeof code === "string" && code.trim()) {
+        compileStatements(code).call(script.proxy, script.scope());
+      }
+    } catch (error) {
+      reportError(error, `in StateChangeScript${name ? ` ${name}` : ""}`);
     }
   }
 
@@ -2283,7 +2391,7 @@ const QmlRs = (() => {
       );
       exports.qmlrs_free(resultPointer, resultLength);
       const value = JSON.parse(result);
-      if (value && value.error) throw new Error(value.error);
+      if (value?.error) throw new Error(value.error);
       return value;
     };
 

@@ -12,6 +12,173 @@ fn child_with_id(root: &qmlrs::QmlObject, id: &str) -> qmlrs::QmlObject {
 }
 
 #[test]
+fn state_when_applies_the_first_matching_state_and_reverts() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            Item {
+                id: root
+                width: 300
+                height: 200
+                property bool flag: false
+                Rectangle {
+                    id: box
+                    width: 10
+                    height: 10
+                    color: "red"
+                }
+                states: [
+                    State {
+                        name: "first"
+                        when: root.flag
+                        PropertyChanges { target: box; width: 100 }
+                    },
+                    State {
+                        name: "second"
+                        when: root.flag
+                        PropertyChanges { target: box; width: 200 }
+                    }
+                ]
+            }
+            "##,
+        )
+        .unwrap();
+    let box_ = child_with_id(&root, "box");
+    assert_eq!(
+        engine.get_property(&root, "state"),
+        Value::String(String::new())
+    );
+    assert_eq!(engine.get_property(&box_, "width"), Value::Number(10.0));
+
+    engine.set_property(&root, "flag", true).unwrap();
+    assert_eq!(
+        engine.get_property(&root, "state"),
+        Value::String("first".into())
+    );
+    assert_eq!(engine.get_property(&box_, "width"), Value::Number(100.0));
+
+    engine.set_property(&root, "flag", false).unwrap();
+    assert_eq!(
+        engine.get_property(&root, "state"),
+        Value::String(String::new())
+    );
+    assert_eq!(engine.get_property(&box_, "width"), Value::Number(10.0));
+}
+
+#[test]
+fn state_extend_inherits_and_overrides_changes() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            Item {
+                width: 300
+                height: 200
+                Rectangle {
+                    id: box
+                    width: 10
+                    height: 10
+                    color: "red"
+                }
+                states: [
+                    State {
+                        name: "base"
+                        PropertyChanges {
+                            target: box
+                            width: 100
+                            color: "green"
+                        }
+                    },
+                    State {
+                        name: "child"
+                        extend: "base"
+                        PropertyChanges {
+                            target: box
+                            height: 50
+                            color: "blue"
+                        }
+                    }
+                ]
+            }
+            "##,
+        )
+        .unwrap();
+    let box_ = child_with_id(&root, "box");
+
+    engine.set_property(&root, "state", "child").unwrap();
+    assert_eq!(engine.get_property(&box_, "width"), Value::Number(100.0));
+    assert_eq!(engine.get_property(&box_, "height"), Value::Number(50.0));
+    assert_eq!(
+        engine.get_property(&box_, "color"),
+        Value::Color(Color::from_rgba8(0, 0, 255, 255))
+    );
+
+    engine.set_property(&root, "state", "").unwrap();
+    assert_eq!(engine.get_property(&box_, "width"), Value::Number(10.0));
+    assert_eq!(engine.get_property(&box_, "height"), Value::Number(10.0));
+    assert_eq!(
+        engine.get_property(&box_, "color"),
+        Value::Color(Color::from_rgba8(255, 0, 0, 255))
+    );
+
+    engine.set_property(&root, "state", "base").unwrap();
+    assert_eq!(engine.get_property(&box_, "width"), Value::Number(100.0));
+    assert_eq!(engine.get_property(&box_, "height"), Value::Number(10.0));
+}
+
+#[test]
+fn state_change_scripts_run_on_entry_and_follow_extend() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            Item {
+                id: root
+                width: 300
+                height: 200
+                property int runs: 0
+                property string log: ""
+                states: [
+                    State {
+                        name: "one"
+                        StateChangeScript {
+                            name: "first"
+                            script: {
+                                root.runs += 1
+                            }
+                        }
+                    },
+                    State {
+                        name: "two"
+                        extend: "one"
+                        StateChangeScript {
+                            name: "second"
+                            source: "root.log = 'two'; root.runs += 10"
+                        }
+                    }
+                ]
+            }
+            "##,
+        )
+        .unwrap();
+
+    assert_eq!(engine.get_property(&root, "runs"), Value::Number(0.0));
+    engine.set_property(&root, "state", "one").unwrap();
+    assert_eq!(engine.get_property(&root, "runs"), Value::Number(1.0));
+
+    engine.set_property(&root, "state", "two").unwrap();
+    assert_eq!(engine.get_property(&root, "runs"), Value::Number(12.0));
+    assert_eq!(
+        engine.get_property(&root, "log"),
+        Value::String("two".into())
+    );
+
+    engine.set_property(&root, "state", "").unwrap();
+    assert_eq!(engine.get_property(&root, "runs"), Value::Number(12.0));
+}
+
+#[test]
 fn state_changes_apply_and_restore_properties() {
     let mut engine = QmlEngine::new();
     let root = engine

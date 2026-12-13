@@ -342,6 +342,88 @@ fn esm_and_qt_style_imports_are_selectable() {
 }
 
 #[test]
+fn states_example_runs_when_extend_and_change_scripts_on_web() {
+    let (_output, report) = build_example("states", false);
+    let Some(output) = run_harness(&report.output_dir, "states") else {
+        return;
+    };
+    assert!(
+        output.contains("\"runs\":12"),
+        "states example result was {output}"
+    );
+}
+
+#[test]
+fn web_state_when_extend_and_change_scripts_run() {
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("Main.qml"),
+        r#"
+        import QtQuick 2.15
+
+        Item {
+            id: root
+            width: 300
+            height: 200
+            property bool flag: false
+            property int runs: 0
+            property string log: ""
+
+            Rectangle {
+                id: box
+                width: 10
+                height: 10
+                color: "red"
+            }
+
+            states: [
+                State {
+                    name: "first"
+                    when: root.flag
+                    PropertyChanges { target: box; width: 100 }
+                },
+                State {
+                    name: "second"
+                    when: root.flag
+                    PropertyChanges { target: box; width: 200 }
+                },
+                State {
+                    name: "base"
+                    PropertyChanges { target: box; width: 100; color: "green" }
+                },
+                State {
+                    name: "child"
+                    extend: "base"
+                    PropertyChanges { target: box; height: 50; color: "blue" }
+                },
+                State {
+                    name: "one"
+                    StateChangeScript {
+                        script: {
+                            root.runs += 1
+                        }
+                    }
+                },
+                State {
+                    name: "two"
+                    extend: "one"
+                    StateChangeScript { source: "root.log = 'two'; root.runs += 10" }
+                }
+            ]
+        }
+        "#,
+    );
+    let (_output, report) = build(project.path(), "Main.qml", WebImportMode::Esm, false);
+    let Some(output) = run_harness(&report.output_dir, "stateops") else {
+        return;
+    };
+    assert!(
+        output.contains("\"runs\":12"),
+        "state operation result was {output}"
+    );
+}
+
+#[test]
 fn web_models_states_and_behavior_run() {
     let project = tempfile::tempdir().unwrap();
     write(

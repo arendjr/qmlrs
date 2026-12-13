@@ -484,6 +484,7 @@ pub struct QmlEngine {
     property_tweens: Vec<PropertyTween>,
     active_states: HashMap<u64, String>,
     state_restores: HashMap<u64, Vec<StateRestore>>,
+    when_states: HashMap<u64, Option<String>>,
     selection_anchors: HashMap<u64, usize>,
     text_drag: Option<u64>,
     frame_counters: HashMap<u64, (f64, u32)>,
@@ -550,6 +551,7 @@ impl QmlEngine {
             property_tweens: Vec::new(),
             active_states: HashMap::new(),
             state_restores: HashMap::new(),
+            when_states: HashMap::new(),
             selection_anchors: HashMap::new(),
             text_drag: None,
             frame_counters: HashMap::new(),
@@ -868,6 +870,7 @@ impl QmlEngine {
         self.property_tweens.clear();
         self.active_states.clear();
         self.state_restores.clear();
+        self.when_states.clear();
         self.selection_anchors.clear();
         self.text_drag = None;
         self.frame_counters.clear();
@@ -1346,6 +1349,20 @@ impl QmlEngine {
     fn install_pending_assignments(&mut self, node: &QmlObject) -> Result<()> {
         let assignments = std::mem::take(&mut node.inner.borrow_mut().pending_assignments);
         for assignment in assignments {
+            if node.type_name() == "StateChangeScript"
+                && (assignment.name == "script" || assignment.name == "source")
+            {
+                // `script` and `source` contain code, not expressions to bind.
+                // Keep the raw text so it can be evaluated when the state is
+                // entered rather than during tree initialization.
+                if let ValueExpr::Binding(source) = &assignment.value {
+                    node.inner.borrow_mut().properties.insert(
+                        assignment.name.clone(),
+                        PropertySlot::new(Value::String(source.clone()), PropertyKind::Var),
+                    );
+                }
+                continue;
+            }
             if let ValueExpr::Binding(source) = &assignment.value {
                 if source.trim().is_empty() {
                     continue;
@@ -1510,9 +1527,83 @@ impl QmlEngine {
                 continue;
             }
 
+            if self.update_when_states()? {
+                continue;
+            }
+
             break;
         }
         Ok(())
+    }
+
+    fn update_when_states(&mut self) -> Result<bool> {
+        let owners: Vec<(QmlObject, Vec<(String, bool)>)> = {
+            let state = self.state.borrow();
+            state
+                .nodes
+                .values()
+                .filter_map(|node| {
+                    let Value::List(items) = node.property("states") else {
+                        return None;
+                    };
+                    let mut conditions = Vec::new();
+                    for item in items {
+                        let Some(candidate) = item.as_object() else {
+                            continue;
+                        };
+                        if candidate.type_name() != "State" {
+                            continue;
+                        }
+                        conditions.push((
+                            candidate.property("name").display_string(),
+                            candidate.property("when").as_bool().unwrap_or(false),
+                        ));
+                    }
+                    (!conditions.is_empty()).then(|| (node.clone(), conditions))
+                })
+                .collect()
+        };
+
+        let mut changed = false;
+        for (owner, conditions) in owners {
+            let desired = conditions
+                .into_iter()
+                .find(|(_, active)| *active)
+                .map(|(name, _)| name);
+            let previous = self.when_states.get(&owner.node_id()).cloned();
+            if previous == Some(desired.clone()) {
+                continue;
+            }
+            if let Some(name) = desired.clone() {
+                if owner.property("state").display_string() != name {
+                    self.state.borrow_mut().set_property_value(
+                        &owner,
+                        "state",
+                        Value::String(name.clone()),
+                        false,
+                        true,
+                    )?;
+                    changed = true;
+                }
+                self.when_states.insert(owner.node_id(), Some(name));
+            } else {
+                let reset = previous
+                    .flatten()
+                    .is_some_and(|name| owner.property("state").display_string() == name);
+                if reset {
+                    self.state.borrow_mut().set_property_value(
+                        &owner,
+                        "state",
+                        Value::String(String::new()),
+                        false,
+                        true,
+                    )?;
+                    changed = true;
+                }
+                self.when_states.insert(owner.node_id(), None);
+            }
+        }
+        Ok(changed)
     }
 
     fn evaluate_binding(&mut self, node_id: u64, property: &str) -> Result<()> {
@@ -1659,9 +1750,14 @@ impl QmlEngine {
         }
 
         let old_restores = self.state_restores.remove(&owner_id).unwrap_or_default();
-        let new_entries = find_state(&owner, &new_name)
-            .map(|state| self.collect_state_entries(&owner, &state))
-            .unwrap_or_default();
+        let (new_entries, new_scripts) = if let Some(state) = find_state(&owner, &new_name) {
+            (
+                self.collect_state_entries(&owner, &state),
+                self.collect_state_scripts(&owner, &state),
+            )
+        } else {
+            (IndexMap::new(), Vec::new())
+        };
         let old_map: HashMap<(u64, String), StateRestore> = old_restores
             .into_iter()
             .map(|restore| {
@@ -1799,6 +1895,9 @@ impl QmlEngine {
 
         self.state_restores.insert(owner_id, next_restores);
         self.active_states.insert(owner_id, new_name);
+        for script in new_scripts {
+            self.run_state_change_script(&script)?;
+        }
         Ok(())
     }
 
@@ -1808,37 +1907,79 @@ impl QmlEngine {
         state: &QmlObject,
     ) -> IndexMap<(u64, String), StateEntry> {
         let mut entries = IndexMap::new();
-        for changes in state
-            .children()
-            .into_iter()
-            .filter(|child| child.type_name() == "PropertyChanges")
-        {
-            let target = changes
-                .property("target")
-                .as_object()
-                .cloned()
-                .unwrap_or_else(|| owner.clone());
-            let restore_entry_values = changes
-                .property("restoreEntryValues")
-                .as_bool()
-                .unwrap_or(true);
-            let data = changes.data();
-            for (name, slot) in &data.properties {
-                if is_property_change_reserved(name) || slot.value.is_undefined() {
-                    continue;
+        for state in state_chain(owner, state) {
+            for changes in state
+                .children()
+                .into_iter()
+                .filter(|child| child.type_name() == "PropertyChanges")
+            {
+                let target = changes
+                    .property("target")
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_else(|| owner.clone());
+                let restore_entry_values = changes
+                    .property("restoreEntryValues")
+                    .as_bool()
+                    .unwrap_or(true);
+                let data = changes.data();
+                for (name, slot) in &data.properties {
+                    if is_property_change_reserved(name) || slot.value.is_undefined() {
+                        continue;
+                    }
+                    entries.insert(
+                        (target.node_id(), name.clone()),
+                        StateEntry {
+                            target: target.clone(),
+                            property: name.clone(),
+                            value: slot.value.clone(),
+                            restore_entry_values,
+                        },
+                    );
                 }
-                entries.insert(
-                    (target.node_id(), name.clone()),
-                    StateEntry {
-                        target: target.clone(),
-                        property: name.clone(),
-                        value: slot.value.clone(),
-                        restore_entry_values,
-                    },
-                );
             }
         }
         entries
+    }
+
+    fn collect_state_scripts(&self, owner: &QmlObject, state: &QmlObject) -> Vec<QmlObject> {
+        let mut scripts = Vec::new();
+        for state in state_chain(owner, state) {
+            for child in state.children() {
+                if child.type_name() == "StateChangeScript" {
+                    scripts.push(child);
+                }
+            }
+        }
+        scripts
+    }
+
+    fn run_state_change_script(&mut self, script: &QmlObject) -> Result<()> {
+        if let Value::String(code) = script.property("script") {
+            if !code.trim().is_empty() {
+                self.eval_statements(script, &code)?;
+            }
+            return Ok(());
+        }
+        if let Value::String(expression) = script.property("source") {
+            if expression.trim().is_empty() {
+                return Ok(());
+            }
+            let code = self.evaluate_expression(script, &expression, &[])?;
+            if let Value::String(code) = code {
+                if !code.trim().is_empty() {
+                    self.eval_statements(script, &code)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_statements(&mut self, node: &QmlObject, source: &str) -> Result<()> {
+        let previous = self.state.borrow_mut().tracking.take();
+        let result = js::eval_handler(&mut self.context, &self.state, node, source, &[]);
+        self.state.borrow_mut().tracking = previous;
+        result.map(|_| ())
     }
 
     fn restore_binding(&mut self, target: &QmlObject, property: &str, binding: Binding) {
@@ -2133,14 +2274,16 @@ impl QmlEngine {
                 )
             })
             .collect();
-        js::eval_handler(
+        let result = js::eval_handler(
             &mut self.context,
             &self.state,
             object,
             &strip_block(&function.body),
             &args,
         )
-        .map_err(|error| Error::runtime(format!("method '{method}' failed: {error}")))
+        .map_err(|error| Error::runtime(format!("method '{method}' failed: {error}")))?;
+        self.flush()?;
+        Ok(result)
     }
 
     pub fn emit_signal(
@@ -3010,6 +3153,28 @@ fn find_state(owner: &QmlObject, name: &str) -> Option<QmlObject> {
         (state.type_name() == "State" && state.property("name").as_str().unwrap_or("") == name)
             .then(|| state.clone())
     })
+}
+
+/// Resolves `State.extend` links, returning base states before derived states.
+fn state_chain(owner: &QmlObject, state: &QmlObject) -> Vec<QmlObject> {
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut current = Some(state.clone());
+    while let Some(candidate) = current {
+        let name = candidate.property("name").display_string();
+        if !name.is_empty() && !seen.insert(name) {
+            break;
+        }
+        chain.push(candidate.clone());
+        let extend = candidate.property("extend").display_string();
+        current = if extend.is_empty() {
+            None
+        } else {
+            find_state(owner, &extend)
+        };
+    }
+    chain.reverse();
+    chain
 }
 
 fn find_transition(owner: &QmlObject, from: &str, to: &str) -> Option<QmlObject> {

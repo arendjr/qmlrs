@@ -56,27 +56,27 @@ fn main() -> Result<()> {
 
 ### QtQuick surface
 
-| Type                                                                                                                   | Support                                                                                     |
-| ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `Item`, `FocusScope`                                                                                                   | geometry, visibility, opacity, z-order, clipping, anchors, `rotation`, `scale`, `transform` |
-| `Rectangle`                                                                                                            | color, radius, border color/width, linear gradients                                         |
-| `Text`                                                                                                                 | shaping, wrapping, alignment, font size/family/bold/italic, color, transforms               |
-| `Image`                                                                                                                | PNG/JPEG decoding, aspect fit/crop                                                          |
-| `MouseArea`                                                                                                            | press/release/click, hover, containsMouse, pressed (transform-aware)                        |
-| `Row`, `Column`, `Grid`                                                                                                | spacing, implicit sizing and child placement                                                |
-| `Repeater`                                                                                                             | number, array, QML `ListModel`, and Rust models                                             |
-| `ListView`                                                                                                             | vertical delegates, spacing, contentY, clipping, wheel scrolling                            |
-| `TextInput`, `TextEdit`                                                                                                | text, placeholder, focus, typing, shaped caret measurement, mouse/keyboard selection        |
-| `Timer`                                                                                                                | interval, repeat, running, `onTriggered`                                                    |
-| `Window` / `ApplicationWindow`                                                                                         | native window, title, size, background color                                                |
-| `Component`                                                                                                            | inline delegate and reusable object templates                                               |
-| `Image`                                                                                                                | images loaded relative to the QML component                                                 |
-| `NumberAnimation`, `PropertyAnimation`, `ColorAnimation`, `SequentialAnimation`, `ParallelAnimation`, `FrameAnimation` | property animation with easing, delays, loops and measured-FPS helper                       |
-| `Rotation`, `Scale`, `Translate`                                                                                       | item transforms, singular or in a `transform` list                                          |
-| `Gradient`, `GradientStop`                                                                                             | vertical/horizontal multi-stop rectangle fills                                              |
-| `ShaderEffect`                                                                                                         | WGSL fragment shaders with `u.time` and `u.resolution` uniforms                             |
-| `State`, `PropertyChanges`, `Transition`, `Behavior`                                                                   | named states, animated state transitions and per-property behavior animations               |
-| `QtObject`, `Loader`, `Connections`                                                                                    | registered types; only `QtObject` is behavioral today                                       |
+| Type                                                                                                                   | Support                                                                                           |
+| ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `Item`, `FocusScope`                                                                                                   | geometry, visibility, opacity, z-order, clipping, anchors, `rotation`, `scale`, `transform`       |
+| `Rectangle`                                                                                                            | color, radius, border color/width, linear gradients                                               |
+| `Text`                                                                                                                 | shaping, wrapping, alignment, font size/family/bold/italic, color, transforms                     |
+| `Image`                                                                                                                | PNG/JPEG decoding, aspect fit/crop                                                                |
+| `MouseArea`                                                                                                            | press/release/click, hover, containsMouse, pressed (transform-aware)                              |
+| `Row`, `Column`, `Grid`                                                                                                | spacing, implicit sizing and child placement                                                      |
+| `Repeater`                                                                                                             | number, array, QML `ListModel`, and Rust models                                                   |
+| `ListView`                                                                                                             | vertical delegates, spacing, contentY, clipping, wheel scrolling                                  |
+| `TextInput`, `TextEdit`                                                                                                | text, placeholder, focus, typing, shaped caret measurement, mouse/keyboard selection              |
+| `Timer`                                                                                                                | interval, repeat, running, `onTriggered`                                                          |
+| `Window` / `ApplicationWindow`                                                                                         | native window, title, size, background color                                                      |
+| `Component`                                                                                                            | inline delegate and reusable object templates                                                     |
+| `Image`                                                                                                                | images loaded relative to the QML component                                                       |
+| `NumberAnimation`, `PropertyAnimation`, `ColorAnimation`, `SequentialAnimation`, `ParallelAnimation`, `FrameAnimation` | property animation with easing, delays, loops and measured-FPS helper                             |
+| `Rotation`, `Scale`, `Translate`                                                                                       | item transforms, singular or in a `transform` list                                                |
+| `Gradient`, `GradientStop`                                                                                             | vertical/horizontal multi-stop rectangle fills                                                    |
+| `ShaderEffect`                                                                                                         | WGSL fragment shaders with `u.time` and `u.resolution` uniforms (not yet supported in web builds) |
+| `State`, `PropertyChanges`, `StateChangeScript`, `Transition`, `Behavior`                                              | named states with `when`/`extend`/scripts, animated transitions and behaviors                     |
+| `QtObject`, `Loader`, `Connections`                                                                                    | registered types; only `QtObject` is behavioral today                                             |
 
 ### Animations
 
@@ -471,8 +471,7 @@ This is a significant subset of QML, but **not** a full drop-in replacement
 for Qt. Full QtQuick compatibility is a very large surface area. In
 particular, the following are not yet implemented:
 
-- automatic `State.when` activation (use the `state` property to select states)
-- `AnchorChanges`, `ParentChange`, `StateChangeScript` and `State.extend`
+- `AnchorChanges` and `ParentChange`
 - re-applying `PropertyChanges` bindings when their dependencies change while
   the state is already active (they are evaluated when the state is entered)
 - `ShaderEffect` clipping (the clip rectangle is stored in the scene but not

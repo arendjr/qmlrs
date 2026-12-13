@@ -292,6 +292,103 @@ if (mode === "esm" || mode === "qt") {
   process.exit(0);
 }
 
+if (mode === "states") {
+  const windowNode = Qml.findById("window");
+  const whenStage = Qml.findById("whenStage");
+  const whenPill = Qml.findById("whenPill");
+  const extendStage = Qml.findById("extendStage");
+  const extendBox = Qml.findById("extendBox");
+  assert(windowNode, "window id was not registered");
+  assert(whenStage && whenPill, "State.when card was not registered");
+  assert(extendStage && extendBox, "State.extend card was not registered");
+  assert(whenStage.state === "", `initial when state was ${whenStage.state}`);
+  assert(whenPill.width === 80, `initial pill width was ${whenPill.width}`);
+  assert(windowNode.scriptRuns === 0, `scripts ran at startup: ${windowNode.scriptRuns}`);
+
+  windowNode.toggleWhen();
+  Qml.flush();
+  assert(whenStage.state === "whenActive", `when selected ${whenStage.state}`);
+  tick(320);
+  Qml.flush();
+  assert(whenPill.width === 180, `when pill width was ${whenPill.width}`);
+  assert(whenPill.y === 150, `when pill y was ${whenPill.y}`);
+
+  windowNode.toggleWhen();
+  Qml.flush();
+  tick(640);
+  Qml.flush();
+  assert(whenStage.state === "", `when reverted to ${whenStage.state}`);
+  assert(whenPill.width === 80 && whenPill.y === 18, "when state did not restore");
+
+  windowNode.setExtendState("derived");
+  Qml.flush();
+  tick(960);
+  Qml.flush();
+  assert(extendStage.state === "derived", `extend state was ${extendStage.state}`);
+  assert(extendBox.width === 160, `derived state did not inherit width: ${extendBox.width}`);
+  assert(extendBox.height === 120, `derived state height was ${extendBox.height}`);
+
+  windowNode.runScript("baseScript");
+  Qml.flush();
+  assert(windowNode.scriptRuns === 1, `base script runs was ${windowNode.scriptRuns}`);
+  assert(
+    windowNode.scriptLog === "Base state entered",
+    `base script log was ${windowNode.scriptLog}`,
+  );
+
+  windowNode.runScript("extendedScript");
+  Qml.flush();
+  assert(windowNode.scriptRuns === 12, `extended script runs was ${windowNode.scriptRuns}`);
+  assert(
+    windowNode.scriptLog === "Extended script chain",
+    `extended script log was ${windowNode.scriptLog}`,
+  );
+
+  windowNode.resetScripts();
+  Qml.flush();
+  assert(windowNode.scriptRuns === 0, `reset scripts left ${windowNode.scriptRuns} runs`);
+  console.log(JSON.stringify({ pill: whenPill.width, box: extendBox.height, runs: 12 }));
+  process.exit(0);
+}
+
+if (mode === "stateops") {
+  const root = Qml.findById("root");
+  const box = Qml.findById("box");
+  assert(root, "root id was not registered");
+  assert(box, "box id was not registered");
+  assert(root.state === "", `initial state was ${root.state}`);
+  assert(box.width === 10, `initial width was ${box.width}`);
+  assert(root.runs === 0, `StateChangeScript ran during initialization: ${root.runs}`);
+
+  root.flag = true;
+  Qml.flush();
+  assert(root.state === "first", `when selected ${root.state}`);
+  assert(box.width === 100, `first matching state width was ${box.width}`);
+
+  root.flag = false;
+  Qml.flush();
+  assert(root.state === "", `when did not revert to the default state: ${root.state}`);
+  assert(box.width === 10, `default width was ${box.width}`);
+
+  root.state = "child";
+  Qml.flush();
+  assert(box.width === 100, `extend did not inherit width: ${box.width}`);
+  assert(box.height === 50, `extended state height was ${box.height}`);
+  root.state = "";
+  Qml.flush();
+  assert(box.width === 10 && box.height === 10, "extended state did not restore");
+
+  root.state = "one";
+  Qml.flush();
+  assert(root.runs === 1, `StateChangeScript runs was ${root.runs}`);
+  root.state = "two";
+  Qml.flush();
+  assert(root.runs === 12, `extended StateChangeScript runs was ${root.runs}`);
+  assert(root.log === "two", `source StateChangeScript log was ${root.log}`);
+  console.log(JSON.stringify({ state: root.state, runs: root.runs, log: root.log }));
+  process.exit(0);
+}
+
 if (mode === "models") {
   const root = Qml.findById("root");
   const box = Qml.findById("box");

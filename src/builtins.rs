@@ -45,6 +45,7 @@ pub(crate) fn is_builtin(type_name: &str) -> bool {
             | "Translate"
             | "ShaderEffect"
             | "State"
+            | "StateChangeScript"
             | "PropertyChanges"
             | "Transition"
             | "Behavior"
@@ -139,6 +140,11 @@ pub(crate) fn default_properties(type_name: &str) -> IndexMap<String, PropertySl
             props.insert("name".into(), string(""));
             props.insert("when".into(), undefined());
             props.insert("extend".into(), string(""));
+        }
+        "StateChangeScript" => {
+            props.insert("name".into(), string(""));
+            props.insert("script".into(), undefined());
+            props.insert("source".into(), undefined());
         }
         "PropertyChanges" => {
             props.insert("target".into(), undefined());

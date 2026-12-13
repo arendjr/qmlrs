@@ -427,6 +427,104 @@ fn states_example_animates_states_and_behaviors() {
 }
 
 #[test]
+fn states_example_covers_when_extend_and_change_scripts() {
+    use std::time::Duration;
+
+    let mut engine = engine();
+    let root = engine
+        .load_file("examples/states/Main.qml")
+        .expect("states sample loads");
+    let when_stage = find_by_id(&root, "whenStage").expect("when stage exists");
+    let when_pill = find_by_id(&root, "whenPill").expect("when pill exists");
+    let extend_stage = find_by_id(&root, "extendStage").expect("extend stage exists");
+    let extend_box = find_by_id(&root, "extendBox").expect("extend box exists");
+
+    assert_eq!(
+        engine.get_property(&when_stage, "state"),
+        Value::String(String::new())
+    );
+    assert_eq!(
+        engine.get_property(&when_pill, "width"),
+        Value::Number(80.0)
+    );
+    assert_eq!(engine.get_property(&root, "scriptRuns"), Value::Number(0.0));
+
+    engine.invoke(&root, "toggleWhen", &[]).unwrap();
+    engine.advance(Duration::from_millis(320)).unwrap();
+    assert_eq!(
+        engine.get_property(&when_stage, "state"),
+        Value::String("whenActive".into())
+    );
+    assert_eq!(
+        engine.get_property(&when_pill, "width"),
+        Value::Number(180.0)
+    );
+    assert_eq!(engine.get_property(&when_pill, "y"), Value::Number(150.0));
+
+    engine.invoke(&root, "toggleWhen", &[]).unwrap();
+    engine.advance(Duration::from_millis(320)).unwrap();
+    assert_eq!(
+        engine.get_property(&when_stage, "state"),
+        Value::String(String::new())
+    );
+    assert_eq!(
+        engine.get_property(&when_pill, "width"),
+        Value::Number(80.0)
+    );
+    assert_eq!(engine.get_property(&when_pill, "y"), Value::Number(18.0));
+
+    engine
+        .invoke(&root, "setExtendState", &[Value::String("derived".into())])
+        .unwrap();
+    engine.advance(Duration::from_millis(320)).unwrap();
+    assert_eq!(
+        engine.get_property(&extend_stage, "state"),
+        Value::String("derived".into())
+    );
+    assert_eq!(
+        engine.get_property(&extend_box, "width"),
+        Value::Number(160.0)
+    );
+    assert_eq!(
+        engine.get_property(&extend_box, "height"),
+        Value::Number(120.0)
+    );
+    assert_eq!(
+        engine.get_property(&extend_box, "color"),
+        Value::Color(qmlrs::Color::from_rgba8(0xd5, 0x8c, 0xff, 255))
+    );
+
+    engine
+        .invoke(&root, "runScript", &[Value::String("baseScript".into())])
+        .unwrap();
+    assert_eq!(engine.get_property(&root, "scriptRuns"), Value::Number(1.0));
+    assert_eq!(
+        engine.get_property(&root, "scriptLog"),
+        Value::String("Base state entered".into())
+    );
+
+    engine
+        .invoke(
+            &root,
+            "runScript",
+            &[Value::String("extendedScript".into())],
+        )
+        .unwrap();
+    assert_eq!(
+        engine.get_property(&root, "scriptRuns"),
+        Value::Number(12.0)
+    );
+    assert_eq!(
+        engine.get_property(&root, "scriptLog"),
+        Value::String("Extended script chain".into())
+    );
+
+    engine.invoke(&root, "resetScripts", &[]).unwrap();
+    assert_eq!(engine.get_property(&root, "scriptRuns"), Value::Number(0.0));
+    assert!(engine.scene().items.len() > 20);
+}
+
+#[test]
 fn gallery_example_loads_image_and_repeater_grid() {
     let mut engine = engine();
     engine

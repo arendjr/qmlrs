@@ -4,10 +4,32 @@ import QtQuick.Window 2.15
 Window {
     id: window
     width: 960
-    height: 640
+    height: 1120
     visible: true
     title: "qmlrs — States, Transitions & Behavior"
     color: "#080d1a"
+
+    property bool whenEnabled: false
+    property int scriptRuns: 0
+    property string scriptLog: "No scripts run yet"
+
+    function toggleWhen() {
+        window.whenEnabled = !window.whenEnabled;
+    }
+
+    function setExtendState(name) {
+        extendStage.state = name;
+    }
+
+    function runScript(name) {
+        scriptCard.state = name;
+    }
+
+    function resetScripts() {
+        scriptCard.state = "";
+        window.scriptRuns = 0;
+        window.scriptLog = "No scripts run yet";
+    }
 
     FpsCounter {
         anchors.top: parent.top
@@ -389,11 +411,480 @@ Window {
     }
 
     Text {
+        x: 68
+        y: 558
+        text: "State.when · State.extend · StateChangeScript"
+        color: "#d8e1ff"
+        font.pixelSize: 20
+        font.bold: true
+    }
+
+    // ---------------------------------------------------------------------
+    // State.when
+    // ---------------------------------------------------------------------
+    Rectangle {
+        x: 68
+        y: 600
+        width: 260
+        height: 420
+        radius: 22
+        color: "#101831"
+        border.width: 1
+        border.color: "#26335c"
+
+        Text {
+            x: 22
+            y: 18
+            text: "State.when"
+            color: "#d8e1ff"
+            font.pixelSize: 17
+            font.bold: true
+        }
+
+        Rectangle {
+            id: whenStage
+            x: 22
+            y: 56
+            width: 216
+            height: 220
+            radius: 16
+            color: "#0c1428"
+            border.width: 1
+            border.color: "#223052"
+
+            states: [
+                State {
+                    name: "whenActive"
+                    when: window.whenEnabled
+                    PropertyChanges {
+                        target: whenPill
+                        y: 150
+                        width: 180
+                        color: "#3ddc97"
+                    }
+                }
+            ]
+
+            transitions: [
+                Transition {
+                    from: "*"
+                    to: "*"
+                    NumberAnimation {
+                        property: "y"
+                        duration: 280
+                        easing: Easing.OutCubic
+                    }
+                    NumberAnimation {
+                        property: "width"
+                        duration: 280
+                        easing: Easing.OutCubic
+                    }
+                    ColorAnimation {
+                        property: "color"
+                        duration: 280
+                    }
+                }
+            ]
+
+            Rectangle {
+                id: whenPill
+                x: 18
+                y: 18
+                width: 80
+                height: 44
+                radius: 12
+                color: "#79a8ff"
+
+                Text {
+                    anchors.centerIn: parent
+                    text: whenStage.state === "" ? "default" : "when"
+                    color: "#07101e"
+                    font.pixelSize: 14
+                    font.bold: true
+                }
+            }
+        }
+
+        Text {
+            x: 22
+            y: 292
+            width: 216
+            text: "state: " + (whenStage.state === "" ? "\"\"" : whenStage.state)
+            color: "#8090b8"
+            font.pixelSize: 13
+        }
+
+        Rectangle {
+            x: 22
+            y: 318
+            width: 216
+            height: 44
+            radius: 22
+            color: "#31406c"
+            border.width: 1
+            border.color: "#9fc0ff"
+
+            Text {
+                anchors.centerIn: parent
+                text: window.whenEnabled ? "Disable condition" : "Enable condition"
+                color: "#f4f7ff"
+                font.pixelSize: 14
+                font.bold: true
+            }
+            MouseArea {
+                anchors.fill: parent
+                onClicked: window.toggleWhen()
+            }
+        }
+
+        Text {
+            x: 22
+            y: 370
+            width: 216
+            height: 44
+            text: "The first state whose when condition is true wins; false returns to the default state."
+            color: "#60719b"
+            font.pixelSize: 12
+            wrapMode: Text.WordWrap
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // State.extend
+    // ---------------------------------------------------------------------
+    Rectangle {
+        x: 350
+        y: 600
+        width: 260
+        height: 420
+        radius: 22
+        color: "#101831"
+        border.width: 1
+        border.color: "#26335c"
+
+        Text {
+            x: 22
+            y: 18
+            text: "State.extend"
+            color: "#d8e1ff"
+            font.pixelSize: 17
+            font.bold: true
+        }
+
+        Rectangle {
+            id: extendStage
+            x: 22
+            y: 56
+            width: 216
+            height: 220
+            radius: 16
+            color: "#0c1428"
+            border.width: 1
+            border.color: "#223052"
+
+            states: [
+                State {
+                    name: "base"
+                    PropertyChanges {
+                        target: extendBox
+                        width: 160
+                        color: "#ffcf70"
+                    }
+                },
+                State {
+                    name: "derived"
+                    extend: "base"
+                    PropertyChanges {
+                        target: extendBox
+                        height: 120
+                        color: "#d58cff"
+                    }
+                }
+            ]
+
+            transitions: [
+                Transition {
+                    from: "*"
+                    to: "*"
+                    NumberAnimation {
+                        property: "width"
+                        duration: 280
+                        easing: Easing.OutCubic
+                    }
+                    NumberAnimation {
+                        property: "height"
+                        duration: 280
+                        easing: Easing.OutCubic
+                    }
+                    ColorAnimation {
+                        property: "color"
+                        duration: 280
+                    }
+                }
+            ]
+
+            Rectangle {
+                id: extendBox
+                x: 18
+                y: 18
+                width: 80
+                height: 44
+                radius: 12
+                color: "#79a8ff"
+
+                Text {
+                    anchors.centerIn: parent
+                    text: extendStage.state === "" ? "default" : extendStage.state
+                    color: "#07101e"
+                    font.pixelSize: 13
+                    font.bold: true
+                }
+            }
+        }
+
+        Text {
+            x: 22
+            y: 292
+            width: 216
+            text: "state: " + (extendStage.state === "" ? "\"\"" : extendStage.state)
+            color: "#8090b8"
+            font.pixelSize: 13
+        }
+
+        Row {
+            x: 22
+            y: 318
+            spacing: 10
+
+            Rectangle {
+                width: 103
+                height: 44
+                radius: 22
+                color: "#17203c"
+                border.width: 1
+                border.color: "#2a3558"
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "Base"
+                    color: "#d8e1ff"
+                    font.pixelSize: 14
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: window.setExtendState("base")
+                }
+            }
+
+            Rectangle {
+                width: 103
+                height: 44
+                radius: 22
+                color: "#17203c"
+                border.width: 1
+                border.color: "#2a3558"
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "Derived"
+                    color: "#d8e1ff"
+                    font.pixelSize: 14
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: window.setExtendState("derived")
+                }
+            }
+        }
+
+        Text {
+            x: 22
+            y: 370
+            width: 216
+            height: 44
+            text: "The derived state inherits the base width; its height and color override the base changes."
+            color: "#60719b"
+            font.pixelSize: 12
+            wrapMode: Text.WordWrap
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // StateChangeScript
+    // ---------------------------------------------------------------------
+    Rectangle {
+        id: scriptCard
+        x: 632
+        y: 600
+        width: 260
+        height: 420
+        radius: 22
+        color: "#101831"
+        border.width: 1
+        border.color: "#26335c"
+
+        states: [
+            State {
+                name: "baseScript"
+                StateChangeScript {
+                    name: "baseScriptAction"
+                    script: {
+                        window.scriptRuns += 1;
+                        window.scriptLog = "Base state entered";
+                    }
+                }
+            },
+            State {
+                name: "extendedScript"
+                extend: "baseScript"
+                StateChangeScript {
+                    name: "extendedScriptAction"
+                    source: "window.scriptRuns += 10; window.scriptLog = 'Extended script chain'"
+                }
+            }
+        ]
+
+        Text {
+            x: 22
+            y: 18
+            text: "StateChangeScript"
+            color: "#d8e1ff"
+            font.pixelSize: 17
+            font.bold: true
+        }
+
+        Rectangle {
+            x: 22
+            y: 56
+            width: 216
+            height: 220
+            radius: 16
+            color: "#0c1428"
+            border.width: 1
+            border.color: "#223052"
+
+            Text {
+                x: 18
+                y: 18
+                text: "runs: " + window.scriptRuns
+                color: "#f4f7ff"
+                font.pixelSize: 18
+                font.bold: true
+            }
+            Text {
+                x: 18
+                y: 54
+                width: 180
+                height: 40
+                text: window.scriptLog
+                color: "#8090b8"
+                font.pixelSize: 13
+                wrapMode: Text.WordWrap
+            }
+            Rectangle {
+                x: 18
+                y: 112
+                height: 8
+                radius: 4
+                width: 24 + Math.min(168, window.scriptRuns * 12)
+                color: scriptCard.state === "" ? "#31406c" : "#3ddc97"
+            }
+            Text {
+                x: 18
+                y: 138
+                width: 180
+                height: 60
+                text: scriptCard.state === "" ? "Select a state to run its scripts." : "Active state: " + scriptCard.state
+                color: "#60719b"
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        Row {
+            x: 22
+            y: 318
+            spacing: 9
+
+            Rectangle {
+                width: 66
+                height: 44
+                radius: 22
+                color: "#17203c"
+                border.width: 1
+                border.color: "#2a3558"
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "Base"
+                    color: "#d8e1ff"
+                    font.pixelSize: 12
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: window.runScript("baseScript")
+                }
+            }
+
+            Rectangle {
+                width: 66
+                height: 44
+                radius: 22
+                color: "#17203c"
+                border.width: 1
+                border.color: "#2a3558"
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "Chain"
+                    color: "#d8e1ff"
+                    font.pixelSize: 12
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: window.runScript("extendedScript")
+                }
+            }
+
+            Rectangle {
+                width: 66
+                height: 44
+                radius: 22
+                color: "#17203c"
+                border.width: 1
+                border.color: "#2a3558"
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "Reset"
+                    color: "#d8e1ff"
+                    font.pixelSize: 12
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: window.resetScripts()
+                }
+            }
+        }
+
+        Text {
+            x: 22
+            y: 370
+            width: 216
+            height: 44
+            text: "Scripts run when the state is entered. Extended states run their base scripts first."
+            color: "#60719b"
+            font.pixelSize: 12
+            wrapMode: Text.WordWrap
+        }
+    }
+
+    Text {
         x: 48
-        y: 556
+        y: 1048
         width: 864
-        height: 52
-        text: "States drive PropertyChanges; Transition animations interpolate every changed property. Behavior intercepts direct and bound property writes, animating from the current value. Click the pill to change its color."
+        height: 40
+        text: "States drive PropertyChanges and also support State.when, State.extend and StateChangeScript. Transitions animate every changed property, while Behavior intercepts direct and bound property writes."
         color: "#60719b"
         font.pixelSize: 13
         wrapMode: Text.WordWrap
