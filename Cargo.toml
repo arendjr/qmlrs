@@ -12,6 +12,7 @@ categories = ["gui", "rendering"]
 
 [features]
 default = ["engine", "compiler", "renderer", "window"]
+native-dialogs = ["dep:ashpd", "dep:pollster"]
 engine = ["dep:boa_engine", "dep:boa_gc"]
 compiler = ["engine"]
 renderer = [
@@ -54,6 +55,11 @@ winit = { version = "0.30", optional = true, default-features = false, features 
     "wayland-csd-adwaita",
 ] }
 
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
+ashpd = { version = "0.11", optional = true, default-features = false, features = [
+    "async-std",
+] }
+
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = [
     "cargo_bench_support",
@@ -79,3 +85,12 @@ codegen-units = 1
 opt-level = "s"
 panic = "abort"
 strip = "symbols"
+
+[profile.dev]
+# The QML interpreter is unusably slow when Boa and the renderer are compiled
+# with opt-level 0.  Keep qmlrs debuggable while optimising the hot runtime
+# crates; this is the profile used by `qmlproject run` for native apps.
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

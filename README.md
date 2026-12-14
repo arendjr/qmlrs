@@ -56,27 +56,31 @@ fn main() -> Result<()> {
 
 ### QtQuick surface
 
-| Type                                                                                                                   | Support                                                                                           |
-| ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `Item`, `FocusScope`                                                                                                   | geometry, visibility, opacity, z-order, clipping, anchors, `rotation`, `scale`, `transform`       |
-| `Rectangle`                                                                                                            | color, radius, border color/width, linear gradients                                               |
-| `Text`                                                                                                                 | shaping, wrapping, alignment, font size/family/bold/italic, color, transforms                     |
-| `Image`                                                                                                                | PNG/JPEG decoding, aspect fit/crop                                                                |
-| `MouseArea`                                                                                                            | press/release/click, hover, containsMouse, pressed (transform-aware)                              |
-| `Row`, `Column`, `Grid`                                                                                                | spacing, implicit sizing and child placement                                                      |
-| `Repeater`                                                                                                             | number, array, QML `ListModel`, and Rust models                                                   |
-| `ListView`                                                                                                             | vertical delegates, spacing, contentY, clipping, wheel scrolling                                  |
-| `TextInput`, `TextEdit`                                                                                                | text, placeholder, focus, typing, shaped caret measurement, mouse/keyboard selection              |
-| `Timer`                                                                                                                | interval, repeat, running, `onTriggered`                                                          |
-| `Window` / `ApplicationWindow`                                                                                         | native window, title, size, background color                                                      |
-| `Component`                                                                                                            | inline delegate and reusable object templates                                                     |
-| `Image`                                                                                                                | images loaded relative to the QML component                                                       |
-| `NumberAnimation`, `PropertyAnimation`, `ColorAnimation`, `SequentialAnimation`, `ParallelAnimation`, `FrameAnimation` | property animation with easing, delays, loops and measured-FPS helper                             |
-| `Rotation`, `Scale`, `Translate`                                                                                       | item transforms, singular or in a `transform` list                                                |
-| `Gradient`, `GradientStop`                                                                                             | vertical/horizontal multi-stop rectangle fills                                                    |
-| `ShaderEffect`                                                                                                         | WGSL fragment shaders with `u.time` and `u.resolution` uniforms (not yet supported in web builds) |
-| `State`, `PropertyChanges`, `StateChangeScript`, `Transition`, `Behavior`                                              | named states with `when`/`extend`/scripts, animated transitions and behaviors                     |
-| `QtObject`, `Loader`, `Connections`                                                                                    | registered types; only `QtObject` is behavioral today                                             |
+| Type                                                                                                                   | Support                                                                                                              |
+| ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `Item`, `FocusScope`                                                                                                   | geometry, visibility, opacity, z-order, clipping, anchors, `rotation`, `scale`, `transform`                          |
+| `Rectangle`                                                                                                            | color, radius, border color/width, linear gradients                                                                  |
+| `Text`                                                                                                                 | shaping, wrapping, alignment, font size/family/bold/italic, color, rich-text color spans, transforms                 |
+| `Image`                                                                                                                | PNG/JPEG decoding, aspect fit/crop                                                                                   |
+| `MouseArea`                                                                                                            | press/release/click, hover, entered/exited, positionChanged, containsMouse, mouseX/mouseY, pressed (transform-aware) |
+| `Row`, `Column`, `Grid`                                                                                                | spacing, implicit sizing and child placement                                                                         |
+| `Repeater`                                                                                                             | number, array, QML `ListModel`, and Rust models                                                                      |
+| `ListView`                                                                                                             | vertical delegates, spacing, contentY, clipping, wheel scrolling                                                     |
+| `TreeView`                                                                                                             | vertical tree rows over a flat depth-first model, `indentation`, spacing, clipping, wheel scrolling                  |
+| `Flickable`                                                                                                            | `contentX`/`contentY` with clamping, implicit or explicit content extent, drag and wheel scrolling, clipping         |
+| `TextInput`, `TextEdit`                                                                                                | text, placeholder, focus, typing, shaped caret measurement, mouse/keyboard selection, viewport-limited shaping       |
+| `FileDialog`                                                                                                           | XDG portal dialog when available, embedded modal browser fallback, `OpenFile`/`SaveFile`                             |
+| `Timer`                                                                                                                | interval, repeat, running, `triggeredOnStart`, `start()` / `stop()` / `restart()`                                    |
+| `Shortcut`                                                                                                             | `sequence`/`sequences` (Ctrl/Alt/Shift/F-keys), `enabled`, `autoRepeat`, `activated`/`activatedAmbiguously`          |
+| `Window` / `ApplicationWindow`                                                                                         | native window, title, size, background color                                                                         |
+| `Component`                                                                                                            | inline delegate and reusable object templates                                                                        |
+| `Image`                                                                                                                | images loaded relative to the QML component                                                                          |
+| `NumberAnimation`, `PropertyAnimation`, `ColorAnimation`, `SequentialAnimation`, `ParallelAnimation`, `FrameAnimation` | property animation with easing, delays, loops and measured-FPS helper                                                |
+| `Rotation`, `Scale`, `Translate`                                                                                       | item transforms, singular or in a `transform` list                                                                   |
+| `Gradient`, `GradientStop`                                                                                             | vertical/horizontal multi-stop rectangle fills                                                                       |
+| `ShaderEffect`                                                                                                         | WGSL fragment shaders with `u.time` and `u.resolution` uniforms (not yet supported in web builds)                    |
+| `State`, `PropertyChanges`, `StateChangeScript`, `Transition`, `Behavior`                                              | named states with `when`/`extend`/scripts, animated transitions and behaviors                                        |
+| `QtObject`, `Loader`, `Connections`                                                                                    | registered types; only `QtObject` is behavioral today                                                                |
 
 ### Animations
 
@@ -164,7 +168,8 @@ Rectangle {
 ```
 
 Scene hit-testing applies the inverse transform, so rotated `MouseArea`s receive
-press, release, click, hover and `containsMouse` events in their local space.
+press, release, click, hover, `containsMouse` and `mouseX`/`mouseY` events in
+their local space.
 
 `Rectangle` fills may use a `Gradient` with `GradientStop` children; set
 `orientation: Gradient.Horizontal` for horizontal gradients. Stops can be
@@ -285,6 +290,13 @@ engine.load_str(r#"
 Mutations made through QML automatically invalidate bindings. Mutations made
 directly from Rust should be followed by `engine.notify_external_changed()`.
 
+Host method calls are conservative by default: every binding that reads the
+object is invalidated, because the host may have changed any property. Objects
+with frequently called methods can implement `take_changed_properties` and
+return the property names mutated by the last `invoke` call; the engine then
+invalidates only bindings that read those properties. This is used by qmlrs
+Studio to keep hover and selection interactions inside the 120 fps budget.
+
 ### JavaScript modules
 
 QML documents can import JavaScript files:
@@ -341,7 +353,8 @@ declares the entry point, import paths and an optional Rust backend:
 name = "todo"
 entry = "Main.qml"
 title = "qmlrs — Todo"
-backend = "backend.rs"   # optional shared Rust source
+backend = "backend.rs"       # optional shared Rust source
+components = "components.rs" # optional application QML types in Rust
 
 [imports]
 paths = ["../common"]    # extra QML component search paths
@@ -353,7 +366,52 @@ js-imports = "esm"       # or "qt"
 ```
 
 This setup allows a QML project to be compiled into a native application as
-well as built into a web application.
+well as built into a web application. Projects that use `FileDialog` in their
+QML automatically enable the `native-dialogs` feature, which links the XDG
+Desktop Portal client on Linux; projects without `FileDialog` do not pay for
+that dependency.
+
+Generated native hosts use an optimized development profile (`opt-level = 2`)
+so `qmlproject run` is interactive without paying the release LTO build cost.
+The first build after changing the profile is slower; subsequent runs are
+cached. Pass `--release` when the smallest possible binary is preferred.
+
+### Custom Rust QML components
+
+`components.rs` registers application-defined QML types. A component is an
+ordinary item-like object whose declarative subtree is built by Rust:
+
+```rust
+use qmlrs::{ComponentHost, CustomComponent, CustomNode};
+
+pub fn install<H: ComponentHost>(host: &mut H) {
+    host.register_component(
+        CustomComponent::new("Badge")
+            .property("count", 0)
+            .property("label", "Count")
+            .build(|ctx| {
+                Ok(CustomNode::new("Rectangle")
+                    .property("width", ctx.width())
+                    .property("height", ctx.height())
+                    .property("color", "#1f6feb")
+                    .child(
+                        CustomNode::new("Text")
+                            .property("x", 8)
+                            .property("y", 8)
+                            .property("color", "#ffffff")
+                            .property("text", format!("{}={}", ctx.string("label"), ctx.number("count"))),
+                    ))
+            }),
+    );
+}
+```
+
+The same Rust source is compiled into the native host and the wasm host, so
+the web build can materialise the same tree with DOM elements. Generated trees
+may only contain built-in QML types and literal values; native-only drawing
+(such as custom WGSL) is not shareable with the web runtime. The tree is
+rebuilt whenever one of the component's properties changes. See
+[`docs/CUSTOM_COMPONENTS.md`](docs/CUSTOM_COMPONENTS.md) for the API rules.
 
 When compiling for the web target, the compiler parses every QML file at build
 time, resolves file-based components, and emits static files. The web runtime
@@ -366,6 +424,45 @@ JavaScript and CSS files. Literal `Image.source` paths are copied into the
 bundle at build time, preserving their project-relative locations.
 
 Run `cargo run -- --help` for all options.
+
+## Applications
+
+The first-party applications live under `apps/` and are built with the same
+`qml-project.toml` toolchain as any other project.
+
+### qmlrs Studio (`apps/editor`)
+
+`qmlrs Studio` is a Qt Design Studio–style QML editor and live previewer built
+entirely in QML on top of qmlrs. It includes:
+
+- a Design/Code surface switch with the live preview as the centre view
+- click-to-select components in the rendered preview, with selection outlines
+- a property editor for geometry, colours, text, fonts and other common Qt properties; edits are written back to the QML source
+- component-library tiles that insert into the selected container in Design view (or at the cursor in Code view)
+- a project file browser and a collapsible, preview-tile component library
+- a line-numbered code editor with QML/JavaScript syntax highlighting, implemented as an application custom component (`apps/editor/components.rs`)
+- new/open/save/save-as flows using the runtime-provided `FileDialog`; native builds use the XDG Desktop Portal when present and fall back to the embedded QML dialog
+- light and dark themes that flow through every component palette
+- a responsive anchored layout that follows the window size
+- live preview through `HeadlessRenderer` on a dedicated worker thread, rendered at 2× for crisp HiDPI previews
+- an optional FPS counter and a debounced preview while typing
+
+Run it with:
+
+```sh
+cargo run -- run apps/editor
+```
+
+Its shared `backend.rs` also compiles into a wasm bundle for the web target:
+
+```sh
+cargo run -- web apps/editor --output target/editor-web
+```
+
+Live preview rendering is native-only; the web build reports that preview is
+unavailable and uses a virtual file-system root for `FileDialog`, while the
+editor UI and code editing keep working. See
+[`apps/editor/README.md`](apps/editor/README.md) for details.
 
 ## Examples
 
@@ -405,7 +502,10 @@ The Rust layers are:
 - `parser.rs`: QML declaration parser; JavaScript bodies are preserved as
   source for Boa.
 - `engine.rs`: object construction, binding evaluation, signals, repeaters,
-  timers, input and the public hosting API.
+  timers, input, application components and the public hosting API.
+- `components.rs`: the `CustomComponent`/`CustomNode` API used by
+  `components.rs` project sources on native and wasm hosts.
+- `richtext.rs`: the small rich-text subset used by `Text` colour spans.
 - `js.rs`: bidirectional QML/JavaScript object bridge, dependency recording
   and ES/Qt-style JavaScript module loading.
 - `scene.rs`: layout, anchors, text measurement and scene generation.
@@ -414,7 +514,8 @@ The Rust layers are:
 - `project.rs`: `qml-project.toml` loading plus native/wasm host generation.
 - `web.rs`: build-time QML-to-web compiler and bundle emission.
 - `src/web/runtime.js`: the shared browser runtime used by generated bundles.
-- `crates/qmlrs-wasm`: generic JSON bridge used by generated wasm backends.
+- `crates/qmlrs-wasm`: generic JSON bridge used by generated wasm backends and
+  application components.
 
 ### Rendering and hosting
 
@@ -446,6 +547,7 @@ i7-1370P processor and integrated graphics:
 | Reactive full frame (counter + advance + GPU wait) | ~1–2 ms     |
 | Reactive p95 in the budget test                    | ~2.8 ms     |
 | Feature-example p95 range (release run)            | ~1.3–2.8 ms |
+| Editor typing p95 (1100×720, release)              | ~6.8–7.9 ms |
 | 120 fps budget                                     | 8.33 ms     |
 
 That leaves substantial headroom at p95; the exact numbers vary with GPU,

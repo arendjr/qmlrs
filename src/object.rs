@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
@@ -11,10 +12,66 @@ use boa_engine::JsObject;
 
 use crate::component::Component;
 use crate::model::QmlListModel;
-use crate::parser::PropertyKind;
+use crate::parser::{Assignment, PropertyKind};
 use crate::value::Value;
 
 pub(crate) type ObjectRc = Rc<RefCell<ObjectData>>;
+
+/// Fast non-cryptographic hasher for QML property maps, whose keys are short
+/// identifiers looked up thousands of times while building scenes.
+#[derive(Default)]
+pub(crate) struct FastHasher {
+    hash: u64,
+}
+
+impl FastHasher {
+    const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+    #[inline]
+    fn add(&mut self, value: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ value).wrapping_mul(Self::SEED);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.add(word);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            self.add(word as u64);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u16::from_ne_bytes(bytes[..2].try_into().unwrap());
+            self.add(word as u64);
+            bytes = &bytes[2..];
+        }
+        if let Some(&byte) = bytes.first() {
+            self.add(byte as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+}
+
+pub(crate) type PropertyMap = IndexMap<String, PropertySlot, BuildHasherDefault<FastHasher>>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PropertySlot {
@@ -22,6 +79,7 @@ pub(crate) struct PropertySlot {
     pub kind: PropertyKind,
     pub readonly: bool,
     pub required: bool,
+    pub version: u64,
 }
 
 impl PropertySlot {
@@ -31,6 +89,7 @@ impl PropertySlot {
             kind,
             readonly: false,
             required: false,
+            version: 0,
         }
     }
 }
@@ -61,6 +120,13 @@ pub(crate) struct Handler {
     pub line: usize,
     pub parameters: Vec<String>,
     pub signal: String,
+    pub scope_node: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingAssignment {
+    pub assignment: Assignment,
+    pub scope_node: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -156,7 +222,9 @@ pub(crate) struct ObjectData {
     pub id: u64,
     pub qml_id: Option<String>,
     pub type_name: String,
-    pub properties: IndexMap<String, PropertySlot>,
+    /// Source line of the declaration that created this object (1-based).
+    pub source_line: usize,
+    pub properties: PropertyMap,
     pub bindings: HashMap<String, Binding>,
     pub handlers: HashMap<String, Vec<Handler>>,
     pub declared_signals: IndexMap<String, Vec<String>>,
@@ -168,9 +236,15 @@ pub(crate) struct ObjectData {
     pub qml_model: Option<Rc<RefCell<QmlListModel>>>,
     pub component_template: Option<Component>,
     pub default_property: Option<String>,
-    pub pending_assignments: Vec<crate::parser::Assignment>,
+    pub pending_assignments: Vec<PendingAssignment>,
     pub generated_children: Vec<QmlObject>,
     pub model_node: Option<QmlObject>,
+    /// Name of the registered application component that builds this object's
+    /// generated children, if any.
+    pub custom_component: Option<String>,
+    /// True when the declaration's QML type could not be resolved and the
+    /// engine created a visual placeholder instead of failing the load.
+    pub placeholder: bool,
 }
 
 impl ObjectData {
@@ -243,6 +317,20 @@ impl QmlObject {
         self.inner.borrow().id
     }
 
+    /// Line in the defining source file where this object was declared.
+    pub fn source_line(&self) -> usize {
+        self.inner.borrow().source_line
+    }
+
+    /// Source file that declared this object, if it was loaded from a file.
+    pub fn source_file(&self) -> Option<PathBuf> {
+        self.inner.borrow().component.source_file.clone()
+    }
+
+    pub fn has_property(&self, name: &str) -> bool {
+        self.inner.borrow().properties.contains_key(name)
+    }
+
     pub fn type_name(&self) -> String {
         self.inner.borrow().type_name.clone()
     }
@@ -311,6 +399,7 @@ impl QmlObject {
             self.inner.borrow().type_name.as_str(),
             "QtObject"
                 | "Timer"
+                | "Shortcut"
                 | "Component"
                 | "Connections"
                 | "Repeater"
@@ -358,6 +447,15 @@ pub trait QObject: 'static {
     fn invoke(&mut self, method: &str, _args: &[Value]) -> std::result::Result<Value, String> {
         Err(format!("unknown method '{method}'"))
     }
+
+    /// Property names mutated by the most recent [`QObject::invoke`] call.
+    ///
+    /// Returning `Some` lets the engine invalidate only the bindings that read
+    /// those properties.  The default (`None`) keeps the conservative behaviour
+    /// of invalidating every binding that reads this host object.
+    fn take_changed_properties(&mut self) -> Option<Vec<String>> {
+        None
+    }
 }
 
 /// Host used by shared backend modules to register context objects and models.
@@ -371,6 +469,38 @@ pub trait BackendHost {
         name: &str,
         model: Rc<RefCell<M>>,
     );
+}
+
+/// A non-owning reference to a [`ExternalObject`].
+///
+/// JavaScript closures created for a Rust object must not keep it alive: Boa's
+/// garbage collector is thread-local and may destroy closures during thread
+/// teardown, after other thread-local state (such as wgpu's) has already been
+/// destroyed.  Keeping the strong owner in the engine state and capturing
+/// weak handles in JS lets hosts release graphics resources deterministically
+/// when the engine is dropped.
+#[derive(Clone)]
+pub(crate) struct WeakExternalObject {
+    id: u64,
+    inner: Weak<RefCell<dyn QObject>>,
+}
+
+impl WeakExternalObject {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn upgrade(&self) -> Option<ExternalObject> {
+        self.inner
+            .upgrade()
+            .map(|inner| ExternalObject { id: self.id, inner })
+    }
+}
+
+impl fmt::Debug for WeakExternalObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WeakExternalObject({})", self.id)
+    }
 }
 
 /// A Rust object exposed through an engine context property.
@@ -387,6 +517,13 @@ impl fmt::Debug for ExternalObject {
 }
 
 impl ExternalObject {
+    pub(crate) fn downgrade(&self) -> WeakExternalObject {
+        WeakExternalObject {
+            id: self.id,
+            inner: Rc::downgrade(&self.inner),
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         // The borrow is temporary; the returned string is static.
         let name = self.inner.borrow().type_name();
@@ -403,6 +540,10 @@ impl ExternalObject {
 
     pub fn invoke(&self, method: &str, args: &[Value]) -> std::result::Result<Value, String> {
         self.inner.borrow_mut().invoke(method, args)
+    }
+
+    pub fn take_changed_properties(&self) -> Option<Vec<String>> {
+        self.inner.borrow_mut().take_changed_properties()
     }
 
     pub fn property_names(&self) -> Vec<String> {

@@ -55,6 +55,61 @@ fn resolves_file_based_qml_components() {
 }
 
 #[test]
+fn file_component_instances_see_enclosing_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("Badge.qml"),
+        r##"
+        Rectangle {
+            width: 160
+            height: 36
+            property string label: ""
+            Text {
+                text: window.prefix + label
+            }
+            Timer {
+                interval: 50
+                running: true
+                repeat: false
+                onTriggered: window.clicks += 1
+            }
+        }
+        "##,
+    )
+    .unwrap();
+    std::fs::write(
+        directory.path().join("main.qml"),
+        r##"
+        Item {
+            id: window
+            property string prefix: ">> "
+            property int clicks: 0
+            Badge { label: "alpha" }
+        }
+        "##,
+    )
+    .unwrap();
+
+    let mut engine = QmlEngine::new();
+    let root = engine.load_file(directory.path().join("main.qml")).unwrap();
+    let badge = root.children()[0].clone();
+    let label = badge.children()[0].clone();
+    assert_eq!(
+        engine.get_property(&label, "text"),
+        Value::String(">> alpha".into()),
+        "component binding could not resolve the enclosing id"
+    );
+
+    engine
+        .advance(std::time::Duration::from_millis(60))
+        .unwrap();
+    assert_eq!(
+        engine.get_property(&root, "clicks"),
+        Value::Number(1.0),
+        "component handler could not resolve the enclosing id"
+    );
+}
+#[test]
 fn supports_inline_component_delegates() {
     let mut engine = QmlEngine::new();
     let root = engine

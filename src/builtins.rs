@@ -1,6 +1,4 @@
-use indexmap::IndexMap;
-
-use crate::object::PropertySlot;
+use crate::object::{PropertyMap, PropertySlot};
 use crate::parser::PropertyKind;
 use crate::value::{Color, Value};
 
@@ -17,9 +15,12 @@ pub(crate) fn is_builtin(type_name: &str) -> bool {
             | "Grid"
             | "Repeater"
             | "ListView"
+            | "TreeView"
+            | "Flickable"
             | "TextInput"
             | "TextEdit"
             | "Timer"
+            | "Shortcut"
             | "Window"
             | "ApplicationWindow"
             | "QtObject"
@@ -83,8 +84,8 @@ pub(crate) fn accepts_module(module: &str) -> bool {
         || module == "QtQuick.Controls"
 }
 
-pub(crate) fn default_properties(type_name: &str) -> IndexMap<String, PropertySlot> {
-    let mut props = IndexMap::new();
+pub(crate) fn default_properties(type_name: &str) -> PropertyMap {
+    let mut props = PropertyMap::with_hasher(Default::default());
     match type_name {
         "ListModel" => {
             props.insert("count".into(), number(0.0));
@@ -112,6 +113,13 @@ pub(crate) fn default_properties(type_name: &str) -> IndexMap<String, PropertySl
         "Connections" => {
             props.insert("target".into(), undefined());
             props.insert("ignoreUnknownSignals".into(), boolean(false));
+        }
+        "Shortcut" => {
+            props.insert("sequence".into(), string(""));
+            props.insert("sequences".into(), list());
+            props.insert("enabled".into(), boolean(true));
+            props.insert("autoRepeat".into(), boolean(true));
+            props.insert("context".into(), number(2.0));
         }
         "Binding" => {
             props.insert("target".into(), undefined());
@@ -284,6 +292,8 @@ pub(crate) fn default_properties(type_name: &str) -> IndexMap<String, PropertySl
                 "MouseArea" => {
                     props.insert("pressed".into(), boolean(false));
                     props.insert("containsMouse".into(), boolean(false));
+                    props.insert("mouseX".into(), number(0.0));
+                    props.insert("mouseY".into(), number(0.0));
                     props.insert("hoverEnabled".into(), boolean(false));
                     props.insert("acceptedButtons".into(), number(1.0));
                     props.insert("cursorShape".into(), number(0.0));
@@ -309,7 +319,17 @@ pub(crate) fn default_properties(type_name: &str) -> IndexMap<String, PropertySl
                     props.insert("delegate".into(), undefined());
                     props.insert("count".into(), number(0.0));
                 }
-                "ListView" => {
+                "Flickable" => {
+                    props.insert("contentX".into(), number(0.0));
+                    props.insert("contentY".into(), number(0.0));
+                    props.insert("contentWidth".into(), number(0.0));
+                    props.insert("contentHeight".into(), number(0.0));
+                    props.insert("interactive".into(), boolean(true));
+                    props.insert("flickableDirection".into(), number(0.0));
+                    props.insert("boundsBehavior".into(), number(0.0));
+                    props.insert("clip".into(), boolean(true));
+                }
+                "ListView" | "TreeView" => {
                     props.insert("model".into(), undefined());
                     props.insert("delegate".into(), undefined());
                     props.insert("spacing".into(), number(0.0));
@@ -320,6 +340,9 @@ pub(crate) fn default_properties(type_name: &str) -> IndexMap<String, PropertySl
                     props.insert("currentIndex".into(), number(-1.0));
                     props.insert("count".into(), number(0.0));
                     props.insert("orientation".into(), number(0.0));
+                    if type_name == "TreeView" {
+                        props.insert("indentation".into(), number(20.0));
+                    }
                     props.insert("cacheBuffer".into(), number(0.0));
                     props.insert("clip".into(), boolean(true));
                 }
@@ -331,7 +354,7 @@ pub(crate) fn default_properties(type_name: &str) -> IndexMap<String, PropertySl
     props
 }
 
-fn add_animation_defaults(props: &mut IndexMap<String, PropertySlot>) {
+fn add_animation_defaults(props: &mut PropertyMap) {
     props.insert("running".into(), boolean(false));
     props.insert("paused".into(), boolean(false));
     props.insert("loops".into(), number(1.0));
@@ -345,7 +368,7 @@ fn add_animation_defaults(props: &mut IndexMap<String, PropertySlot>) {
     props.insert("easing".into(), number(0.0));
 }
 
-fn add_item_defaults(props: &mut IndexMap<String, PropertySlot>) {
+fn add_item_defaults(props: &mut PropertyMap) {
     props.insert("x".into(), number(0.0));
     props.insert("y".into(), number(0.0));
     props.insert("width".into(), number(0.0));
@@ -382,6 +405,26 @@ fn add_item_defaults(props: &mut IndexMap<String, PropertySlot>) {
     props.insert("anchors.topMargin".into(), number(0.0));
     props.insert("anchors.bottomMargin".into(), number(0.0));
     props.insert("anchors.margins".into(), number(0.0));
+}
+
+/// Default properties shared by every visual item.  Application-defined QML
+/// components are item-like containers, so they use this as their base.
+pub(crate) fn item_default_properties() -> PropertyMap {
+    let mut props = PropertyMap::with_hasher(Default::default());
+    add_item_defaults(&mut props);
+    props
+}
+
+/// Property kind inferred from a literal default value.
+pub(crate) fn kind_for_value(value: &Value) -> PropertyKind {
+    match value {
+        Value::Bool(_) => PropertyKind::Bool,
+        Value::Number(_) => PropertyKind::Real,
+        Value::String(_) => PropertyKind::String,
+        Value::Color(_) => PropertyKind::Color,
+        Value::List(_) => PropertyKind::List,
+        _ => PropertyKind::Var,
+    }
 }
 
 pub(crate) fn default_value(kind: PropertyKind) -> Value {

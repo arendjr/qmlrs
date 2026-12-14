@@ -1,8 +1,9 @@
 //! Project manifests plus native and wasm host generation.
 //!
 //! A project directory contains `qml-project.toml`, its QML files, and
-//! optionally a shared Rust backend source.  The same backend is used by the
-//! generated native host and by the generated wasm bridge.
+//! optionally shared Rust sources for a backend (`backend.rs`) and
+//! application-defined QML components (`components.rs`).  The same sources are
+//! used by the generated native host and by the generated wasm bridge.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ pub struct QmlProject {
     pub minify: bool,
     pub import_mode: WebImportMode,
     pub backend: Option<PathBuf>,
+    pub components: Option<PathBuf>,
     pub import_paths: Vec<PathBuf>,
 }
 
@@ -53,6 +55,10 @@ pub fn load_project(project_dir: &Path) -> Result<QmlProject> {
         .ok_or_else(|| Error::runtime("qml-project.toml is missing project.entry"))?;
     let backend = project
         .get("backend")
+        .and_then(toml::Value::as_str)
+        .map(PathBuf::from);
+    let components = project
+        .get("components")
         .and_then(toml::Value::as_str)
         .map(PathBuf::from);
     let title = project
@@ -110,6 +116,7 @@ pub fn load_project(project_dir: &Path) -> Result<QmlProject> {
         minify,
         import_mode,
         backend,
+        components,
         import_paths,
     };
     if project.entry.is_absolute() {
@@ -133,9 +140,17 @@ pub fn build_web(
     options.import_mode = manifest.import_mode;
     options.title = manifest.title.clone();
     options.import_paths = manifest.import_paths.clone();
-    if let Some(backend) = &manifest.backend {
-        let backend = project_dir.join(backend);
-        let wasm_crate = generate_wasm_crate(&manifest, &backend)?;
+    options.custom_components = manifest.components.is_some();
+    if manifest.backend.is_some() || manifest.components.is_some() {
+        let backend = manifest
+            .backend
+            .as_ref()
+            .map(|backend| project_dir.join(backend));
+        let components = manifest
+            .components
+            .as_ref()
+            .map(|components| project_dir.join(components));
+        let wasm_crate = generate_wasm_crate(&manifest, backend.as_deref(), components.as_deref())?;
         options.wasm_crate = Some(wasm_crate);
     }
     build_web_project(&options)
@@ -155,8 +170,19 @@ pub fn generate_native_host(project_dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(&src).map_err(|error| Error::io(&src, error))?;
 
     let package = format!("qmlrs-project-{}", sanitize(&manifest.name));
+    let mut features = vec!["engine", "renderer", "window"];
+    if uses_type(&project_dir, &manifest, "FileDialog") {
+        // Only projects that actually use FileDialog pay for the XDG portal
+        // client (and its D-Bus dependencies).
+        features.push("native-dialogs");
+    }
+    let features = features
+        .into_iter()
+        .map(|feature| format!("\"{feature}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     let cargo = format!(
-        "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dependencies]\nqmlrs = {{ path = \"{}\", default-features = false, features = [\"engine\", \"renderer\", \"window\"] }}\n\n[profile.release]\nlto = \"fat\"\ncodegen-units = 1\nopt-level = \"s\"\npanic = \"abort\"\nstrip = \"symbols\"\n",
+        "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dependencies]\nqmlrs = {{ path = \"{}\", default-features = false, features = [{features}] }}\n\n[profile.release]\nlto = \"fat\"\ncodegen-units = 1\nopt-level = \"s\"\npanic = \"abort\"\nstrip = \"symbols\"\n\n[profile.dev]\nopt-level = 2\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n",
         toml_path(root)
     );
     fs::write(generated.join("Cargo.toml"), cargo)
@@ -170,6 +196,12 @@ pub fn generate_native_host(project_dir: &Path) -> Result<PathBuf> {
             rust_path(&project_dir.join(backend))
         ));
     }
+    if let Some(components) = &manifest.components {
+        source.push_str(&format!(
+            "#[path = \"{}\"]\nmod components;\n\n",
+            rust_path(&project_dir.join(components))
+        ));
+    }
     source.push_str("fn main() -> Result<()> {\n    let mut engine = QmlEngine::new();\n");
     for path in &manifest.import_paths {
         source.push_str(&format!(
@@ -179,6 +211,9 @@ pub fn generate_native_host(project_dir: &Path) -> Result<PathBuf> {
     }
     if manifest.backend.is_some() {
         source.push_str("    backend::install(&mut engine);\n");
+    }
+    if manifest.components.is_some() {
+        source.push_str("    components::install(&mut engine);\n");
     }
     source.push_str(&format!(
         "    engine.load_file(\"{}\")?;\n    engine.run()\n}}\n",
@@ -209,7 +244,11 @@ pub fn build_native(project_dir: &Path, release: bool, run: bool) -> Result<()> 
     Ok(())
 }
 
-fn generate_wasm_crate(manifest: &QmlProject, backend: &Path) -> Result<PathBuf> {
+fn generate_wasm_crate(
+    manifest: &QmlProject,
+    backend: Option<&Path>,
+    components: Option<&Path>,
+) -> Result<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let generated = root
         .join("target")
@@ -226,13 +265,76 @@ fn generate_wasm_crate(manifest: &QmlProject, backend: &Path) -> Result<PathBuf>
     );
     fs::write(generated.join("Cargo.toml"), cargo)
         .map_err(|error| Error::io(generated.join("Cargo.toml"), error))?;
-    let lib = format!(
-        "#[path = \"{}\"]\nmod backend;\n\nqmlrs_wasm::export_backend!(backend::install);\n",
-        rust_path(backend)
-    );
+    let mut lib = String::new();
+    if let Some(backend) = backend {
+        lib.push_str(&format!(
+            "#[path = \"{}\"]\nmod backend;\n",
+            rust_path(backend)
+        ));
+    }
+    if let Some(components) = components {
+        lib.push_str(&format!(
+            "#[path = \"{}\"]\nmod components;\n",
+            rust_path(components)
+        ));
+    }
+    lib.push('\n');
+    match (backend.is_some(), components.is_some()) {
+        (true, true) => {
+            lib.push_str("qmlrs_wasm::export_host!(backend::install, components::install);\n")
+        }
+        (true, false) => lib.push_str("qmlrs_wasm::export_backend!(backend::install);\n"),
+        (false, true) => lib.push_str("qmlrs_wasm::export_components!(components::install);\n"),
+        (false, false) => {
+            return Err(Error::runtime(
+                "wasm host generation requires a backend or components source",
+            ))
+        }
+    }
     let lib_path = src.join("lib.rs");
     fs::write(&lib_path, lib).map_err(|error| Error::io(&lib_path, error))?;
     Ok(generated)
+}
+
+fn uses_type(project_dir: &Path, manifest: &QmlProject, type_name: &str) -> bool {
+    let mut roots = vec![project_dir.to_path_buf()];
+    for path in &manifest.import_paths {
+        roots.push(project_dir.join(path));
+    }
+    roots
+        .into_iter()
+        .any(|root| directory_uses_type(&root, type_name, 0))
+}
+
+fn directory_uses_type(directory: &Path, type_name: &str, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if matches!(name, "target" | ".git" | "dist" | "node_modules") {
+                continue;
+            }
+            if directory_uses_type(&path, type_name, depth + 1) {
+                return true;
+            }
+        } else if path.extension().and_then(|extension| extension.to_str()) == Some("qml") {
+            if let Ok(source) = fs::read_to_string(&path) {
+                if source.contains(type_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn sanitize(name: &str) -> String {

@@ -1,0 +1,5 @@
+[project]
+name = "custom-components"
+entry = "Main.qml"
+title = "qmlrs custom components"
+components = "components.rs"

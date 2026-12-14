@@ -1010,12 +1010,15 @@ impl<'a> Parser<'a> {
                     }
                 }
                 ScanState::LineComment => {
+                    if c == '\n' && stack.is_empty() {
+                        // Leave the newline for `consume_line_terminator`; the
+                        // member parser treats it as the end of the binding even
+                        // though the line ended with a comment.
+                        break;
+                    }
                     self.bump();
                     if c == '\n' {
                         state = ScanState::Normal;
-                        if stack.is_empty() {
-                            break;
-                        }
                     }
                 }
                 ScanState::BlockComment => {

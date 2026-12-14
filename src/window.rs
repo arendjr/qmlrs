@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::engine::QmlEngine;
 use crate::error::{Error, Result};
@@ -34,6 +34,53 @@ impl Default for RunOptions {
 }
 
 const DEFAULT_TARGET_FPS: u32 = 120;
+
+/// Resolves the display scale factor.  Winit reports the platform scale on
+/// Windows, macOS and Wayland.  Some X11 desktops only expose their scaling
+/// through GDK/Qt environment variables, so use those as a fallback.
+fn effective_scale_factor(window_scale: f64) -> f64 {
+    let env_number = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0)
+    };
+    let scale = env_number("QMLRS_SCALE_FACTOR")
+        .or_else(|| (window_scale > 1.01).then_some(window_scale))
+        .or_else(|| {
+            let scale = env_number("GDK_SCALE").unwrap_or(1.0);
+            let dpi = env_number("GDK_DPI_SCALE").unwrap_or(1.0);
+            (scale * dpi > 1.0).then_some(scale * dpi)
+        })
+        .or_else(|| env_number("QT_SCALE_FACTOR"))
+        .or_else(xft_scale_factor)
+        .unwrap_or(1.0);
+    scale.clamp(0.5, 8.0)
+}
+
+/// X11 desktops commonly express fractional scaling through `Xft.dpi` rather
+/// than an environment variable.  Winit's X11 backend does not read it, so use
+/// the standard resource database as a last resort.
+#[cfg(target_os = "linux")]
+fn xft_scale_factor() -> Option<f64> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_none() {
+        return None;
+    }
+    let output = std::process::Command::new("xrdb")
+        .arg("-query")
+        .output()
+        .ok()?;
+    let resources = String::from_utf8_lossy(&output.stdout);
+    let dpi = resources
+        .lines()
+        .find_map(|line| line.strip_prefix("Xft.dpi:")?.trim().parse::<f64>().ok())?;
+    (dpi > 0.0).then(|| dpi / 96.0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn xft_scale_factor() -> Option<f64> {
+    None
+}
 
 pub(crate) fn run(engine: QmlEngine, options: RunOptions) -> Result<()> {
     let event_loop = EventLoop::new().map_err(|error| Error::Window(error.to_string()))?;
@@ -82,8 +129,11 @@ impl App {
         let Some(gpu) = &self.gpu else {
             return;
         };
-        let size = gpu.config.width.max(1) as f64;
-        let height = gpu.config.height.max(1) as f64;
+        // QML coordinates are logical pixels.  The surface stays at physical
+        // resolution and the renderer scales geometry by the display's DPR.
+        let logical = gpu.window.inner_size().to_logical::<f64>(gpu.scale_factor);
+        let size = logical.width.max(1.0);
+        let height = logical.height.max(1.0);
         let Some(engine) = self.engine.as_mut() else {
             return;
         };
@@ -116,9 +166,21 @@ impl ApplicationHandler for App {
             .unwrap_or_else(|| properties.title.clone());
         let width = self.options.width.unwrap_or(properties.width).max(1);
         let height = self.options.height.unwrap_or(properties.height).max(1);
+        // Winit converts `LogicalSize` with its own reported scale.  When the
+        // desktop only exposes scaling through GDK/Qt variables, request the
+        // physical size ourselves so the first frame is not halved.
+        let override_scale = effective_scale_factor(1.0);
+        let size = if (override_scale - 1.0).abs() > f64::EPSILON {
+            winit::dpi::Size::Physical(PhysicalSize::new(
+                (width as f64 * override_scale).round() as u32,
+                (height as f64 * override_scale).round() as u32,
+            ))
+        } else {
+            winit::dpi::Size::Logical(LogicalSize::new(width as f64, height as f64))
+        };
         let attributes = Window::default_attributes()
             .with_title(title)
-            .with_inner_size(PhysicalSize::new(width, height));
+            .with_inner_size(size);
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
@@ -158,6 +220,13 @@ impl ApplicationHandler for App {
                     window.request_redraw();
                 }
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.scale_factor = effective_scale_factor(scale_factor);
+                }
+                self.sync_root_size();
+                window.request_redraw();
+            }
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
                 let delta = now.duration_since(self.last_frame);
@@ -181,12 +250,33 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor = (position.x as f32, position.y as f32);
+                let scale = self
+                    .gpu
+                    .as_ref()
+                    .map(|gpu| gpu.scale_factor as f32)
+                    .filter(|scale| *scale > 0.0)
+                    .unwrap_or(1.0);
+                self.cursor = (position.x as f32 / scale, position.y as f32 / scale);
+                let mut failure = None;
                 if let Some(engine) = self.engine.as_mut() {
                     if let Err(error) = engine.pointer_moved(self.cursor.0, self.cursor.1) {
+                        failure = Some(error);
+                    }
+                    let shape = engine.cursor_shape_at(self.cursor.0, self.cursor.1);
+                    window.set_cursor(cursor_icon(shape.unwrap_or(0)));
+                }
+                if let Some(error) = failure {
+                    self.fail(event_loop, error);
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                window.set_cursor(CursorIcon::Default);
+                if let Some(engine) = self.engine.as_mut() {
+                    if let Err(error) = engine.pointer_exited() {
                         self.fail(event_loop, error);
                     }
                 }
+                window.request_redraw();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
@@ -227,38 +317,101 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let control = self.modifiers.control_key();
-                let key = match &event.logical_key {
-                    Key::Named(NamedKey::Backspace) => Some("Backspace"),
-                    Key::Named(NamedKey::Delete) => Some("Delete"),
-                    Key::Named(NamedKey::ArrowLeft) => Some("Left"),
-                    Key::Named(NamedKey::ArrowRight) => Some("Right"),
-                    Key::Named(NamedKey::Home) => Some("Home"),
-                    Key::Named(NamedKey::End) => Some("End"),
-                    Key::Named(NamedKey::Enter) => Some("Enter"),
-                    Key::Named(NamedKey::Escape) => Some("Escape"),
-                    Key::Character(text) if control && text.as_str().eq_ignore_ascii_case("a") => {
-                        Some("SelectAll")
+                let shift = self.modifiers.shift_key();
+                let alt = self.modifiers.alt_key();
+                let meta = self.modifiers.super_key();
+                let shortcut_key = match &event.logical_key {
+                    Key::Named(NamedKey::Backspace) => Some("Backspace".to_string()),
+                    Key::Named(NamedKey::Delete) => Some("Delete".to_string()),
+                    Key::Named(NamedKey::ArrowLeft) => Some("Left".to_string()),
+                    Key::Named(NamedKey::ArrowRight) => Some("Right".to_string()),
+                    Key::Named(NamedKey::ArrowUp) => Some("Up".to_string()),
+                    Key::Named(NamedKey::ArrowDown) => Some("Down".to_string()),
+                    Key::Named(NamedKey::PageUp) => Some("PageUp".to_string()),
+                    Key::Named(NamedKey::PageDown) => Some("PageDown".to_string()),
+                    Key::Named(NamedKey::Tab) => Some("Tab".to_string()),
+                    Key::Named(NamedKey::Home) => Some("Home".to_string()),
+                    Key::Named(NamedKey::End) => Some("End".to_string()),
+                    Key::Named(NamedKey::Enter) => Some("Enter".to_string()),
+                    Key::Named(NamedKey::Escape) => Some("Escape".to_string()),
+                    Key::Named(NamedKey::Space) => Some("Space".to_string()),
+                    Key::Named(NamedKey::F1) => Some("F1".to_string()),
+                    Key::Named(NamedKey::F2) => Some("F2".to_string()),
+                    Key::Named(NamedKey::F3) => Some("F3".to_string()),
+                    Key::Named(NamedKey::F4) => Some("F4".to_string()),
+                    Key::Named(NamedKey::F5) => Some("F5".to_string()),
+                    Key::Named(NamedKey::F6) => Some("F6".to_string()),
+                    Key::Named(NamedKey::F7) => Some("F7".to_string()),
+                    Key::Named(NamedKey::F8) => Some("F8".to_string()),
+                    Key::Named(NamedKey::F9) => Some("F9".to_string()),
+                    Key::Named(NamedKey::F10) => Some("F10".to_string()),
+                    Key::Named(NamedKey::F11) => Some("F11".to_string()),
+                    Key::Named(NamedKey::F12) => Some("F12".to_string()),
+                    Key::Character(text) => {
+                        let mut chars = text.chars();
+                        match (chars.next(), chars.next()) {
+                            (Some(ch), None) if !ch.is_control() => {
+                                Some(ch.to_uppercase().to_string())
+                            }
+                            _ => None,
+                        }
                     }
                     _ => None,
                 };
-                if let Some(engine) = self.engine.as_mut() {
-                    let result = if let Some(key) = key {
-                        engine.handle_key_with_modifiers(key, self.modifiers.shift_key(), control)
-                    } else if !control {
-                        if let Some(text) = event.text.as_ref() {
-                            if text.chars().any(|c| !c.is_control()) {
-                                engine.insert_text(text)
+                let shortcut_result = match (shortcut_key.as_deref(), self.engine.as_mut()) {
+                    (Some(key), Some(engine)) => {
+                        engine.handle_shortcut(key, shift, control, alt, meta, event.repeat)
+                    }
+                    _ => Ok(false),
+                };
+                let shortcut_handled = match shortcut_result {
+                    Ok(handled) => handled,
+                    Err(error) => {
+                        self.fail(event_loop, error);
+                        return;
+                    }
+                };
+                if !shortcut_handled {
+                    let key = match &event.logical_key {
+                        Key::Named(NamedKey::Backspace) => Some("Backspace"),
+                        Key::Named(NamedKey::Delete) => Some("Delete"),
+                        Key::Named(NamedKey::ArrowLeft) => Some("Left"),
+                        Key::Named(NamedKey::ArrowRight) => Some("Right"),
+                        Key::Named(NamedKey::ArrowUp) => Some("Up"),
+                        Key::Named(NamedKey::ArrowDown) => Some("Down"),
+                        Key::Named(NamedKey::PageUp) => Some("PageUp"),
+                        Key::Named(NamedKey::PageDown) => Some("PageDown"),
+                        Key::Named(NamedKey::Tab) => Some("Tab"),
+                        Key::Named(NamedKey::Home) => Some("Home"),
+                        Key::Named(NamedKey::End) => Some("End"),
+                        Key::Named(NamedKey::Enter) => Some("Enter"),
+                        Key::Named(NamedKey::Escape) => Some("Escape"),
+                        Key::Character(text)
+                            if control && text.as_str().eq_ignore_ascii_case("a") =>
+                        {
+                            Some("SelectAll")
+                        }
+                        _ => None,
+                    };
+                    if let Some(engine) = self.engine.as_mut() {
+                        let result = if let Some(key) = key {
+                            engine.handle_key_with_modifiers(key, shift, control)
+                        } else if !control {
+                            if let Some(text) = event.text.as_ref() {
+                                if text.chars().any(|c| !c.is_control()) {
+                                    engine.insert_text(text)
+                                } else {
+                                    Ok(false)
+                                }
                             } else {
                                 Ok(false)
                             }
                         } else {
                             Ok(false)
+                        };
+                        if let Err(error) = result {
+                            self.fail(event_loop, error);
                         }
-                    } else {
-                        Ok(false)
-                    };
-                    if let Err(error) = result {
-                        self.fail(event_loop, error);
                     }
                 }
                 window.request_redraw();
@@ -307,13 +460,14 @@ impl App {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        gpu.renderer.render(
+        gpu.renderer.render_scaled(
             &gpu.device,
             &gpu.queue,
             &view,
             gpu.config.width,
             gpu.config.height,
             &scene,
+            gpu.scale_factor as f32,
         )?;
         frame.present();
         Ok(())
@@ -330,6 +484,7 @@ struct GpuState {
     queue: wgpu::Queue,
     device: wgpu::Device,
     config: wgpu::SurfaceConfiguration,
+    scale_factor: f64,
     surface: wgpu::Surface<'static>,
     _instance: wgpu::Instance,
     window: Arc<Window>,
@@ -387,11 +542,13 @@ impl GpuState {
         };
         surface.configure(&device, &config);
         let renderer = crate::renderer::WgpuRenderer::new(&device, &queue, format)?;
+        let scale_factor = effective_scale_factor(window.scale_factor());
         Ok(Self {
             renderer,
             queue,
             device,
             config,
+            scale_factor,
             surface,
             _instance: instance,
             window,
@@ -409,5 +566,27 @@ impl GpuState {
 
     fn reconfigure(&self) {
         self.surface.configure(&self.device, &self.config);
+    }
+}
+
+/// Map the Qt `Qt::CursorShape` enum to a winit cursor icon.
+fn cursor_icon(shape: u32) -> CursorIcon {
+    match shape {
+        1 => CursorIcon::NResize,
+        2 => CursorIcon::Crosshair,
+        3 => CursorIcon::Wait,
+        4 => CursorIcon::Text,
+        5 => CursorIcon::NsResize,
+        6 => CursorIcon::EwResize,
+        7 => CursorIcon::NwseResize,
+        8 => CursorIcon::NeswResize,
+        9 => CursorIcon::AllScroll,
+        11 => CursorIcon::NsResize,
+        12 => CursorIcon::EwResize,
+        13 => CursorIcon::Pointer,
+        14 => CursorIcon::Grab,
+        15 => CursorIcon::Grabbing,
+        17 => CursorIcon::Move,
+        _ => CursorIcon::Default,
     }
 }

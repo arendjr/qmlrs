@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::builtins;
 use crate::error::{Error, Result};
@@ -51,6 +52,8 @@ pub struct WebBuildOptions {
     pub title: Option<String>,
     /// Optional Rust crate compiled to a WebAssembly bundle.
     pub wasm_crate: Option<PathBuf>,
+    /// Whether unknown QML types may be application-defined Rust components.
+    pub custom_components: bool,
     /// Extra QML component search paths, relative to the project directory.
     pub import_paths: Vec<PathBuf>,
 }
@@ -68,6 +71,7 @@ impl WebBuildOptions {
             import_mode: WebImportMode::Esm,
             title: None,
             wasm_crate: None,
+            custom_components: false,
             import_paths: Vec::new(),
         }
     }
@@ -120,6 +124,7 @@ pub fn build_web_project(options: &WebBuildOptions) -> Result<WebBuildReport> {
         node_counter: 0,
         title: options.title.clone(),
         wasm: options.wasm_crate.clone(),
+        custom_components: options.custom_components,
         global_import_paths: options
             .import_paths
             .iter()
@@ -253,6 +258,7 @@ struct Compiler {
     node_counter: usize,
     title: Option<String>,
     wasm: Option<PathBuf>,
+    custom_components: bool,
     global_import_paths: Vec<PathBuf>,
 }
 
@@ -274,6 +280,37 @@ struct NodeContext {
 }
 
 impl Compiler {
+    /// Compile a component that ships inside qmlrs (currently `FileDialog`).
+    fn compile_embedded(&mut self, type_name: &str) -> Result<Option<usize>> {
+        let source = match type_name {
+            "FileDialog" => include_str!("qml/FileDialog.qml"),
+            _ => return Ok(None),
+        };
+        let key = self
+            .project_dir
+            .join("__qmlrs_embedded__")
+            .join(format!("{type_name}.qml"));
+        if let Some(id) = self.component_by_path.get(&key) {
+            return Ok(Some(*id));
+        }
+        let id = self.components.len();
+        self.component_by_path.insert(key.clone(), id);
+        self.components.push(CompiledComponent {
+            name: type_name.to_string(),
+            path: key,
+            root_js: String::new(),
+            imports: Vec::new(),
+        });
+        let document = parser::parse_document(source)?;
+        let context = NodeContext {
+            base_dir: self.project_dir.clone(),
+            search_paths: self.global_import_paths.clone(),
+        };
+        let root_js = self.compile_node(&document.root, &context)?;
+        self.components[id].root_js = root_js;
+        Ok(Some(id))
+    }
+
     fn compile_component_file(&mut self, path: &Path) -> Result<usize> {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(id) = self.component_by_path.get(&canonical) {
@@ -380,13 +417,24 @@ impl Compiler {
     }
 
     fn compile_node(&mut self, decl: &ObjectDecl, context: &NodeContext) -> Result<String> {
-        let type_name = if builtins::is_builtin(&decl.type_name) {
+        let type_name = if let Some(id) = self.compile_embedded(&decl.type_name)? {
+            format!("@{id}")
+        } else if builtins::is_builtin(&decl.type_name) {
             self.used_types.insert(decl.type_name.clone());
             decl.type_name.clone()
         } else {
-            let path = self.resolve_component(&decl.type_name, context)?;
-            let id = self.compile_component_file(&path)?;
-            format!("@{id}")
+            match self.resolve_component(&decl.type_name, context) {
+                Ok(path) => {
+                    let id = self.compile_component_file(&path)?;
+                    format!("@{id}")
+                }
+                Err(_) if self.custom_components => {
+                    // Application-defined Rust component.  The browser runtime
+                    // asks the wasm bridge for the generated object tree.
+                    format!("@custom:{}", decl.type_name)
+                }
+                Err(error) => return Err(error),
+            }
         };
 
         let mut id = String::new();
@@ -767,7 +815,15 @@ impl Compiler {
 fn value_expr_source(value: &ValueExpr) -> String {
     match value {
         ValueExpr::Binding(source) => source.clone(),
-        _ => "null".into(),
+        ValueExpr::Array(values) => format!(
+            "[{}]",
+            values
+                .iter()
+                .map(value_expr_source)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        ValueExpr::Object(_) => "null".into(),
     }
 }
 
@@ -1172,13 +1228,17 @@ fn build_wasm_bundle(
             "WASM crate directory does not contain Cargo.toml",
         ));
     }
+    // Parallel builds in the same process must not share a target directory:
+    // one build would wipe the directory while the other is still compiling.
+    static BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
     let target_dir = std::env::temp_dir().join(format!(
-        "qmlrs-wasm-{}-{}",
+        "qmlrs-wasm-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis())
-            .unwrap_or_default()
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default(),
+        BUILD_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let output = Command::new("cargo")
         .arg("build")

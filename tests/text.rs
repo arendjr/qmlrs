@@ -193,6 +193,43 @@ fn caret_positions_use_shaped_glyph_widths() {
 }
 
 #[test]
+fn rich_text_produces_colored_spans() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            Rectangle {
+                width: 360
+                height: 140
+                Text {
+                    id: label
+                    textFormat: Text.RichText
+                    text: "<span style='color:#ff0000'>red</span> plain <span style='color:#0000ff'>blue</span>"
+                }
+            }
+            "##,
+        )
+        .unwrap();
+    let label = child_with_id(&root, "label");
+    let scene = engine.scene();
+    let text = text_item(&scene, label.node_id());
+    assert_eq!(text.text, "red plain blue");
+    assert_eq!(text.color_spans.len(), 2);
+    let red = text.color_at(0).expect("red span");
+    let blue = text.color_at(10).expect("blue span");
+    assert_ne!(red, text.color);
+    assert_ne!(blue, text.color);
+    assert_ne!(red, blue);
+
+    // Plain text never parses markup.
+    engine.set_property(&label, "textFormat", 0).unwrap();
+    let scene = engine.scene();
+    let text = text_item(&scene, label.node_id());
+    assert!(text.color_spans.is_empty());
+    assert!(text.text.contains("<span"));
+}
+
+#[test]
 fn keyboard_selection_and_replacement() {
     let mut engine = QmlEngine::new();
     let root = engine
@@ -455,4 +492,83 @@ fn selection_is_painted_in_the_scene() {
         })
         .count();
     assert!(red_pixels > 50, "selection was not painted: {red_pixels}");
+}
+
+#[test]
+fn page_keys_fall_back_to_document_bounds() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            Item {
+                width: 300
+                height: 60
+                TextEdit {
+                    id: input
+                    x: 10
+                    y: 10
+                    width: 280
+                    height: 40
+                    font.pixelSize: 14
+                }
+            }
+            "##,
+        )
+        .unwrap();
+    let input = child_with_id(&root, "input");
+    engine.focus_node(input.node_id()).unwrap();
+    let cursor = |engine: &QmlEngine| {
+        engine
+            .get_property(&input, "cursorPosition")
+            .as_i64()
+            .unwrap_or(-1)
+    };
+
+    let mut text = String::new();
+    for line in 0..24 {
+        text.push_str(&format!("L{line:02}\n"));
+    }
+    let char_count = text.chars().count();
+    engine
+        .set_property(&input, "text", Value::String(text))
+        .unwrap();
+
+    // A full page of 16 lines moves normally.
+    engine
+        .set_property(&input, "cursorPosition", Value::Number(0.0))
+        .unwrap();
+    assert!(engine.handle_key("PageDown").unwrap());
+    assert_eq!(cursor(&engine), 16 * 4);
+    assert!(engine.handle_key("PageUp").unwrap());
+    assert_eq!(cursor(&engine), 0);
+
+    // A partial page falls back to the start/end of the document instead of
+    // refusing to move.
+    engine
+        .set_property(&input, "cursorPosition", Value::Number(5.0 * 4.0 + 1.0))
+        .unwrap();
+    assert!(engine.handle_key("PageUp").unwrap());
+    assert_eq!(cursor(&engine), 0);
+
+    engine
+        .set_property(&input, "cursorPosition", Value::Number(20.0 * 4.0 + 2.0))
+        .unwrap();
+    assert!(engine.handle_key("PageDown").unwrap());
+    assert_eq!(cursor(&engine), char_count as i64);
+
+    // Short documents jump straight to the bounds too.
+    let short = "one\ntwo\nthree";
+    engine
+        .set_property(&input, "text", Value::String(short.into()))
+        .unwrap();
+    engine
+        .set_property(&input, "cursorPosition", Value::Number(4.0))
+        .unwrap();
+    assert!(engine.handle_key("PageUp").unwrap());
+    assert_eq!(cursor(&engine), 0);
+    engine
+        .set_property(&input, "cursorPosition", Value::Number(4.0))
+        .unwrap();
+    assert!(engine.handle_key("PageDown").unwrap());
+    assert_eq!(cursor(&engine), short.chars().count() as i64);
 }

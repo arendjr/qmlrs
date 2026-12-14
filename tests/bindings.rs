@@ -329,3 +329,25 @@ fn js_objects_and_arrays_round_trip_through_qml_values() {
         Value::String("qml".into())
     );
 }
+
+#[test]
+fn trailing_line_comments_do_not_break_bindings() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            Rectangle {
+                width: 120 // trailing width note
+                height: 40
+                color: "#123456" // trailing colour note
+                Text { text: "hi" } // trailing child note
+            }
+            "##,
+        )
+        .expect("trailing comments parse and evaluate");
+    assert_eq!(engine.get_property(&root, "height").as_f64(), Some(40.0));
+    assert!(matches!(
+        engine.get_property(&root, "color"),
+        Value::Color(_)
+    ));
+}

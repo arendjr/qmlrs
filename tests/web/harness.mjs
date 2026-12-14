@@ -80,6 +80,11 @@ class Element {
       buttons: 1,
       deltaY: 0,
       key: "",
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      metaKey: false,
+      repeat: false,
       preventDefault() {},
       stopPropagation() {},
       ...event,
@@ -113,6 +118,7 @@ class Element {
 
 const documentRoot = new Element("div");
 documentRoot.id = "qmlrs-root";
+const documentListeners = new Map();
 const documentStub = {
   title: "",
   getElementById(id) {
@@ -120,6 +126,33 @@ const documentStub = {
   },
   createElement(tag) {
     return new Element(tag);
+  },
+  addEventListener(type, listener) {
+    const list = documentListeners.get(type) || [];
+    list.push(listener);
+    documentListeners.set(type, list);
+  },
+  removeEventListener(type, listener) {
+    const list = documentListeners.get(type) || [];
+    documentListeners.set(
+      type,
+      list.filter((candidate) => candidate !== listener),
+    );
+  },
+  dispatch(type, event = {}) {
+    const eventObject = {
+      type,
+      key: "",
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      metaKey: false,
+      repeat: false,
+      preventDefault() {},
+      stopPropagation() {},
+      ...event,
+    };
+    for (const listener of documentListeners.get(type) || []) listener(eventObject);
   },
 };
 
@@ -180,12 +213,280 @@ await import(pathToFileURL(resolve(bundleDir, "project.js")).href);
 const Qml = globalThis.QmlRs;
 Qml.flush();
 
+if (mode === "anchors") {
+  Qml.flush();
+  const second = Qml.findById("second").__qmlNode;
+  const third = Qml.findById("third").__qmlNode;
+  console.log(
+    JSON.stringify({ x: second.geom.x, y: second.geom.y, x3: third.geom.x, y3: third.geom.y }),
+  );
+  process.exit(0);
+}
+
+if (mode === "custom") {
+  Qml.flush();
+  if (runtimeErrors.length) {
+    throw new Error(`runtime errors:\n${runtimeErrors.join("\n")}`);
+  }
+  assert(findText("count=2"), "custom component did not materialise its tree");
+  const badge = Qml.findById("badge");
+  assert(badge, "custom component instance id is missing");
+  badge.__qmlNode.set("count", 9);
+  Qml.flush();
+  assert(findText("count=9"), "custom component did not rebuild after a property change");
+  assert(!findText("count=2"), "stale custom component tree is still rendered");
+  console.log("ok");
+  process.exit(0);
+}
+
 if (mode === "smoke") {
   Qml.flush();
   if (runtimeErrors.length) {
     throw new Error(`runtime errors:\n${runtimeErrors.join("\n")}`);
   }
   console.log("ok");
+  process.exit(0);
+}
+
+if (mode === "editor-panels") {
+  Qml.flush();
+  const windowNode = Qml.findById("window");
+  assert(windowNode, "editor window id is missing");
+  windowNode.interactionExpanded = true;
+  windowNode.motionExpanded = true;
+  Qml.flush();
+  tick(fakeNow + 300);
+  Qml.flush();
+
+  const flick = Qml.findById("libraryFlick");
+  assert(flick, "library flickable id is missing");
+  const flickNode = flick.__qmlNode;
+  assert(
+    Number(flickNode.props.contentHeight) > flickNode.geom.height,
+    `library content did not overflow: ${flickNode.props.contentHeight} <= ${flickNode.geom.height}`,
+  );
+
+  // The scrollbar fades in while the flickable's host is hovered.
+  const indicator = Qml.findById("libraryScrollIndicator");
+  assert(indicator, "library scroll indicator is missing");
+  assert(Number(indicator.opacity) < 0.1, `scroll indicator started at ${indicator.opacity}`);
+  const hoverArea = Qml.findById("libraryHover");
+  assert(hoverArea, "library hover area is missing");
+  const host = hoverArea.__qmlNode.parent.element;
+  assert(host, "library hover area has no host element");
+  host.dispatch("pointerenter");
+  Qml.flush();
+  tick(fakeNow + 250);
+  Qml.flush();
+  assert(Number(indicator.opacity) > 0.9, `scroll indicator did not fade in: ${indicator.opacity}`);
+  host.dispatch("pointerleave");
+  Qml.flush();
+  tick(fakeNow + 500);
+  Qml.flush();
+  assert(
+    Number(indicator.opacity) < 0.1,
+    `scroll indicator did not fade out: ${indicator.opacity}`,
+  );
+
+  flickNode.element.dispatch("wheel", { deltaY: 120 });
+  Qml.flush();
+  assert(
+    Number(flickNode.props.contentY) > 0,
+    `library wheel did not scroll: ${flickNode.props.contentY}`,
+  );
+
+  function findMenuEntry(node, action) {
+    if (node.props && node.props.row && node.props.row.action === action) return node;
+    for (const child of [...(node.children || []), ...(node.generated || [])]) {
+      const found = findMenuEntry(child, action);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  // Menu bar commands drive the same actions as the toolbar.
+  windowNode.openMenu = "file";
+  Qml.flush();
+  const fileMenu = Qml.findById("fileMenu");
+  assert(fileMenu && fileMenu.visible === true, "File menu did not open");
+  const newEntry = findMenuEntry(fileMenu.__qmlNode, "new");
+  assert(newEntry, "New menu entry is missing");
+  newEntry.emit("triggered");
+  Qml.flush();
+  assert(windowNode.filePath === "Untitled.qml", `menu action did not run: ${windowNode.filePath}`);
+  assert(windowNode.openMenu === "", "menu did not close after a command");
+
+  // Keyboard shortcuts mirror the menu commands.
+  documentStub.dispatch("keydown", { key: "n", ctrlKey: true });
+  Qml.flush();
+  assert(windowNode.filePath === "Untitled.qml", "Ctrl+N did not start a new file");
+  documentStub.dispatch("keydown", { key: "2", ctrlKey: true });
+  Qml.flush();
+  assert(windowNode.viewMode === "code", `Ctrl+2 did not switch to code: ${windowNode.viewMode}`);
+  documentStub.dispatch("keydown", { key: "1", ctrlKey: true });
+  Qml.flush();
+  assert(
+    windowNode.viewMode === "design",
+    `Ctrl+1 did not switch back to design: ${windowNode.viewMode}`,
+  );
+  const fpsBefore = windowNode.showFps;
+  documentStub.dispatch("keydown", { key: "F", ctrlKey: true, shiftKey: true });
+  Qml.flush();
+  assert(
+    windowNode.showFps === !fpsBefore,
+    `Ctrl+Shift+F did not toggle the FPS counter: ${windowNode.showFps}`,
+  );
+  documentStub.dispatch("keydown", { key: "F", ctrlKey: true, shiftKey: true });
+  Qml.flush();
+
+  windowNode.openMenu = "view";
+  Qml.flush();
+  const viewMenu = Qml.findById("viewMenu").__qmlNode;
+  const designEntry = findMenuEntry(viewMenu, "design");
+  assert(designEntry && designEntry.props.checked === true, "Design check mark missing");
+  const codeEntry = findMenuEntry(viewMenu, "code");
+  assert(codeEntry && codeEntry.props.checked === false, "Code check mark was set");
+  codeEntry.emit("triggered");
+  Qml.flush();
+  assert(windowNode.viewMode === "code", `View menu did not switch mode: ${windowNode.viewMode}`);
+  windowNode.viewMode = "design";
+  Qml.flush();
+
+  windowNode.openMenu = "help";
+  Qml.flush();
+  const helpMenu = Qml.findById("helpMenu");
+  const aboutEntry = findMenuEntry(helpMenu.__qmlNode, "about");
+  assert(aboutEntry, "About menu entry is missing");
+  aboutEntry.emit("triggered");
+  Qml.flush();
+  assert(windowNode.aboutOpen === true, "About dialog did not open");
+  windowNode.aboutOpen = false;
+  Qml.flush();
+
+  const divider = Qml.findById("leftDivider");
+  assert(divider, "left divider id is missing");
+  const dividerNode = divider.__qmlNode;
+  const before = Number(windowNode.leftPanelWidth);
+  dividerNode.element.dispatch("pointerdown", { clientX: 100, clientY: 300 });
+  Qml.flush();
+  assert(windowNode.resizing === true, "pressing a divider did not start resizing");
+  dividerNode.element.dispatch("pointermove", { clientX: 140, clientY: 300 });
+  Qml.flush();
+  const after = Number(windowNode.leftPanelWidth);
+  assert(after > before + 20, `divider did not resize the left column: ${before} -> ${after}`);
+  dividerNode.element.dispatch("pointerup", { clientX: 140, clientY: 300 });
+  Qml.flush();
+  assert(windowNode.resizing === false, "releasing a divider did not stop resizing");
+
+  // Quit is available from the File menu and via Ctrl+Q.
+  windowNode.openMenu = "file";
+  Qml.flush();
+  const quitFileMenu = Qml.findById("fileMenu");
+  const quitEntry = findMenuEntry(quitFileMenu.__qmlNode, "quit");
+  assert(quitEntry, "Quit menu entry is missing");
+  quitEntry.emit("triggered");
+  Qml.flush();
+  assert(Qml.quitRequested === true, "Quit menu entry did not request quit");
+  Qml.quitRequested = false;
+  documentStub.dispatch("keydown", { key: "q", ctrlKey: true });
+  Qml.flush();
+  assert(Qml.quitRequested === true, "Ctrl+Q did not request quit");
+  if (runtimeErrors.length) {
+    throw new Error(`runtime errors:\n${runtimeErrors.join("\n")}`);
+  }
+  console.log(JSON.stringify({ contentY: Number(flickNode.props.contentY), width: after }));
+  process.exit(0);
+}
+
+if (mode === "editor-highlight") {
+  Qml.flush();
+  const input = Qml.findById("input");
+  assert(input, "editor text input is missing");
+  input.text = "import QtQuick 2.15\n// note\nRectangle { width: 40 }\n";
+  Qml.flush();
+  const highlighted = collect(
+    (element) =>
+      typeof element.innerHTML === "string" && element.innerHTML.includes('<span style="color:'),
+  );
+  assert(highlighted.length > 0, "application syntax overlay did not render rich text");
+  const overlay = highlighted[0].parentNode;
+  assert(
+    overlay && overlay.style.pointerEvents === "none",
+    "custom component overlay must not intercept text input events",
+  );
+
+  // The code editor scrolls through the QtQuick Flickable and keeps syntax
+  // highlighting alive for lines scrolled into view.
+  const windowNode = Qml.findById("window");
+  assert(windowNode, "editor window id is missing");
+  windowNode.viewMode = "code";
+  Qml.flush();
+  const flick = Qml.findById("flick");
+  assert(flick, "code editor flickable is missing");
+  const flickNode = flick.__qmlNode;
+  const lines = ["import QtQuick 2.15"];
+  for (let index = 0; index < 160; index += 1) {
+    lines.push(`    property int value${index}: ${index}`);
+  }
+  lines.push("    // tailMarker");
+  input.text = lines.join("\n");
+  Qml.flush();
+  assert(
+    Number(flickNode.props.contentHeight) > flickNode.geom.height,
+    `code editor did not overflow: ${flickNode.props.contentHeight} <= ${flickNode.geom.height}`,
+  );
+  flickNode.element.dispatch("wheel", { deltaY: 100000 });
+  Qml.flush();
+  assert(
+    Number(flickNode.props.contentY) > 0,
+    `code editor wheel did not scroll: ${flickNode.props.contentY}`,
+  );
+  const tail = collect(
+    (element) =>
+      typeof element.innerHTML === "string" &&
+      element.innerHTML.includes('<span style="color:') &&
+      element.innerHTML.includes("tailMarker"),
+  );
+  assert(tail.length > 0, "scrolled syntax overlay did not highlight the end of the document");
+  if (runtimeErrors.length) {
+    throw new Error(`runtime errors:\n${runtimeErrors.join("\n")}`);
+  }
+  console.log("ok");
+  process.exit(0);
+}
+
+if (mode === "flickable") {
+  Qml.flush();
+  const flick = Qml.findById("flick");
+  assert(flick, "flickable id is missing");
+  const node = flick.__qmlNode;
+  assert(
+    Number(node.props.contentHeight) > node.geom.height,
+    `flickable content did not overflow: ${node.props.contentHeight} <= ${node.geom.height}`,
+  );
+  const first = Qml.findById("first").__qmlNode;
+  const before = first.geom.y;
+  node.element.dispatch("wheel", { deltaY: 60 });
+  Qml.flush();
+  assert(
+    Math.abs(Number(node.props.contentY) - 60) < 0.01,
+    `wheel did not scroll the flickable: ${node.props.contentY}`,
+  );
+  assert(
+    Math.abs(first.geom.y - (before - 60)) < 0.01,
+    `flickable children did not move: ${first.geom.y} vs ${before}`,
+  );
+  node.element.dispatch("wheel", { deltaY: 100000 });
+  Qml.flush();
+  const max = Number(node.props.contentHeight) - node.geom.height;
+  assert(
+    Math.abs(Number(node.props.contentY) - max) < 0.01,
+    `flickable wheel did not clamp: ${node.props.contentY} != ${max}`,
+  );
+  if (runtimeErrors.length) {
+    throw new Error(`runtime errors:\n${runtimeErrors.join("\n")}`);
+  }
+  console.log(JSON.stringify({ contentY: Number(node.props.contentY), max }));
   process.exit(0);
 }
 

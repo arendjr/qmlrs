@@ -21,14 +21,20 @@
 
 mod builtins;
 mod component;
+mod components;
 #[cfg(feature = "engine")]
 mod engine;
 mod error;
 #[cfg(feature = "engine")]
+mod fs;
+#[cfg(feature = "engine")]
 mod js;
 mod model;
+#[cfg(feature = "engine")]
+mod native_dialog;
 mod object;
 mod parser;
+mod richtext;
 mod value;
 
 #[cfg(feature = "compiler")]
@@ -47,6 +53,7 @@ mod renderer;
 mod window;
 
 pub use component::Component;
+pub use components::{ComponentHost, CustomComponent, CustomComponentContext, CustomNode};
 #[cfg(feature = "engine")]
 pub use engine::{QmlEngine, WindowProperties};
 pub use error::{Error, Result};
@@ -65,7 +72,7 @@ pub use renderer::{HeadlessRenderer, WgpuRenderer};
 #[cfg(feature = "renderer")]
 pub use scene::{
     GradientData, GradientStopData, ImageData, InputArea, InputKind, Rect, Scene, SceneItem,
-    SceneText, Transform2D,
+    SceneText, TextColorSpan, Transform2D,
 };
 
 #[cfg(feature = "window")]

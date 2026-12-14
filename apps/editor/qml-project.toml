@@ -1,0 +1,14 @@
+[project]
+name = "qmlrs-studio"
+entry = "Main.qml"
+title = "qmlrs Studio"
+backend = "backend.rs"
+components = "components.rs"
+
+[imports]
+paths = ["components"]
+
+[web]
+output = "dist"
+minify = false
+js-imports = "esm"

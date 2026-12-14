@@ -180,6 +180,22 @@ impl fmt::Display for Color {
     }
 }
 
+impl Value {
+    /// Convenience constructor for a QML object value.
+    pub fn map<I, K>(entries: I) -> Self
+    where
+        I: IntoIterator<Item = (K, Value)>,
+        K: Into<String>,
+    {
+        Self::Map(
+            entries
+                .into_iter()
+                .map(|(name, value)| (name.into(), value))
+                .collect(),
+        )
+    }
+}
+
 impl From<Color> for Value {
     fn from(value: Color) -> Self {
         Self::Color(value)

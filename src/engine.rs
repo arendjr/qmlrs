@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -10,12 +10,13 @@ use indexmap::IndexMap;
 
 use crate::builtins;
 use crate::component::Component;
+use crate::components::{ComponentHost, CustomComponent, CustomNode};
 use crate::error::{Error, Result};
 use crate::js;
 use crate::model::{model_from_value, ModelHandle, QmlListModel};
 use crate::object::{
     Binding, ComponentInstance, Dependency, ExternalObject, ExtraScope, Handler, ObjectData,
-    PropertySlot, QObject, QmlFunction, QmlObject, RustObject,
+    PendingAssignment, PropertySlot, QObject, QmlFunction, QmlObject, RustObject,
 };
 use crate::parser::{self, Assignment, ObjectDecl, PropertyDeclaration, PropertyKind, ValueExpr};
 use crate::value::{coerce, Color, Value};
@@ -82,6 +83,16 @@ struct PropertyTween {
     activate_binding: Option<Binding>,
 }
 
+#[cfg(feature = "renderer")]
+#[derive(Clone, Copy)]
+struct FlickDrag {
+    node: u64,
+    start_x: f32,
+    start_y: f32,
+    content_x: f64,
+    content_y: f64,
+}
+
 enum TransitionAnimation {
     Default,
     Animated {
@@ -98,12 +109,31 @@ pub(crate) struct Tracking {
     pub dependencies: Vec<Dependency>,
 }
 
+/// A `Timer.start()`/`Timer.restart()` call made from JavaScript.
+///
+/// The timer's timing state lives on [`QmlEngine`], so the JS bridge records
+/// the request here and the engine applies it at the start of the next
+/// `advance`.  `was_running` captures the state *before* `running` was set so
+/// that `triggeredOnStart` only fires when the timer starts from a stopped
+/// state, matching Qt's `Timer` semantics.
+#[derive(Clone, Copy)]
+pub(crate) struct TimerCommand {
+    pub node: u64,
+    pub was_running: bool,
+}
+
+/// Host objects use a separate ID range so their dependency keys cannot
+/// collide with QML object IDs in the shared reverse-dependency map.
+const EXTERNAL_ID_BASE: u64 = 1 << 32;
+
 pub(crate) struct EngineState {
     pub nodes: HashMap<u64, QmlObject>,
     pub context_values: IndexMap<String, Value>,
     pub externals: HashMap<u64, ExternalObject>,
     pub models: HashMap<u64, ModelHandle>,
     pub components: HashMap<u64, Component>,
+    pub timer_commands: Vec<TimerCommand>,
+    pub compiled_js: HashMap<String, JsObject>,
     next_node_id: u64,
     next_external_id: u64,
     next_model_id: u64,
@@ -114,8 +144,18 @@ pub(crate) struct EngineState {
     pub pending_signals: VecDeque<SignalCall>,
     pending_dynamic: VecDeque<DynamicEvent>,
     pub suppress_animation: bool,
-    pub repeaters_dirty: bool,
+    pub dirty_views: HashSet<u64>,
+    pub all_views_dirty: bool,
     pub quit_requested: bool,
+    pub scope_cache: HashMap<u64, JsObject>,
+    pub bridge_cache: HashMap<u64, JsObject>,
+    pub group_bridge_cache: HashMap<(u64, String), JsObject>,
+    pub external_bridge_cache: HashMap<u64, JsObject>,
+    pub function_cache: HashMap<(u64, String), JsObject>,
+    pub signal_cache: HashMap<(u64, String), JsObject>,
+    pub property_js_cache: HashMap<(u64, String), (u64, JsObject)>,
+    pub when_cache_dirty: bool,
+    custom_dirty: BTreeSet<u64>,
     revision: u64,
 }
 
@@ -127,8 +167,10 @@ impl Default for EngineState {
             externals: HashMap::new(),
             models: HashMap::new(),
             components: HashMap::new(),
+            timer_commands: Vec::new(),
+            compiled_js: HashMap::new(),
             next_node_id: 1,
-            next_external_id: 1,
+            next_external_id: EXTERNAL_ID_BASE,
             next_model_id: 1,
             dirty_bindings: VecDeque::new(),
             dirty_set: HashSet::new(),
@@ -137,8 +179,18 @@ impl Default for EngineState {
             pending_signals: VecDeque::new(),
             pending_dynamic: VecDeque::new(),
             suppress_animation: false,
-            repeaters_dirty: false,
+            dirty_views: HashSet::new(),
+            all_views_dirty: false,
             quit_requested: false,
+            scope_cache: HashMap::new(),
+            bridge_cache: HashMap::new(),
+            group_bridge_cache: HashMap::new(),
+            external_bridge_cache: HashMap::new(),
+            function_cache: HashMap::new(),
+            signal_cache: HashMap::new(),
+            property_js_cache: HashMap::new(),
+            when_cache_dirty: true,
+            custom_dirty: BTreeSet::new(),
             revision: 0,
         }
     }
@@ -173,6 +225,14 @@ impl EngineState {
 
     pub fn node(&self, id: u64) -> Option<QmlObject> {
         self.nodes.get(&id).cloned()
+    }
+
+    pub fn mark_custom_dirty(&mut self, node: u64) {
+        self.custom_dirty.insert(node);
+    }
+
+    fn pop_custom_dirty(&mut self) -> Option<u64> {
+        self.custom_dirty.pop_first()
     }
 
     pub fn mark_dirty(&mut self, node: u64, property: impl Into<String>) {
@@ -268,6 +328,22 @@ impl EngineState {
         }
     }
 
+    /// Mark every binding that read a property of a Rust host object dirty.
+    ///
+    /// Host objects use a separate ID range and therefore can share the
+    /// dependency graph used for QML object properties.
+    pub fn mark_external_dependents_dirty(&mut self, external: u64) {
+        let keys: Vec<(u64, String)> = self
+            .reverse_dependencies
+            .keys()
+            .filter(|(node, _)| *node == external)
+            .cloned()
+            .collect();
+        for (node, property) in keys {
+            self.mark_dependents_dirty(node, &property);
+        }
+    }
+
     pub fn set_property_value(
         &mut self,
         object: &QmlObject,
@@ -301,7 +377,7 @@ impl EngineState {
         notify: bool,
         bypass_behavior: bool,
     ) -> Result<()> {
-        let (node_id, readonly, old_value, had_binding, old_deps) = {
+        let (node_id, readonly, old_value, had_binding, old_deps, is_custom) = {
             let data = object.inner.borrow();
             let Some(slot) = data.properties.get(name) else {
                 return Err(Error::runtime(format!(
@@ -318,6 +394,7 @@ impl EngineState {
                     .get(name)
                     .map(|binding| binding.dependencies.clone())
                     .unwrap_or_default(),
+                data.custom_component.is_some(),
             )
         };
         if readonly && !from_binding {
@@ -354,10 +431,15 @@ impl EngineState {
             if !from_binding {
                 data.bindings.remove(name);
             }
-            data.properties
+            let slot = data
+                .properties
                 .get_mut(name)
-                .expect("property checked above")
-                .value = value.clone();
+                .expect("property checked above");
+            slot.value = value.clone();
+            slot.version = slot.version.wrapping_add(1);
+        }
+        if name == "states" {
+            self.when_cache_dirty = true;
         }
 
         if had_binding && !from_binding {
@@ -372,9 +454,12 @@ impl EngineState {
         }
 
         self.bump_revision();
+        if is_custom {
+            self.mark_custom_dirty(node_id);
+        }
         self.mark_dependents_dirty(node_id, name);
         if name == "model" || name == "delegate" || name == "sourceComponent" {
-            self.repeaters_dirty = true;
+            self.dirty_views.insert(node_id);
         }
         if !bypass_behavior && name == "state" {
             self.pending_dynamic
@@ -441,11 +526,21 @@ impl EngineState {
         }
         let data = node.inner.borrow();
         let id = data.id;
+        self.scope_cache.remove(&id);
+        self.bridge_cache.remove(&id);
+        self.group_bridge_cache.retain(|(node, _), _| *node != id);
+        self.function_cache.retain(|(node, _), _| *node != id);
+        self.signal_cache.retain(|(node, _), _| *node != id);
+        self.property_js_cache.retain(|(node, _), _| *node != id);
+        self.when_cache_dirty = true;
         for property in data.bindings.keys() {
             self.reverse_dependencies.remove(&(id, property.clone()));
         }
-        self.reverse_dependencies
-            .retain(|_, dependents| !dependents.iter().any(|dep| dep.0 == id));
+        // Remove this node's bindings as consumers of other properties, but
+        // keep other bindings that read those same source properties.
+        for dependents in self.reverse_dependencies.values_mut() {
+            dependents.retain(|dependent| dependent.0 != id);
+        }
         drop(data);
         if let Some(parent) = node.parent() {
             parent
@@ -457,6 +552,8 @@ impl EngineState {
         self.nodes.remove(&id);
     }
 }
+
+type WhenOwnerCache = Vec<(QmlObject, Vec<(QmlObject, String)>)>;
 
 #[cfg(feature = "renderer")]
 struct SceneCache {
@@ -484,9 +581,12 @@ pub struct QmlEngine {
     source_file: Option<PathBuf>,
     search_paths: Vec<PathBuf>,
     component_cache: HashMap<PathBuf, Rc<ComponentFile>>,
+    embedded_components: HashMap<&'static str, Rc<ComponentFile>>,
+    custom_components: HashMap<String, CustomComponent>,
     js_module_cache: HashMap<PathBuf, JsObject>,
     js_module_loader: Rc<js::QmlModuleLoader>,
     js_import_mode: js::JsImportMode,
+    unknown_type_placeholders: bool,
     timer_elapsed: HashMap<u64, f64>,
     timer_started: HashMap<u64, bool>,
     animation_states: HashMap<u64, AnimationState>,
@@ -496,6 +596,8 @@ pub struct QmlEngine {
     state_restores: HashMap<u64, Vec<StateRestore>>,
     state_owned: HashMap<u64, Vec<(QmlObject, String)>>,
     when_states: HashMap<u64, Option<String>>,
+    when_owner_cache: Option<WhenOwnerCache>,
+    when_owner_count: usize,
     animation_bindings: HashMap<(u64, String), AnimationBindingCapture>,
     selection_anchors: HashMap<u64, usize>,
     text_drag: Option<u64>,
@@ -503,16 +605,26 @@ pub struct QmlEngine {
     #[cfg(feature = "renderer")]
     pub(crate) pointer_target: Option<u64>,
     #[cfg(feature = "renderer")]
+    flick_drag: Option<FlickDrag>,
+    #[cfg(feature = "renderer")]
     pub(crate) keyboard_focus: Option<u64>,
     pub(crate) status_message: Option<String>,
     initializing_tree: bool,
     #[cfg(feature = "renderer")]
     pub(crate) text_measurer: crate::scene::TextMeasurer,
     #[cfg(feature = "renderer")]
+    pub(crate) image_cache: crate::scene::ImageCache,
+    #[cfg(feature = "renderer")]
     scene_cache: Option<SceneCache>,
     // Dropped last: JS module namespaces and component instances can hold Boa
     // GC handles, so the context must outlive them.
     pub(crate) context: Context,
+}
+
+impl ComponentHost for QmlEngine {
+    fn register_component(&mut self, component: CustomComponent) {
+        QmlEngine::register_component(self, component);
+    }
 }
 
 impl crate::object::BackendHost for QmlEngine {
@@ -535,6 +647,31 @@ impl Default for QmlEngine {
     }
 }
 
+impl Drop for QmlEngine {
+    fn drop(&mut self) {
+        // Rust host objects and models may own graphics resources (for example
+        // a `HeadlessRenderer` held by a preview backend).  Boa's GC is
+        // thread-local and may outlive the engine, so dropping those resources
+        // from a GC destructor would run wgpu teardown after its own
+        // thread-local state has been destroyed, which panics.  Release every
+        // engine-owned value deterministically while the engine is still
+        // alive.  JS closures only hold weak references to host objects.
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.context_values.clear();
+            state.externals.clear();
+            state.models.clear();
+            state.pending_signals.clear();
+            state.pending_dynamic.clear();
+            state.nodes.clear();
+            state.components.clear();
+            state.timer_commands.clear();
+            state.compiled_js.clear();
+            state.external_bridge_cache.clear();
+            state.property_js_cache.clear();
+        }
+    }
+}
+
 impl QmlEngine {
     pub fn new() -> Self {
         let loader = Rc::new(js::QmlModuleLoader::default());
@@ -545,7 +682,7 @@ impl QmlEngine {
         js::install_prelude(&mut context).expect("QML JavaScript prelude is valid");
         let state = Rc::new(RefCell::new(EngineState::default()));
         js::install_globals(&mut context, state.clone());
-        Self {
+        let mut engine = Self {
             context,
             state,
             root: None,
@@ -553,9 +690,12 @@ impl QmlEngine {
             source_file: None,
             search_paths: Vec::new(),
             component_cache: HashMap::new(),
+            embedded_components: HashMap::new(),
+            custom_components: HashMap::new(),
             js_module_cache: HashMap::new(),
             js_module_loader: loader,
             js_import_mode: js::JsImportMode::default(),
+            unknown_type_placeholders: false,
             timer_elapsed: HashMap::new(),
             timer_started: HashMap::new(),
             animation_states: HashMap::new(),
@@ -565,6 +705,8 @@ impl QmlEngine {
             state_restores: HashMap::new(),
             state_owned: HashMap::new(),
             when_states: HashMap::new(),
+            when_owner_cache: None,
+            when_owner_count: 0,
             animation_bindings: HashMap::new(),
             selection_anchors: HashMap::new(),
             text_drag: None,
@@ -572,14 +714,21 @@ impl QmlEngine {
             #[cfg(feature = "renderer")]
             pointer_target: None,
             #[cfg(feature = "renderer")]
+            flick_drag: None,
+            #[cfg(feature = "renderer")]
             keyboard_focus: None,
             status_message: None,
             initializing_tree: false,
             #[cfg(feature = "renderer")]
             text_measurer: crate::scene::TextMeasurer::new(),
             #[cfg(feature = "renderer")]
+            image_cache: HashMap::new(),
+            #[cfg(feature = "renderer")]
             scene_cache: None,
-        }
+        };
+        // Internal bridge used by the embedded `FileDialog` component.
+        engine.set_context_object("__qmlFileSystem", crate::fs::FileSystemApi);
+        engine
     }
 
     /// Selects how `.js` files imported by QML documents are evaluated.
@@ -599,6 +748,17 @@ impl QmlEngine {
     /// Returns the current JavaScript import mode.
     pub fn js_import_mode(&self) -> js::JsImportMode {
         self.js_import_mode
+    }
+
+    /// Controls how unresolved QML component types are handled.
+    ///
+    /// When enabled, declarations whose type cannot be resolved are
+    /// instantiated as placeholder items and unsupported module imports are
+    /// ignored, so tooling such as design previews can still render the rest
+    /// of a document that references native or third-party components.
+    /// Loading remains strict by default.
+    pub fn set_unknown_type_placeholders(&mut self, enabled: bool) {
+        self.unknown_type_placeholders = enabled;
     }
 
     /// Build (or reuse) the current scene.
@@ -628,6 +788,7 @@ impl QmlEngine {
         let mut scene = Rc::new(crate::scene::build(
             self.root.as_ref(),
             &mut self.text_measurer,
+            &mut self.image_cache,
             width,
             height,
         ));
@@ -671,12 +832,35 @@ impl QmlEngine {
                     }
                 }
             }
+            for (node_id, (implicit_width, implicit_height)) in scene.implicit_sizes.clone() {
+                let node = self.state.borrow().node(node_id);
+                let Some(node) = node else {
+                    continue;
+                };
+                for (name, value) in [
+                    ("implicitWidth", implicit_width),
+                    ("implicitHeight", implicit_height),
+                ] {
+                    let current = node.property(name).as_f64().unwrap_or(0.0) as f32;
+                    if (current - value).abs() > 0.01 {
+                        let _ = self.state.borrow_mut().set_property_value(
+                            &node,
+                            name,
+                            Value::Number(value as f64),
+                            false,
+                            true,
+                        );
+                        changed = true;
+                    }
+                }
+            }
             if !changed || self.flush().is_err() {
                 break;
             }
             scene = Rc::new(crate::scene::build(
                 self.root.as_ref(),
                 &mut self.text_measurer,
+                &mut self.image_cache,
                 width,
                 height,
             ));
@@ -709,6 +893,16 @@ impl QmlEngine {
         if !self.search_paths.contains(&path) {
             self.search_paths.push(path);
         }
+    }
+
+    /// Registers an application-defined QML type implemented in Rust.
+    ///
+    /// Custom components are regular item-like objects in QML.  Their
+    /// generated trees use built-in QML types so the same implementation can
+    /// run on the native and web targets.
+    pub fn register_component(&mut self, component: CustomComponent) {
+        self.custom_components
+            .insert(component.name().to_string(), component);
     }
 
     pub fn quit_requested(&self) -> bool {
@@ -787,7 +981,7 @@ impl QmlEngine {
     pub fn notify_models_changed(&mut self) {
         {
             let mut state = self.state.borrow_mut();
-            state.repeaters_dirty = true;
+            state.all_views_dirty = true;
             state.bump_revision();
         }
         self.invalidate_all();
@@ -837,7 +1031,7 @@ impl QmlEngine {
                 if !is_js_script_import(import) {
                     self.add_import_path(base_dir.join(&import.uri));
                 }
-            } else if !builtins::accepts_module(&import.uri) {
+            } else if !builtins::accepts_module(&import.uri) && !self.unknown_type_placeholders {
                 return Err(Error::runtime(format!(
                     "unsupported module import '{}'",
                     import.uri
@@ -860,7 +1054,18 @@ impl QmlEngine {
             state.reverse_dependencies.clear();
             state.pending_signals.clear();
             state.pending_dynamic.clear();
-            state.repeaters_dirty = false;
+            state.custom_dirty.clear();
+            state.timer_commands.clear();
+            state.compiled_js.clear();
+            state.dirty_views.clear();
+            state.all_views_dirty = false;
+            state.scope_cache.clear();
+            state.bridge_cache.clear();
+            state.group_bridge_cache.clear();
+            state.external_bridge_cache.clear();
+            state.function_cache.clear();
+            state.signal_cache.clear();
+            state.property_js_cache.clear();
             state.tracking = None;
             state.quit_requested = false;
             state.suppress_animation = false;
@@ -879,6 +1084,8 @@ impl QmlEngine {
         self.js_module_loader.clear();
         self.timer_elapsed.clear();
         self.timer_started.clear();
+        self.when_owner_cache = None;
+        self.when_owner_count = 0;
         self.animation_states.clear();
         self.animation_from.clear();
         self.property_tweens.clear();
@@ -889,6 +1096,11 @@ impl QmlEngine {
         self.animation_bindings.clear();
         self.selection_anchors.clear();
         self.text_drag = None;
+        #[cfg(feature = "renderer")]
+        {
+            self.pointer_target = None;
+            self.flick_drag = None;
+        }
         self.frame_counters.clear();
 
         let component = ComponentInstance::new(base_dir.clone(), source_file.clone(), None);
@@ -908,14 +1120,33 @@ impl QmlEngine {
         parent: Option<&QmlObject>,
     ) -> Result<QmlObject> {
         let type_name = decl.type_name.clone();
-        if !builtins::is_builtin(&type_name) {
+        if let Some(file_decl) = self.resolve_embedded_type(&type_name)? {
+            let file_component = ComponentInstance::new(
+                component.base_dir.clone(),
+                Some(PathBuf::from("<qmlrs>/FileDialog.qml")),
+                Some(component.clone()),
+            );
+            self.install_js_imports(&file_decl.imports, &component.base_dir, &file_component)?;
+            let object =
+                self.create_object(&file_decl.decl, &file_component, extra.clone(), parent)?;
+            self.apply_instance_declaration(decl, &object, component, extra)?;
+            return Ok(object);
+        }
+        let custom_defaults = if builtins::is_builtin(&type_name) {
+            None
+        } else {
+            self.custom_components
+                .get(&type_name)
+                .map(|component| component.defaults().clone())
+        };
+        if !builtins::is_builtin(&type_name) && custom_defaults.is_none() {
             if let Some((file_decl, path)) =
                 self.resolve_component_type(&type_name, &component.base_dir)?
             {
                 let file_component = ComponentInstance::new(
                     path.parent().unwrap_or(Path::new(".")).to_path_buf(),
                     Some(path.clone()),
-                    None,
+                    Some(component.clone()),
                 );
                 self.install_js_imports(
                     &file_decl.imports,
@@ -927,18 +1158,50 @@ impl QmlEngine {
                 self.apply_instance_declaration(decl, &object, component, extra)?;
                 return Ok(object);
             }
-            return Err(Error::UnknownType(type_name));
+            if !self.unknown_type_placeholders {
+                return Err(Error::UnknownType(type_name));
+            }
         }
 
         let qml_model =
             (type_name == "ListModel").then(|| Rc::new(RefCell::new(QmlListModel::default())));
+        let is_custom = custom_defaults.is_some();
+        let is_placeholder = !builtins::is_builtin(&type_name) && !is_custom;
+        let mut properties = if is_placeholder {
+            let mut properties = builtins::default_properties("Rectangle");
+            for (name, value) in [
+                ("width", 120.0),
+                ("height", 32.0),
+                ("implicitWidth", 120.0),
+                ("implicitHeight", 32.0),
+            ] {
+                properties.insert(
+                    name.into(),
+                    PropertySlot::new(Value::Number(value), PropertyKind::Real),
+                );
+            }
+            properties
+        } else if is_custom {
+            builtins::item_default_properties()
+        } else {
+            builtins::default_properties(&type_name)
+        };
+        if let Some(defaults) = &custom_defaults {
+            for (name, value) in defaults {
+                properties.insert(
+                    name.clone(),
+                    PropertySlot::new(value.clone(), builtins::kind_for_value(value)),
+                );
+            }
+        }
 
         let id = self.state.borrow_mut().allocate_node_id();
         let mut data = ObjectData {
             id,
             qml_id: None,
             type_name: type_name.clone(),
-            properties: builtins::default_properties(&type_name),
+            source_line: decl.line,
+            properties,
             bindings: HashMap::new(),
             handlers: HashMap::new(),
             declared_signals: IndexMap::new(),
@@ -954,6 +1217,8 @@ impl QmlEngine {
             pending_assignments: Vec::new(),
             generated_children: Vec::new(),
             model_node: None,
+            custom_component: is_custom.then(|| type_name.clone()),
+            placeholder: is_placeholder,
         };
 
         // Property declarations before assignments, matching QML's shadowing
@@ -977,6 +1242,19 @@ impl QmlEngine {
 
         if type_name == "ListElement" {
             // ListElement roles are dynamic.  Every assignment defines a role.
+            for assignment in &decl.assignments {
+                if assignment.name != "id" && handler_signal_name(&assignment.name).is_none() {
+                    data.properties
+                        .entry(assignment.name.clone())
+                        .or_insert_with(|| PropertySlot::new(Value::Undefined, PropertyKind::Var));
+                }
+            }
+        }
+
+        if is_custom || is_placeholder {
+            // Custom component and placeholder properties are dynamic: every
+            // assignment names a property declared by the factory or unknown
+            // component, and must evaluate instead of failing the load.
             for assignment in &decl.assignments {
                 if assignment.name != "id" && handler_signal_name(&assignment.name).is_none() {
                     data.properties
@@ -1017,6 +1295,9 @@ impl QmlEngine {
             parent.inner.borrow_mut().children.push(object.clone());
         }
         self.state.borrow_mut().nodes.insert(id, object.clone());
+        if is_custom {
+            self.state.borrow_mut().mark_custom_dirty(id);
+        }
 
         let qml_id = object.data().qml_id.clone();
         if let Some(qml_id) = qml_id {
@@ -1068,6 +1349,7 @@ impl QmlEngine {
                         line: assignment.line,
                         parameters,
                         signal: assignment.name.clone(),
+                        scope_node: None,
                     });
                 continue;
             }
@@ -1122,7 +1404,10 @@ impl QmlEngine {
                 .inner
                 .borrow_mut()
                 .pending_assignments
-                .push(assignment.clone());
+                .push(PendingAssignment {
+                    assignment: assignment.clone(),
+                    scope_node: None,
+                });
         }
 
         if type_name != "Component" {
@@ -1155,9 +1440,13 @@ impl QmlEngine {
                 if is_identifier(candidate) {
                     object.inner.borrow_mut().qml_id = Some(candidate.to_string());
                     component.register_id(candidate, object);
+                    // Existing scope objects in this component may not know about
+                    // the new id yet; object bridges remain valid.
+                    self.state.borrow_mut().scope_cache.clear();
                 }
             }
         }
+        let instance_scope = Some(object.node_id());
         for assignment in &decl.assignments {
             if assignment.name == "id" {
                 continue;
@@ -1191,6 +1480,7 @@ impl QmlEngine {
                         line: assignment.line,
                         parameters,
                         signal: assignment.name.clone(),
+                        scope_node: instance_scope,
                     });
                 continue;
             }
@@ -1233,7 +1523,10 @@ impl QmlEngine {
                 .inner
                 .borrow_mut()
                 .pending_assignments
-                .push(assignment.clone());
+                .push(PendingAssignment {
+                    assignment: assignment.clone(),
+                    scope_node: instance_scope,
+                });
         }
         for child_decl in &decl.children {
             self.create_object(child_decl, component, extra.clone(), Some(object))?;
@@ -1258,10 +1551,13 @@ impl QmlEngine {
             data.default_property = Some(declaration.name.clone());
         }
         if let Some(default) = &declaration.default {
-            data.pending_assignments.push(Assignment {
-                name: declaration.name.clone(),
-                value: default.clone(),
-                line: declaration.line,
+            data.pending_assignments.push(PendingAssignment {
+                assignment: Assignment {
+                    name: declaration.name.clone(),
+                    value: default.clone(),
+                    line: declaration.line,
+                },
+                scope_node: None,
             });
         }
     }
@@ -1299,6 +1595,27 @@ impl QmlEngine {
         };
         self.js_module_cache.insert(key, module.clone());
         Ok(module)
+    }
+
+    /// Resolve runtime-provided components such as `FileDialog`.
+    ///
+    /// These are compiled into the qmlrs binary so applications can use the
+    /// type without shipping (or importing) an extra QML file.
+    fn resolve_embedded_type(&mut self, type_name: &str) -> Result<Option<Rc<ComponentFile>>> {
+        let (key, source) = match type_name {
+            "FileDialog" => ("FileDialog", include_str!("qml/FileDialog.qml")),
+            _ => return Ok(None),
+        };
+        if let Some(file) = self.embedded_components.get(key) {
+            return Ok(Some(file.clone()));
+        }
+        let document = parser::parse_document(source)?;
+        let file = Rc::new(ComponentFile {
+            decl: Rc::new(document.root),
+            imports: document.imports,
+        });
+        self.embedded_components.insert(key, file.clone());
+        Ok(Some(file))
     }
 
     fn resolve_component_type(
@@ -1341,7 +1658,7 @@ impl QmlEngine {
             }
             self.flush()?;
             self.rebuild_list_models();
-            self.state.borrow_mut().repeaters_dirty = true;
+            self.state.borrow_mut().all_views_dirty = true;
             self.flush()?;
             self.queue_completed(root);
             self.flush()
@@ -1364,7 +1681,9 @@ impl QmlEngine {
 
     fn install_pending_assignments(&mut self, node: &QmlObject) -> Result<()> {
         let assignments = std::mem::take(&mut node.inner.borrow_mut().pending_assignments);
-        for assignment in assignments {
+        for pending in assignments {
+            let assignment = pending.assignment;
+            let binding_scope = pending.scope_node;
             if node.type_name() == "StateChangeScript"
                 && (assignment.name == "script" || assignment.name == "source")
             {
@@ -1391,7 +1710,7 @@ impl QmlEngine {
                         line: assignment.line,
                         dependencies: Vec::new(),
                         evaluating: false,
-                        scope_node: None,
+                        scope_node: binding_scope,
                         state_owner: None,
                     },
                 );
@@ -1421,7 +1740,7 @@ impl QmlEngine {
                             line: assignment.line,
                             dependencies: Vec::new(),
                             evaluating: false,
-                            scope_node: None,
+                            scope_node: binding_scope,
                             state_owner: None,
                         },
                     );
@@ -1433,7 +1752,10 @@ impl QmlEngine {
                     for item in items {
                         match item {
                             ValueExpr::Binding(source) => {
-                                let value = self.evaluate_expression(node, source, &[])?;
+                                let scope_node = binding_scope
+                                    .and_then(|scope| self.state.borrow().node(scope))
+                                    .unwrap_or_else(|| node.clone());
+                                let value = self.evaluate_expression(&scope_node, source, &[])?;
                                 values.push(value);
                             }
                             ValueExpr::Object(decl) => {
@@ -1462,6 +1784,67 @@ impl QmlEngine {
     fn initialize_generated(&mut self, root: &QmlObject) -> Result<()> {
         for node in collect_subtree(root) {
             self.install_pending_assignments(&node)?;
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the declarative subtree of an application-defined component.
+    fn rebuild_custom_component(&mut self, node: &QmlObject) -> Result<()> {
+        let Some(name) = node.data().custom_component.clone() else {
+            return Ok(());
+        };
+        let properties: IndexMap<String, Value> = {
+            let data = node.data();
+            data.properties
+                .iter()
+                .map(|(name, slot)| (name.clone(), slot.value.clone()))
+                .collect()
+        };
+        let Some(component) = self.custom_components.get_mut(&name) else {
+            return Err(Error::runtime(format!(
+                "custom component '{name}' is no longer registered"
+            )));
+        };
+        let built = component.instantiate(&properties)?;
+
+        let previous = node.data().generated_children.clone();
+        for child in &previous {
+            self.state.borrow_mut().remove_subtree(child);
+        }
+        node.inner.borrow_mut().generated_children.clear();
+
+        let (instance, extra) = {
+            let data = node.data();
+            (data.component.clone(), data.extra_scope.clone())
+        };
+        let declaration = custom_node_declaration(&built)?;
+        let child = self.create_object(&declaration, &instance, extra, Some(node))?;
+        self.apply_custom_literals(&child, &built)?;
+        self.initialize_generated(&child)?;
+        node.inner.borrow_mut().generated_children.push(child);
+        self.state.borrow_mut().bump_revision();
+        Ok(())
+    }
+
+    /// Writes literal values directly instead of routing them through Boa.
+    /// Custom component trees are rebuilt on every tracked property change, so
+    /// avoiding a JavaScript parse per node keeps typing responsive.
+    fn apply_custom_literals(&mut self, object: &QmlObject, node: &CustomNode) -> Result<()> {
+        for (name, value) in node.properties() {
+            if matches!(value, Value::Undefined) {
+                continue;
+            }
+            self.state.borrow_mut().set_property_value(
+                object,
+                name,
+                value.clone(),
+                false,
+                false,
+            )?;
+        }
+        let children = object.children();
+        for (child, node) in children.iter().zip(node.children()) {
+            self.apply_custom_literals(child, node)?;
         }
         Ok(())
     }
@@ -1538,16 +1921,30 @@ impl QmlEngine {
 
             let refresh = {
                 let mut state = self.state.borrow_mut();
-                let refresh = state.repeaters_dirty;
-                state.repeaters_dirty = false;
-                refresh
+                if state.all_views_dirty {
+                    state.all_views_dirty = false;
+                    Some(true)
+                } else if state.dirty_views.is_empty() {
+                    None
+                } else {
+                    Some(false)
+                }
             };
-            if refresh {
-                self.refresh_views()?;
+            if let Some(all) = refresh {
+                self.refresh_views(all)?;
                 continue;
             }
 
             if self.update_when_states()? {
+                continue;
+            }
+
+            let custom = self.state.borrow_mut().pop_custom_dirty();
+            if let Some(id) = custom {
+                let node = self.state.borrow().node(id);
+                if let Some(node) = node {
+                    self.rebuild_custom_component(&node)?;
+                }
                 continue;
             }
 
@@ -1557,45 +1954,74 @@ impl QmlEngine {
     }
 
     fn update_when_states(&mut self) -> Result<bool> {
-        let owners: Vec<(QmlObject, Vec<(String, bool)>)> = {
-            let state = self.state.borrow();
-            state
-                .nodes
-                .values()
-                .filter_map(|node| {
-                    let Value::List(items) = node.property("states") else {
-                        return None;
-                    };
-                    let mut conditions = Vec::new();
-                    for item in items {
-                        let Some(candidate) = item.as_object() else {
-                            continue;
+        let node_count = self.state.borrow().nodes.len();
+        let needs_refresh = self.when_owner_cache.is_none()
+            || self.when_owner_count != node_count
+            || self.state.borrow().when_cache_dirty;
+        if needs_refresh {
+            let owners = {
+                let state = self.state.borrow();
+                state
+                    .nodes
+                    .values()
+                    .filter_map(|node| {
+                        let data = node.data();
+                        let Value::List(items) = data.property("states")? else {
+                            return None;
                         };
-                        if candidate.type_name() != "State" {
-                            continue;
+                        let mut conditions = Vec::new();
+                        for item in items {
+                            let Some(candidate) = item.as_object() else {
+                                continue;
+                            };
+                            if candidate.data().type_name != "State" {
+                                continue;
+                            }
+                            let name = candidate
+                                .data()
+                                .property("name")
+                                .map(Value::display_string)
+                                .unwrap_or_default();
+                            conditions.push((candidate.clone(), name));
                         }
-                        conditions.push((
-                            candidate.property("name").display_string(),
-                            candidate.property("when").as_bool().unwrap_or(false),
-                        ));
-                    }
-                    (!conditions.is_empty()).then(|| (node.clone(), conditions))
-                })
-                .collect()
+                        (!conditions.is_empty()).then(|| (node.clone(), conditions))
+                    })
+                    .collect()
+            };
+            self.when_owner_cache = Some(owners);
+            self.when_owner_count = node_count;
+            self.state.borrow_mut().when_cache_dirty = false;
+        }
+        let Some(owners) = self.when_owner_cache.clone() else {
+            return Ok(false);
         };
+        if owners.is_empty() {
+            return Ok(false);
+        }
 
         let mut changed = false;
         for (owner, conditions) in owners {
             let desired = conditions
-                .into_iter()
-                .find(|(_, active)| *active)
-                .map(|(name, _)| name);
+                .iter()
+                .find(|(candidate, _)| {
+                    candidate
+                        .data()
+                        .property("when")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .map(|(_, name)| name.clone());
             let previous = self.when_states.get(&owner.node_id()).cloned();
             if previous == Some(desired.clone()) {
                 continue;
             }
             if let Some(name) = desired.clone() {
-                if owner.property("state").display_string() != name {
+                let current = owner
+                    .data()
+                    .property("state")
+                    .map(Value::display_string)
+                    .unwrap_or_default();
+                if current != name {
                     self.state.borrow_mut().set_property_value(
                         &owner,
                         "state",
@@ -1607,9 +2033,12 @@ impl QmlEngine {
                 }
                 self.when_states.insert(owner.node_id(), Some(name));
             } else {
-                let reset = previous
-                    .flatten()
-                    .is_some_and(|name| owner.property("state").display_string() == name);
+                let current = owner
+                    .data()
+                    .property("state")
+                    .map(Value::display_string)
+                    .unwrap_or_default();
+                let reset = previous.flatten().is_some_and(|name| current == name);
                 if reset {
                     self.state.borrow_mut().set_property_value(
                         &owner,
@@ -2175,32 +2604,69 @@ impl QmlEngine {
                 }
             }
             let source = strip_block(&handler.source);
-            js::eval_handler(&mut self.context, &self.state, &node, &source, &args).map_err(
-                |error| {
-                    Error::runtime(format!(
-                        "{}:{} handler '{}' failed: {error}",
-                        node.source_label(),
-                        handler.line,
-                        handler.signal
-                    ))
-                },
-            )?;
+            let scope_node = handler
+                .scope_node
+                .and_then(|id| self.state.borrow().node(id))
+                .unwrap_or_else(|| node.clone());
+            js::eval_handler_scoped(
+                &mut self.context,
+                &self.state,
+                &scope_node,
+                &node,
+                &source,
+                &args,
+            )
+            .map_err(|error| {
+                Error::runtime(format!(
+                    "{}:{} handler '{}' failed: {error}",
+                    node.source_label(),
+                    handler.line,
+                    handler.signal
+                ))
+            })?;
         }
         Ok(())
     }
 
-    fn refresh_views(&mut self) -> Result<()> {
+    fn refresh_views(&mut self, all: bool) -> Result<()> {
+        // Process views in tree order. A rebuilt ListView replaces its generated
+        // children, so stale nested views are skipped by the attachment check
+        // and their replacements are handled in the next flush.
+        let dirty: HashSet<u64> = if all {
+            let mut state = self.state.borrow_mut();
+            state.dirty_views.clear();
+            HashSet::new()
+        } else {
+            self.state.borrow_mut().dirty_views.drain().collect()
+        };
         let views: Vec<QmlObject> = self
-            .state
-            .borrow()
-            .nodes
-            .values()
-            .filter(|node| matches!(node.type_name().as_str(), "Repeater" | "ListView"))
-            .cloned()
+            .root
+            .as_ref()
+            .map(collect_subtree)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|node| {
+                matches!(
+                    node.type_name().as_str(),
+                    "Repeater" | "ListView" | "TreeView"
+                )
+            })
             .collect();
-
         for view in views {
-            let is_list_view = view.type_name() == "ListView";
+            if !all && !dirty.contains(&view.node_id()) {
+                continue;
+            }
+            if self.state.borrow().node(view.node_id()).is_none() {
+                continue;
+            }
+            self.refresh_view(&view)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_view(&mut self, view: &QmlObject) -> Result<()> {
+        {
+            let is_list_view = matches!(view.type_name().as_str(), "ListView" | "TreeView");
             let old = view.data().generated_children.clone();
             let old_count = old.len();
             for child in &old {
@@ -2227,8 +2693,8 @@ impl QmlEngine {
                         view.id().unwrap_or_default()
                     ));
                 }
-                self.set_view_count(&view, 0);
-                continue;
+                self.set_view_count(view, 0);
+                return Ok(());
             };
 
             let parent = if is_list_view {
@@ -2279,7 +2745,7 @@ impl QmlEngine {
                     let repeater_position = parent_data
                         .children
                         .iter()
-                        .position(|child| child == &view)
+                        .position(|child| child == view)
                         .map(|position| position + 1)
                         .unwrap_or(parent_data.children.len());
                     for child in &generated {
@@ -2293,7 +2759,7 @@ impl QmlEngine {
                 }
             }
             view.inner.borrow_mut().generated_children = generated;
-            self.set_view_count(&view, row_count);
+            self.set_view_count(view, row_count);
             self.state.borrow_mut().bump_revision();
         }
         Ok(())
@@ -2310,16 +2776,16 @@ impl QmlEngine {
                 true,
             );
         }
-        if view.type_name() == "ListView" {
-            let first_child = view.data().generated_children.first().cloned();
-            if let Some(first) = first_child {
-                let first_height = first.property("height").as_f64().unwrap_or(0.0);
+        if matches!(view.type_name().as_str(), "ListView" | "TreeView") {
+            let children = view.data().generated_children.clone();
+            if !children.is_empty() {
                 let spacing = view.property("spacing").as_f64().unwrap_or(0.0);
-                let total = if count == 0 {
-                    0.0
-                } else {
-                    count as f64 * first_height + (count.saturating_sub(1)) as f64 * spacing
-                };
+                let rows = children.len();
+                let total = children
+                    .iter()
+                    .map(|child| child.property("height").as_f64().unwrap_or(0.0))
+                    .sum::<f64>()
+                    + rows.saturating_sub(1) as f64 * spacing;
                 let _ = self.state.borrow_mut().set_property_value(
                     view,
                     "contentHeight",
@@ -2784,6 +3250,16 @@ impl QmlEngine {
         let delta_ms = delta.as_secs_f64() * 1000.0;
         let mut fired = self.advance_animations(delta_ms)?;
         fired |= self.advance_tweens(delta_ms)?;
+        let timer_commands = std::mem::take(&mut self.state.borrow_mut().timer_commands);
+        for command in timer_commands {
+            // `start()` and `restart()` both reset the accumulated time.  When
+            // the call starts a stopped timer, also clear the started flag so
+            // `triggeredOnStart` fires for the new run.
+            self.timer_elapsed.insert(command.node, 0.0);
+            if !command.was_running {
+                self.timer_started.insert(command.node, false);
+            }
+        }
         let timers: Vec<QmlObject> = self
             .state
             .borrow()
@@ -2867,6 +3343,8 @@ impl QmlEngine {
                 let Some(node) = self.state.borrow().node(area.node_id) else {
                     return Ok(false);
                 };
+                let (local_x, local_y) = area.transform.inverse().apply(x, y);
+                self.set_mouse_position(&node, local_x - area.bounds.x, local_y - area.bounds.y)?;
                 self.pointer_target = Some(area.node_id);
                 self.state.borrow_mut().set_property_value(
                     &node,
@@ -2898,11 +3376,32 @@ impl QmlEngine {
                 Ok(true)
             }
             InputKind::ListView => Ok(false),
+            InputKind::Flickable => {
+                self.clear_focus()?;
+                let Some(node) = self.state.borrow().node(area.node_id) else {
+                    return Ok(false);
+                };
+                if !node.property("interactive").as_bool().unwrap_or(true) {
+                    return Ok(false);
+                }
+                self.pointer_target = None;
+                self.flick_drag = Some(FlickDrag {
+                    node: area.node_id,
+                    start_x: x,
+                    start_y: y,
+                    content_x: node.property("contentX").as_f64().unwrap_or(0.0),
+                    content_y: node.property("contentY").as_f64().unwrap_or(0.0),
+                });
+                Ok(true)
+            }
         }
     }
 
     #[cfg(feature = "renderer")]
     pub fn pointer_released(&mut self, x: f32, y: f32) -> Result<bool> {
+        if self.flick_drag.take().is_some() {
+            return Ok(true);
+        }
         if self.text_drag.take().is_some() {
             return Ok(true);
         }
@@ -2912,6 +3411,16 @@ impl QmlEngine {
         let Some(node) = self.state.borrow().node(target) else {
             return Ok(false);
         };
+        if let Some(area) = self
+            .scene()
+            .input_areas
+            .iter()
+            .find(|area| area.node_id == target)
+            .cloned()
+        {
+            let (local_x, local_y) = area.transform.inverse().apply(x, y);
+            self.set_mouse_position(&node, local_x - area.bounds.x, local_y - area.bounds.y)?;
+        }
         self.state.borrow_mut().set_property_value(
             &node,
             "pressed",
@@ -2940,6 +3449,29 @@ impl QmlEngine {
     }
 
     #[cfg(feature = "renderer")]
+    fn set_mouse_position(&mut self, node: &QmlObject, x: f32, y: f32) -> Result<()> {
+        if node.has_property("mouseX") {
+            self.state.borrow_mut().set_property_value(
+                node,
+                "mouseX",
+                Value::Number(x as f64),
+                false,
+                true,
+            )?;
+        }
+        if node.has_property("mouseY") {
+            self.state.borrow_mut().set_property_value(
+                node,
+                "mouseY",
+                Value::Number(y as f64),
+                false,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "renderer")]
     pub fn pointer_moved(&mut self, x: f32, y: f32) -> Result<bool> {
         use crate::scene::InputKind;
         let scene = self.scene();
@@ -2963,8 +3495,45 @@ impl QmlEngine {
                 changed = true;
             }
         }
+        if let Some(drag) = self.flick_drag {
+            let area = scene
+                .input_areas
+                .iter()
+                .find(|area| area.node_id == drag.node && area.kind == InputKind::Flickable)
+                .cloned();
+            let node = { self.state.borrow().node(drag.node) };
+            if let (Some(area), Some(node)) = (area, node) {
+                let room_x = (area.content_width - area.bounds.width).max(0.0) as f64;
+                let room_y = (area.content_height - area.bounds.height).max(0.0) as f64;
+                let content_x = (drag.content_x - (x - drag.start_x) as f64).clamp(0.0, room_x);
+                let content_y = (drag.content_y - (y - drag.start_y) as f64).clamp(0.0, room_y);
+                let previous_x = node.property("contentX").as_f64().unwrap_or(0.0);
+                let previous_y = node.property("contentY").as_f64().unwrap_or(0.0);
+                if (content_x - previous_x).abs() > f64::EPSILON {
+                    self.state.borrow_mut().set_property_value(
+                        &node,
+                        "contentX",
+                        Value::Number(content_x),
+                        false,
+                        true,
+                    )?;
+                    changed = true;
+                }
+                if (content_y - previous_y).abs() > f64::EPSILON {
+                    self.state.borrow_mut().set_property_value(
+                        &node,
+                        "contentY",
+                        Value::Number(content_y),
+                        false,
+                        true,
+                    )?;
+                    changed = true;
+                }
+            }
+        }
         let mut updates = Vec::new();
         let mut seen = HashSet::new();
+        let pointer_target = self.pointer_target;
         for area in &scene.input_areas {
             if area.kind != InputKind::MouseArea || !seen.insert(area.node_id) {
                 continue;
@@ -2972,13 +3541,58 @@ impl QmlEngine {
             let (local_x, local_y) = area.transform.inverse().apply(x, y);
             let inside = area.bounds.contains(local_x, local_y)
                 && area.clip.map(|clip| clip.contains(x, y)).unwrap_or(true);
-            updates.push((area.node_id, inside));
+            updates.push((
+                area.node_id,
+                inside,
+                local_x - area.bounds.x,
+                local_y - area.bounds.y,
+                pointer_target == Some(area.node_id),
+            ));
         }
-        for (id, inside) in updates {
+        for (id, inside, local_x, local_y, is_pressed) in updates {
             let Some(node) = self.state.borrow().node(id) else {
                 continue;
             };
-            if node.property("containsMouse").as_bool() != Some(inside) {
+            let previous = node.property("containsMouse").as_bool();
+            let hover_enabled = node.property("hoverEnabled").as_bool().unwrap_or(false);
+            if inside || is_pressed {
+                if let Some(mouse_x) = node.property("mouseX").as_f64() {
+                    if (mouse_x - local_x as f64).abs() > f64::EPSILON {
+                        self.state.borrow_mut().set_property_value(
+                            &node,
+                            "mouseX",
+                            Value::Number(local_x as f64),
+                            false,
+                            true,
+                        )?;
+                        changed = true;
+                    }
+                }
+                if let Some(mouse_y) = node.property("mouseY").as_f64() {
+                    if (mouse_y - local_y as f64).abs() > f64::EPSILON {
+                        self.state.borrow_mut().set_property_value(
+                            &node,
+                            "mouseY",
+                            Value::Number(local_y as f64),
+                            false,
+                            true,
+                        )?;
+                        changed = true;
+                    }
+                }
+                if hover_enabled || is_pressed {
+                    if inside && previous != Some(true) {
+                        self.state
+                            .borrow_mut()
+                            .queue_signal(id, "entered", Vec::new());
+                    }
+                    self.state
+                        .borrow_mut()
+                        .queue_signal(id, "positionChanged", Vec::new());
+                    changed = true;
+                }
+            }
+            if previous != Some(inside) {
                 self.state.borrow_mut().set_property_value(
                     &node,
                     "containsMouse",
@@ -2986,6 +3600,53 @@ impl QmlEngine {
                     false,
                     true,
                 )?;
+                if hover_enabled && !inside {
+                    self.state
+                        .borrow_mut()
+                        .queue_signal(id, "exited", Vec::new());
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.flush()?;
+        }
+        Ok(changed)
+    }
+
+    /// Clears hover state when the pointer leaves the window.
+    #[cfg(feature = "renderer")]
+    pub fn pointer_exited(&mut self) -> Result<bool> {
+        use crate::scene::InputKind;
+        let ids: Vec<u64> = self
+            .scene()
+            .input_areas
+            .iter()
+            .filter(|area| area.kind == InputKind::MouseArea)
+            .map(|area| area.node_id)
+            .collect();
+        let mut changed = false;
+        let mut seen = HashSet::new();
+        for id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(node) = self.state.borrow().node(id) else {
+                continue;
+            };
+            if node.property("containsMouse").as_bool() == Some(true) {
+                self.state.borrow_mut().set_property_value(
+                    &node,
+                    "containsMouse",
+                    Value::Bool(false),
+                    false,
+                    true,
+                )?;
+                if node.property("hoverEnabled").as_bool() == Some(true) {
+                    self.state
+                        .borrow_mut()
+                        .queue_signal(id, "exited", Vec::new());
+                }
                 changed = true;
             }
         }
@@ -2998,28 +3659,69 @@ impl QmlEngine {
     #[cfg(feature = "renderer")]
     pub fn pointer_wheel(&mut self, x: f32, y: f32, delta: f32) -> Result<bool> {
         use crate::scene::InputKind;
-        let Some(area) = self.scene().input_at(x, y, InputKind::ListView).cloned() else {
-            return Ok(false);
-        };
-        let Some(node) = self.state.borrow().node(area.node_id) else {
-            return Ok(false);
-        };
-        let content_y = node.property("contentY").as_f64().unwrap_or(0.0);
-        let content_height = node.property("contentHeight").as_f64().unwrap_or(0.0);
-        let height = node.property("height").as_f64().unwrap_or(0.0);
-        let next = (content_y - delta as f64 * 48.0).clamp(0.0, (content_height - height).max(0.0));
-        if (next - content_y).abs() < f64::EPSILON {
-            return Ok(false);
+        let scene = self.scene();
+        let candidates: Vec<_> = scene
+            .input_areas
+            .iter()
+            .rev()
+            .filter(|area| matches!(area.kind, InputKind::ListView | InputKind::Flickable))
+            .filter(|area| {
+                let (local_x, local_y) = area.transform.inverse().apply(x, y);
+                area.bounds.contains(local_x, local_y)
+                    && area.clip.map(|clip| clip.contains(x, y)).unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        for area in candidates {
+            let Some(node) = self.state.borrow().node(area.node_id) else {
+                continue;
+            };
+            let content_y = node.property("contentY").as_f64().unwrap_or(0.0);
+            let content_height = node
+                .property("contentHeight")
+                .as_f64()
+                .unwrap_or(0.0)
+                .max(area.content_height as f64);
+            let height = node
+                .property("height")
+                .as_f64()
+                .unwrap_or(area.bounds.height as f64);
+            let max = (content_height - height).max(0.0);
+            let next = (content_y - delta as f64 * 48.0).clamp(0.0, max);
+            if (next - content_y).abs() < f64::EPSILON {
+                // At the bounds: fall through so an enclosing Flickable can
+                // continue scrolling, like Qt's wheel propagation.
+                continue;
+            }
+            self.state.borrow_mut().set_property_value(
+                &node,
+                "contentY",
+                Value::Number(next),
+                false,
+                true,
+            )?;
+            self.flush()?;
+            return Ok(true);
         }
-        self.state.borrow_mut().set_property_value(
-            &node,
-            "contentY",
-            Value::Number(next),
-            false,
-            true,
-        )?;
-        self.flush()?;
-        Ok(true)
+        Ok(false)
+    }
+
+    /// Cursor shape of the topmost mouse-aware item, using the Qt
+    /// `Qt::CursorShape` enum.  `None` leaves the platform cursor unchanged.
+    #[cfg(feature = "renderer")]
+    pub fn cursor_shape_at(&mut self, x: f32, y: f32) -> Option<u32> {
+        use crate::scene::InputKind;
+        let scene = self.scene();
+        let area = scene.hit_test(x, y)?;
+        match area.kind {
+            InputKind::MouseArea => {
+                let node = self.state.borrow().node(area.node_id)?;
+                let shape = node.property("cursorShape").as_i64().unwrap_or(0);
+                (shape != 0).then_some(shape as u32)
+            }
+            InputKind::TextInput => Some(4),
+            _ => None,
+        }
     }
 
     #[cfg(feature = "renderer")]
@@ -3235,6 +3937,19 @@ impl QmlEngine {
             return Ok(true);
         }
 
+        if control && matches!(key, "Home" | "End") {
+            let target = if key == "Home" { 0 } else { char_count };
+            self.set_text_cursor(&node, target, shift)?;
+            self.flush()?;
+            return Ok(true);
+        }
+
+        if matches!(key, "Tab") && node.type_name() == "TextEdit" {
+            let (start, end) = selection.unwrap_or((cursor, cursor));
+            self.edit_text(&node, start, end, "    ")?;
+            return Ok(true);
+        }
+
         let edit_range = match key {
             "Backspace" => Some(selection.unwrap_or_else(|| (cursor.saturating_sub(1), cursor))),
             "Delete" => Some(selection.unwrap_or((cursor, (cursor + 1).min(char_count)))),
@@ -3257,8 +3972,22 @@ impl QmlEngine {
         }
 
         let new_cursor = match key {
+            "Left" if control => cursor_previous_word(&text, cursor),
+            "Right" if control => cursor_next_word(&text, cursor),
             "Left" => cursor.saturating_sub(1),
             "Right" => (cursor + 1).min(char_count),
+            "Up" if node.type_name() == "TextEdit" => {
+                vertical_cursor_move(&text, cursor, -1, char_count)
+            }
+            "Down" if node.type_name() == "TextEdit" => {
+                vertical_cursor_move(&text, cursor, 1, char_count)
+            }
+            "PageUp" if node.type_name() == "TextEdit" => {
+                page_cursor_move(&text, cursor, -16, char_count)
+            }
+            "PageDown" if node.type_name() == "TextEdit" => {
+                page_cursor_move(&text, cursor, 16, char_count)
+            }
             "Home" => line_home(&text, cursor),
             "End" => line_end(&text, cursor),
             "Return" | "Enter" => {
@@ -3271,6 +4000,89 @@ impl QmlEngine {
             _ => return Ok(false),
         };
         self.set_text_cursor(&node, new_cursor, shift)?;
+        self.flush()?;
+        Ok(true)
+    }
+
+    /// Dispatches a key press to active `Shortcut` objects.
+    ///
+    /// Returns `true` when a shortcut matched and its `activated` (or
+    /// `activatedAmbiguously`) signal was queued.  The window host calls this
+    /// before routing the key to a focused text input.
+    pub fn handle_shortcut(
+        &mut self,
+        key: &str,
+        shift: bool,
+        control: bool,
+        alt: bool,
+        meta: bool,
+        repeat: bool,
+    ) -> Result<bool> {
+        let key = normalize_shortcut_key(key);
+        if key.is_empty() {
+            return Ok(false);
+        }
+        let primary = control || meta;
+        let shortcuts: Vec<QmlObject> = {
+            let state = self.state.borrow();
+            state
+                .nodes
+                .values()
+                .filter(|node| node.data().type_name == "Shortcut")
+                .cloned()
+                .collect()
+        };
+        let mut matched = Vec::new();
+        for node in shortcuts {
+            let data = node.data();
+            if !data
+                .property("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            if repeat
+                && !data
+                    .property("autoRepeat")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+            {
+                continue;
+            }
+            let sequence_matches =
+                |sequence: &str| shortcut_sequence_matches(sequence, &key, primary, shift, alt);
+            let mut matches = data
+                .property("sequence")
+                .and_then(Value::as_str)
+                .is_some_and(sequence_matches);
+            if !matches {
+                if let Some(Value::List(sequences)) = data.property("sequences") {
+                    matches = sequences
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(sequence_matches);
+                }
+            }
+            drop(data);
+            if matches {
+                matched.push(node);
+            }
+        }
+        if matched.is_empty() {
+            return Ok(false);
+        }
+        let signal = if matched.len() == 1 {
+            "activated"
+        } else {
+            "activatedAmbiguously"
+        };
+        {
+            let mut state = self.state.borrow_mut();
+            for node in &matched {
+                state.queue_signal(node.node_id(), signal.to_string(), Vec::new());
+            }
+        }
         self.flush()?;
         Ok(true)
     }
@@ -3616,6 +4428,31 @@ fn collect_subtree(root: &QmlObject) -> Vec<QmlObject> {
     result
 }
 
+/// Validates a custom component tree and turns it into ordinary QML
+/// declarations so it goes through the same object creation and layout paths.
+fn custom_node_declaration(node: &CustomNode) -> Result<ObjectDecl> {
+    if !builtins::is_builtin(node.type_name()) {
+        return Err(Error::runtime(format!(
+            "custom components may only emit built-in QML types, got '{}'",
+            node.type_name()
+        )));
+    }
+    let children = node
+        .children()
+        .iter()
+        .map(custom_node_declaration)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ObjectDecl {
+        type_name: node.type_name().to_string(),
+        assignments: Vec::new(),
+        properties: Vec::new(),
+        signals: Vec::new(),
+        functions: Vec::new(),
+        children,
+        line: 0,
+    })
+}
+
 #[cfg(feature = "renderer")]
 fn text_selection_range(node: &QmlObject) -> Option<(usize, usize)> {
     let start = node.property("selectionStart").as_i64().unwrap_or(-1);
@@ -3647,6 +4484,76 @@ fn line_end(text: &str, cursor: usize) -> usize {
         .map(|offset| byte + offset)
         .unwrap_or(text.len());
     text[..end].chars().count()
+}
+
+#[cfg(feature = "renderer")]
+fn page_cursor_move(text: &str, cursor: usize, delta: i32, char_count: usize) -> usize {
+    let moved = vertical_cursor_move(text, cursor, delta, char_count);
+    if moved == cursor {
+        if delta < 0 {
+            0
+        } else {
+            char_count
+        }
+    } else {
+        moved
+    }
+}
+
+#[cfg(feature = "renderer")]
+fn vertical_cursor_move(text: &str, cursor: usize, delta: i32, char_count: usize) -> usize {
+    if delta == 0 {
+        return cursor;
+    }
+    let mut line_start = line_home(text, cursor);
+    let mut line_last = line_end(text, cursor);
+    let column = cursor.saturating_sub(line_start);
+    if delta < 0 {
+        for _ in 0..(-delta) {
+            if line_start == 0 {
+                return cursor;
+            }
+            let previous_end = line_start - 1;
+            line_start = line_home(text, previous_end);
+            line_last = previous_end;
+        }
+    } else {
+        for _ in 0..delta {
+            if line_last >= char_count {
+                return cursor;
+            }
+            let next_start = line_last + 1;
+            line_start = next_start;
+            line_last = line_end(text, next_start);
+        }
+    }
+    line_start + column.min(line_last.saturating_sub(line_start))
+}
+
+#[cfg(feature = "renderer")]
+fn cursor_previous_word(text: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = cursor.min(chars.len());
+    while index > 0 && chars[index - 1].is_whitespace() {
+        index -= 1;
+    }
+    while index > 0 && !chars[index - 1].is_whitespace() {
+        index -= 1;
+    }
+    index
+}
+
+#[cfg(feature = "renderer")]
+fn cursor_next_word(text: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = cursor.min(chars.len());
+    while index < chars.len() && !chars[index].is_whitespace() {
+        index += 1;
+    }
+    while index < chars.len() && chars[index].is_whitespace() {
+        index += 1;
+    }
+    index
 }
 
 #[cfg(feature = "renderer")]
@@ -3750,4 +4657,71 @@ fn strip_block(source: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn normalize_shortcut_key(key: &str) -> String {
+    let trimmed = key.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "esc" | "escape" => "Escape".to_string(),
+        "return" | "enter" => "Enter".to_string(),
+        "del" | "delete" => "Delete".to_string(),
+        "bksp" | "backspace" => "Backspace".to_string(),
+        "tab" => "Tab".to_string(),
+        "space" | " " => "Space".to_string(),
+        "left" | "arrowleft" => "Left".to_string(),
+        "right" | "arrowright" => "Right".to_string(),
+        "up" | "arrowup" => "Up".to_string(),
+        "down" | "arrowdown" => "Down".to_string(),
+        "pgup" | "pageup" => "PageUp".to_string(),
+        "pgdown" | "pagedown" => "PageDown".to_string(),
+        "home" => "Home".to_string(),
+        "end" => "End".to_string(),
+        "ins" | "insert" => "Insert".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+fn parse_shortcut_sequence(sequence: &str) -> Option<(bool, bool, bool, String)> {
+    let parts: Vec<&str> = sequence
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let (key, modifiers) = parts.split_last()?;
+    let mut primary = false;
+    let mut shift = false;
+    let mut alt = false;
+    for modifier in modifiers {
+        match modifier.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "cmd" | "command" | "meta" | "super" | "win" => {
+                primary = true;
+            }
+            "shift" => shift = true,
+            "alt" | "option" | "opt" => alt = true,
+            _ => return None,
+        }
+    }
+    let key = normalize_shortcut_key(key);
+    if key.is_empty() {
+        return None;
+    }
+    Some((primary, shift, alt, key))
+}
+
+fn shortcut_sequence_matches(
+    sequence: &str,
+    key: &str,
+    primary: bool,
+    shift: bool,
+    alt: bool,
+) -> bool {
+    let Some((expected_primary, expected_shift, expected_alt, expected_key)) =
+        parse_shortcut_sequence(sequence)
+    else {
+        return false;
+    };
+    expected_key.eq_ignore_ascii_case(key)
+        && expected_primary == primary
+        && expected_shift == shift
+        && expected_alt == alt
 }

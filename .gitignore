@@ -1,6 +1,6 @@
-/target
-/examples/*/dist
-/crates/qmlrs-wasm/target
+/apps/*/dist
 /crates/qmlrs-wasm/Cargo.lock
+/examples/*/dist
+**/target
 *.swp
 *~

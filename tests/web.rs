@@ -94,6 +94,7 @@ name = "Demo Project"
 entry = "Main.qml"
 title = "Demo"
 backend = "backend.rs"
+components = "components.rs"
 
 [imports]
 paths = ["../common", "vendor"]
@@ -113,6 +114,7 @@ js-imports = "qt"
     assert!(manifest.minify);
     assert_eq!(manifest.import_mode, WebImportMode::QtStyle);
     assert_eq!(manifest.backend, Some(PathBuf::from("backend.rs")));
+    assert_eq!(manifest.components, Some(PathBuf::from("components.rs")));
     assert_eq!(
         manifest.import_paths,
         vec![PathBuf::from("../common"), PathBuf::from("vendor")]
@@ -155,6 +157,13 @@ fn every_example_builds_and_boots_for_web() {
         if name == "todo" {
             continue;
         }
+        // Any example with a Rust backend (such as the editor) requires the
+        // wasm target for its web build.
+        let manifest = load_project(&directory).expect("example manifest parses");
+        if manifest.backend.is_some() && !wasm_target_installed() {
+            eprintln!("skipping {name} web build: wasm32-unknown-unknown is unavailable");
+            continue;
+        }
         let (_output, report) = build_example(name, false);
         assert!(report.component_count >= 1, "{name} produced no components");
         for file in ["index.html", "styles.css", "qmlrs-runtime.js", "project.js"] {
@@ -177,6 +186,48 @@ fn every_example_builds_and_boots_for_web() {
     assert!(
         built >= 9,
         "expected at least nine web examples, got {built}"
+    );
+}
+
+#[test]
+fn web_sibling_anchors_use_the_referenced_edges() {
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("Main.qml"),
+        r##"
+        import QtQuick 2.15
+        Item {
+            width: 300
+            height: 200
+            Rectangle { id: first; x: 10; y: 20; width: 100; height: 50 }
+            Rectangle {
+                id: second
+                anchors.left: first.right
+                anchors.top: first.bottom
+                width: 30
+                height: 30
+            }
+            Rectangle {
+                id: third
+                anchors.left: second.right
+                anchors.top: second.bottom
+                width: 20
+                height: 20
+            }
+        }
+        "##,
+    );
+    let (_output, report) = build(project.path(), "Main.qml", WebImportMode::Esm, false);
+    let Some(output) = run_harness(&report.output_dir, "anchors") else {
+        return;
+    };
+    assert!(
+        output.contains("\"x\":110") && output.contains("\"y\":70"),
+        "web sibling anchors were wrong: {output}"
+    );
+    assert!(
+        output.contains("\"x3\":140") && output.contains("\"y3\":100"),
+        "chained web anchors were wrong: {output}"
     );
 }
 
@@ -273,6 +324,84 @@ fn todo_web_bundle_runs_the_shared_rust_backend() {
     assert!(
         output.contains("\"rows\":4"),
         "todo backend result was {output}"
+    );
+}
+
+#[test]
+fn editor_application_builds_for_web_and_boots() {
+    if !wasm_target_installed() {
+        eprintln!("skipping WASM editor test: wasm32-unknown-unknown target is unavailable");
+        return;
+    }
+    let project = manifest_dir().join("apps/editor");
+    let output = tempfile::tempdir().expect("tempdir");
+    let report = build_web(&project, Some(output.path().join("dist")), Some(false))
+        .expect("editor application builds for web");
+    assert!(
+        report.wasm.is_some(),
+        "editor wasm artifact was not reported"
+    );
+    for file in [
+        "index.html",
+        "styles.css",
+        "qmlrs-runtime.js",
+        "project.js",
+        "app.wasm",
+        "qmlrs-wasm.js",
+    ] {
+        assert!(
+            report.output_dir.join(file).exists(),
+            "editor bundle is missing {file}"
+        );
+    }
+    let project_js = fs::read_to_string(report.output_dir.join("project.js")).unwrap();
+    assert!(
+        project_js.contains("\"selectionBounds\", \"var\", \"[]\""),
+        "array property defaults must survive web compilation"
+    );
+    let Some(output) = run_harness(&report.output_dir, "smoke") else {
+        return;
+    };
+    assert!(
+        output.contains("ok"),
+        "editor bundle did not boot: {output}"
+    );
+    let Some(output) = run_harness(&report.output_dir, "editor-highlight") else {
+        return;
+    };
+    assert!(
+        output.contains("ok"),
+        "editor syntax overlay failed in the browser runtime: {output}"
+    );
+    let Some(output) = run_harness(&report.output_dir, "editor-panels") else {
+        return;
+    };
+    assert!(
+        output.contains("\"width\":") && output.contains("\"contentY\":"),
+        "editor panels did not scroll and resize in the browser runtime: {output}"
+    );
+}
+
+#[test]
+fn custom_rust_components_run_in_the_web_runtime() {
+    if !wasm_target_installed() {
+        eprintln!("skipping WASM custom component test: target is unavailable");
+        return;
+    }
+    let project = manifest_dir().join("tests/fixtures/components-project");
+    let output = tempfile::tempdir().expect("tempdir");
+    let report = build_web(&project, Some(output.path().join("dist")), Some(false))
+        .expect("custom component project builds for web");
+    assert!(
+        report.wasm.is_some(),
+        "a project with components.rs must produce a wasm bundle"
+    );
+    let Some(output) = run_harness(&report.output_dir, "custom") else {
+        return;
+    };
+    assert!(
+        output.contains("ok"),
+        "custom component bundle failed: {output}"
     );
 }
 
@@ -513,6 +642,44 @@ fn web_models_states_and_behavior_run() {
 }
 
 #[test]
+fn generated_native_host_enables_native_dialogs_only_when_needed() {
+    let editor = generate_native_host(&manifest_dir().join("apps/editor"))
+        .expect("editor native host generates");
+    let cargo = fs::read_to_string(editor.join("Cargo.toml")).unwrap();
+    assert!(
+        cargo.contains("native-dialogs"),
+        "editor host must enable the XDG file dialog support"
+    );
+    assert!(
+        cargo.contains("[profile.dev]") && cargo.contains("opt-level = 2"),
+        "native hosts must use the optimized development profile"
+    );
+
+    let counter = generate_native_host(&manifest_dir().join("examples/counter"))
+        .expect("counter native host generates");
+    let cargo = fs::read_to_string(counter.join("Cargo.toml")).unwrap();
+    assert!(
+        !cargo.contains("native-dialogs"),
+        "projects without FileDialog should not link the portal client"
+    );
+}
+
+#[test]
+fn generated_native_host_installs_application_components() {
+    let generated = generate_native_host(&manifest_dir().join("tests/fixtures/components-project"))
+        .expect("components native host generates");
+    let main = fs::read_to_string(generated.join("src/main.rs")).unwrap();
+    assert!(
+        main.contains("mod components;"),
+        "components module missing"
+    );
+    assert!(
+        main.contains("components::install(&mut engine);"),
+        "components install call missing"
+    );
+}
+
+#[test]
 fn generated_native_host_wires_backend_import_paths_and_entry() {
     let generated = generate_native_host(&manifest_dir().join("examples/todo"))
         .expect("todo native host generates");
@@ -549,4 +716,42 @@ fn generated_native_host_wires_backend_import_paths_and_entry() {
         "import paths are not forwarded to the native engine"
     );
     assert!(main.contains("common"), "common import path missing");
+}
+
+#[test]
+fn web_flickable_scrolls_and_clamps_content() {
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("Main.qml"),
+        r##"import QtQuick 2.15
+Rectangle {
+    width: 120
+    height: 80
+
+    Flickable {
+        id: flick
+        width: 100
+        height: 60
+
+        Column {
+            width: 100
+            Rectangle { id: first; width: 100; height: 30; color: "#336699" }
+            Rectangle { width: 100; height: 30; color: "#336699" }
+            Rectangle { width: 100; height: 30; color: "#336699" }
+            Rectangle { width: 100; height: 30; color: "#336699" }
+            Rectangle { width: 100; height: 30; color: "#336699" }
+            Rectangle { width: 100; height: 30; color: "#336699" }
+        }
+    }
+}
+"##,
+    );
+    let (_output, report) = build(project.path(), "Main.qml", WebImportMode::Esm, false);
+    let Some(output) = run_harness(&report.output_dir, "flickable") else {
+        return;
+    };
+    assert!(
+        output.contains("\"contentY\":120") && output.contains("\"max\":120"),
+        "web flickable did not scroll and clamp: {output}"
+    );
 }

@@ -1,14 +1,21 @@
 //! Scene graph generation and QtQuick-compatible item layout.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use cosmic_text::{Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, Weight};
 
 use crate::model::model_from_value;
-use crate::object::{ObjectData, QmlObject};
+use crate::object::{FastHasher, ObjectData, QmlObject};
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+type FastSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;
+use crate::richtext;
 use crate::value::{Color, Value};
+
+pub use crate::richtext::TextColorSpan;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform2D {
@@ -183,6 +190,8 @@ pub struct SceneText {
     pub bounds: Rect,
     pub text: String,
     pub color: Color,
+    /// Per-character colour spans from rich text, in character indices.
+    pub color_spans: Vec<TextColorSpan>,
     pub font_size: f32,
     pub font_family: String,
     pub bold: bool,
@@ -199,6 +208,14 @@ pub struct SceneText {
     pub selection_color: Color,
 }
 
+impl SceneText {
+    pub fn color_at(&self, index: usize) -> Option<Color> {
+        let position = self.color_spans.partition_point(|span| span.end <= index);
+        let span = self.color_spans.get(position)?;
+        (span.start <= index).then_some(span.color)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SceneItem {
     Rect {
@@ -207,6 +224,7 @@ pub enum SceneItem {
         color: Color,
         gradient: Option<GradientData>,
         radius: f32,
+        border_width: f32,
         clip: Option<Rect>,
         opacity: f32,
         transform: Transform2D,
@@ -235,11 +253,65 @@ pub enum SceneItem {
     },
 }
 
+impl SceneItem {
+    pub fn node_id(&self) -> u64 {
+        match self {
+            SceneItem::Rect { node_id, .. }
+            | SceneItem::Image { node_id, .. }
+            | SceneItem::Text { node_id, .. }
+            | SceneItem::ShaderEffect { node_id, .. } => *node_id,
+        }
+    }
+
+    /// Axis-aligned bounds in scene coordinates, including the item transform.
+    pub fn bounds(&self) -> Rect {
+        match self {
+            SceneItem::Rect {
+                bounds, transform, ..
+            }
+            | SceneItem::Image {
+                bounds, transform, ..
+            }
+            | SceneItem::ShaderEffect {
+                bounds, transform, ..
+            } => transformed_bounds(*bounds, *transform),
+            SceneItem::Text { text, .. } => transformed_bounds(text.bounds, text.transform),
+        }
+    }
+}
+
+fn transformed_bounds(bounds: Rect, transform: Transform2D) -> Rect {
+    let corners = [
+        transform.apply(bounds.x, bounds.y),
+        transform.apply(bounds.right(), bounds.y),
+        transform.apply(bounds.x, bounds.bottom()),
+        transform.apply(bounds.right(), bounds.bottom()),
+    ];
+    let min_x = corners
+        .iter()
+        .map(|(x, _)| *x)
+        .fold(f32::INFINITY, f32::min);
+    let min_y = corners
+        .iter()
+        .map(|(_, y)| *y)
+        .fold(f32::INFINITY, f32::min);
+    let max_x = corners
+        .iter()
+        .map(|(x, _)| *x)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let max_y = corners
+        .iter()
+        .map(|(_, y)| *y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputKind {
     MouseArea,
     TextInput,
     ListView,
+    Flickable,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +321,11 @@ pub struct InputArea {
     pub clip: Option<Rect>,
     pub kind: InputKind,
     pub transform: Transform2D,
+    /// Effective content extent for scrollable containers.  Flickables derive
+    /// this from their children when `contentWidth`/`contentHeight` are not
+    /// explicitly set, mirroring Qt's content item sizing.
+    pub content_width: f32,
+    pub content_height: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -267,6 +344,11 @@ pub struct Scene {
     pub background: Color,
     pub items: Vec<SceneItem>,
     pub input_areas: Vec<InputArea>,
+    /// Implicit sizes measured for positioners (Row/Column/Grid).  The engine
+    /// mirrors these into the QML `implicitWidth`/`implicitHeight` properties
+    /// so bindings such as `contentHeight: column.implicitHeight` behave like
+    /// they do in Qt.
+    pub implicit_sizes: HashMap<u64, (f32, f32)>,
     pub(crate) anchor_geometry: Vec<AnchorGeometry>,
 }
 
@@ -321,6 +403,9 @@ struct TextCaretKey {
     alignment: i32,
 }
 
+pub(crate) type ImageCacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
+pub(crate) type ImageCache = HashMap<ImageCacheKey, Option<Rc<ImageData>>>;
+
 pub(crate) struct TextMeasurer {
     font_system: FontSystem,
     cache: HashMap<TextMeasureKey, (f32, f32)>,
@@ -363,6 +448,11 @@ impl TextMeasurer {
         let metrics = Metrics::new(font_size, line_height);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_size(&mut self.font_system, wrap_width, None);
+        let shaping = if family == "monospace" {
+            Shaping::Basic
+        } else {
+            Shaping::Advanced
+        };
         let family = match family {
             "" | "sans-serif" | "Sans" => Family::SansSerif,
             "serif" => Family::Serif,
@@ -376,7 +466,7 @@ impl TextMeasurer {
         if italic {
             attrs = attrs.style(Style::Italic);
         }
-        buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
+        buffer.set_text(&mut self.font_system, text, &attrs, shaping);
         buffer.shape_until_scroll(&mut self.font_system, false);
         let mut measured_width: f32 = 0.0;
         let mut lines = 0usize;
@@ -428,6 +518,7 @@ impl TextMeasurer {
         let metrics = Metrics::new(font_size, line_height);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_size(&mut self.font_system, wrap_width, None);
+        let monospace = family == "monospace";
         let family = match family {
             "" | "sans-serif" | "Sans" => Family::SansSerif,
             "serif" => Family::Serif,
@@ -447,11 +538,16 @@ impl TextMeasurer {
             8 => Some(Align::Justified),
             _ => Some(Align::Left),
         };
+        let shaping = if monospace {
+            Shaping::Basic
+        } else {
+            Shaping::Advanced
+        };
         buffer.set_rich_text(
             &mut self.font_system,
             [(text, attrs.clone())],
             &attrs,
-            Shaping::Advanced,
+            shaping,
             align,
         );
         buffer.shape_until_scroll(&mut self.font_system, false);
@@ -467,6 +563,7 @@ impl TextMeasurer {
 pub(crate) fn build(
     root: Option<&QmlObject>,
     text_measurer: &mut TextMeasurer,
+    image_cache: &mut ImageCache,
     width: f32,
     height: f32,
 ) -> Scene {
@@ -487,22 +584,27 @@ pub(crate) fn build(
     }
 
     let mut layout = Layout {
-        map: HashMap::new(),
-        stack: HashSet::new(),
+        map: FastMap::default(),
+        stack: FastSet::default(),
         text: text_measurer,
-        image_cache: HashMap::new(),
+        image_cache,
         anchor_geometry: Vec::new(),
+        content_sizes: FastMap::default(),
+        implicit_sizes: FastMap::default(),
     };
     let root_rect = Rect::new(0.0, 0.0, width, height);
     layout.map.insert(root.node_id(), root_rect);
     layout.layout_children(root, root_rect);
 
     let anchor_geometry = std::mem::take(&mut layout.anchor_geometry);
+    let content_sizes = std::mem::take(&mut layout.content_sizes);
+    scene.implicit_sizes = layout.implicit_sizes.drain().collect();
     let mut painter = Painter {
         scene: &mut scene,
         map: layout.map,
         text: layout.text,
         image_cache: layout.image_cache,
+        content_sizes,
     };
     let clip = if bool_prop(root, "clip") {
         Some(root_rect)
@@ -515,25 +617,122 @@ pub(crate) fn build(
 }
 
 struct Layout<'a> {
-    map: HashMap<u64, Rect>,
-    stack: HashSet<u64>,
+    map: FastMap<u64, Rect>,
+    stack: FastSet<u64>,
     text: &'a mut TextMeasurer,
-    image_cache: HashMap<PathBuf, Option<Rc<ImageData>>>,
+    image_cache: &'a mut ImageCache,
     anchor_geometry: Vec<AnchorGeometry>,
+    content_sizes: FastMap<u64, (f32, f32)>,
+    implicit_sizes: FastMap<u64, (f32, f32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnchorEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    HorizontalCenter,
+    VerticalCenter,
+}
+
+/// Decode an anchor reference produced by the JS object bridge.
+fn anchor_reference(value: &Value) -> Option<(QmlObject, Option<AnchorEdge>)> {
+    match value {
+        Value::Object(object) => Some((object.clone(), None)),
+        Value::Map(map) => {
+            let target = match map.get("qmlrsAnchorTarget") {
+                Some(Value::Object(object)) => object.clone(),
+                _ => return None,
+            };
+            let edge = match map.get("qmlrsAnchorEdge").and_then(Value::as_str) {
+                Some("left") => Some(AnchorEdge::Left),
+                Some("right") => Some(AnchorEdge::Right),
+                Some("top") => Some(AnchorEdge::Top),
+                Some("bottom") => Some(AnchorEdge::Bottom),
+                Some("horizontalCenter") => Some(AnchorEdge::HorizontalCenter),
+                Some("verticalCenter") => Some(AnchorEdge::VerticalCenter),
+                _ => None,
+            };
+            Some((target, edge))
+        }
+        _ => None,
+    }
+}
+
+fn reference_x(rect: Rect, edge: Option<AnchorEdge>, default: AnchorEdge) -> f32 {
+    match edge.unwrap_or(default) {
+        AnchorEdge::Right => rect.right(),
+        AnchorEdge::HorizontalCenter => rect.center_x(),
+        _ => rect.x,
+    }
+}
+
+fn reference_y(rect: Rect, edge: Option<AnchorEdge>, default: AnchorEdge) -> f32 {
+    match edge.unwrap_or(default) {
+        AnchorEdge::Bottom => rect.bottom(),
+        AnchorEdge::VerticalCenter => rect.center_y(),
+        _ => rect.y,
+    }
 }
 
 impl<'a> Layout<'a> {
     fn layout_children(&mut self, node: &QmlObject, node_rect: Rect) {
-        let type_name = node.type_name();
-        match type_name.as_str() {
-            "Row" => self.layout_row(node, node_rect),
-            "Column" => self.layout_column(node, node_rect),
-            "Grid" => self.layout_grid(node, node_rect),
-            "ListView" => self.layout_list_view(node, node_rect),
+        let layout = match node.data().type_name.as_str() {
+            "Row" => 1,
+            "Column" => 2,
+            "Grid" => 3,
+            "ListView" | "TreeView" => 4,
+            "Flickable" => 5,
+            _ => 0,
+        };
+        match layout {
+            1 => self.layout_row(node, node_rect),
+            2 => self.layout_column(node, node_rect),
+            3 => self.layout_grid(node, node_rect),
+            4 => self.layout_list_view(node, node_rect),
+            5 => self.layout_flickable(node, node_rect),
             _ => {
                 for child in visual_children(node) {
                     self.layout_object(&child, node_rect);
                 }
+            }
+        }
+    }
+
+    fn layout_flickable(&mut self, node: &QmlObject, node_rect: Rect) {
+        let content_x = number_prop(node, "contentX") as f32;
+        let content_y = number_prop(node, "contentY") as f32;
+        let children = visual_children(node);
+        let mut extent_x: f32 = 0.0;
+        let mut extent_y: f32 = 0.0;
+        for child in &children {
+            let child_rect = self.layout_object(child, node_rect);
+            extent_x = extent_x.max(child_rect.right() - node_rect.x);
+            extent_y = extent_y.max(child_rect.bottom() - node_rect.y);
+        }
+        let explicit_width = number_prop(node, "contentWidth") as f32;
+        let explicit_height = number_prop(node, "contentHeight") as f32;
+        let content_width = if explicit_width > 0.0 {
+            explicit_width
+        } else {
+            extent_x
+        };
+        let content_height = if explicit_height > 0.0 {
+            explicit_height
+        } else {
+            extent_y
+        };
+        self.content_sizes
+            .insert(node.node_id(), (content_width, content_height));
+        // The declared content position is clamped the same way a real
+        // Flickable clamps interactive movement: content cannot leave a gap at
+        // the top or left, nor scroll past its own extent.
+        let offset_x = content_x.clamp(0.0, (content_width - node_rect.width).max(0.0));
+        let offset_y = content_y.clamp(0.0, (content_height - node_rect.height).max(0.0));
+        if offset_x != 0.0 || offset_y != 0.0 {
+            for child in &children {
+                self.shift_subtree(child, -offset_x, -offset_y);
             }
         }
     }
@@ -593,6 +792,8 @@ impl<'a> Layout<'a> {
             cursor += width + spacing;
         }
         let implicit_width = (cursor - node_rect.x - spacing).max(0.0);
+        self.implicit_sizes
+            .insert(node.node_id(), (implicit_width, max_height));
         if let Some(rect) = self.map.get_mut(&node.node_id()) {
             if rect.width <= 0.0 {
                 rect.width = implicit_width;
@@ -617,6 +818,8 @@ impl<'a> Layout<'a> {
             cursor += height + spacing;
         }
         let implicit_height = (cursor - node_rect.y - spacing).max(0.0);
+        self.implicit_sizes
+            .insert(node.node_id(), (max_width, implicit_height));
         if let Some(rect) = self.map.get_mut(&node.node_id()) {
             if rect.width <= 0.0 {
                 rect.width = max_width;
@@ -682,6 +885,8 @@ impl<'a> Layout<'a> {
             cell_widths.iter().sum::<f32>() + (columns.saturating_sub(1)) as f32 * spacing_x;
         let total_height = cell_heights.iter().sum::<f32>()
             + (cell_heights.len().saturating_sub(1)) as f32 * spacing_y;
+        self.implicit_sizes
+            .insert(node.node_id(), (total_width, total_height));
         if let Some(rect) = self.map.get_mut(&node.node_id()) {
             if rect.width <= 0.0 {
                 rect.width = total_width;
@@ -701,22 +906,33 @@ impl<'a> Layout<'a> {
             return parent_rect;
         }
 
-        let type_name = node.type_name();
-        if !node.property("visible").as_bool().unwrap_or(true) {
+        let (visible, is_text, is_image, is_positioner) = {
+            let data = node.data();
+            (
+                data.property("visible")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                matches!(data.type_name.as_str(), "Text" | "TextInput" | "TextEdit"),
+                data.type_name == "Image",
+                matches!(
+                    data.type_name.as_str(),
+                    "Row" | "Column" | "Grid" | "ListView" | "TreeView" | "Flickable"
+                ),
+            )
+        };
+        if !visible {
             let rect = Rect::new(parent_rect.x, parent_rect.y, 0.0, 0.0);
             self.map.insert(id, rect);
             self.stack.remove(&id);
             return rect;
         }
 
-        let mut x = parent_rect.x + number_prop(node, "x") as f32;
-        let mut y = parent_rect.y + number_prop(node, "y") as f32;
+        let x = parent_rect.x + number_prop(node, "x") as f32;
+        let y = parent_rect.y + number_prop(node, "y") as f32;
         let mut width = number_prop(node, "width") as f32;
         let mut height = number_prop(node, "height") as f32;
 
-        if matches!(type_name.as_str(), "Text" | "TextInput" | "TextEdit")
-            && (width <= 0.0 || height <= 0.0)
-        {
+        if is_text && (width <= 0.0 || height <= 0.0) {
             let wrap_mode = number_prop(node, "wrapMode") as i32;
             let wrap_width = if wrap_mode != 0 && width > 0.0 {
                 Some(width)
@@ -731,7 +947,7 @@ impl<'a> Layout<'a> {
                 height = implicit_height.max(number_prop(node, "implicitHeight") as f32);
             }
         }
-        if type_name == "Image" {
+        if is_image {
             let image = self.load_image(node);
             if let Some(image) = image {
                 if width <= 0.0 {
@@ -754,14 +970,13 @@ impl<'a> Layout<'a> {
 
         // Anchors are resolved after the intrinsic size is known but before
         // children are laid out.
-        if let Some(anchored) = self.apply_anchors(node, parent_rect, rect) {
+        let anchored = self.apply_anchors(node, parent_rect, rect);
+        if let Some(anchored) = anchored {
             rect = anchored;
-            x = rect.x;
-            y = rect.y;
             self.map.insert(id, rect);
         }
 
-        if matches!(type_name.as_str(), "Row" | "Column" | "Grid" | "ListView") {
+        if is_positioner {
             self.map.insert(id, rect);
             self.layout_children(node, rect);
             if let Some(updated) = self.map.get(&id) {
@@ -775,41 +990,80 @@ impl<'a> Layout<'a> {
             }
         }
 
-        let _ = (x, y);
         self.stack.remove(&id);
         rect
     }
 
     fn measure_text(&mut self, node: &QmlObject, wrap_width: Option<f32>) -> (f32, f32) {
-        if node.type_name() == "Text" {
-            let text = string_prop(node, "text");
-            self.text.measure(
-                &text,
-                number_prop(node, "font.pixelSize") as f32,
-                &string_prop(node, "font.family"),
-                bool_prop(node, "font.bold"),
-                bool_prop(node, "font.italic"),
-                wrap_width,
-            )
-        } else {
-            let text = if string_prop(node, "text").is_empty() {
-                string_prop(node, "placeholderText")
+        let (text, font_size, family, bold, italic) = {
+            let data = node.data();
+            let is_plain = data.type_name == "Text";
+            let raw = data.property("text").and_then(Value::as_str).unwrap_or("");
+            let text = if is_plain {
+                let text_format = data
+                    .property("textFormat")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if text_format == 1 || (text_format == 2 && raw.contains('<')) {
+                    richtext::parse(raw).text
+                } else {
+                    raw.to_string()
+                }
+            } else if raw.is_empty() {
+                data.property("placeholderText")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
             } else {
-                string_prop(node, "text")
+                raw.to_string()
             };
-            self.text.measure(
-                &text,
-                number_prop(node, "font.pixelSize") as f32,
-                &string_prop(node, "font.family"),
-                bool_prop(node, "font.bold"),
-                bool_prop(node, "font.italic"),
-                wrap_width,
-            )
+            let font_size = data
+                .property("font.pixelSize")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32;
+            let family = data
+                .property("font.family")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let bold = data
+                .property("font.bold")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let italic = data
+                .property("font.italic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (text, font_size, family, bold, italic)
+        };
+        self.text
+            .measure(&text, font_size, &family, bold, italic, wrap_width)
+    }
+
+    fn anchor_target_rect(
+        &mut self,
+        target: Option<&QmlObject>,
+        node_id: u64,
+        parent: Rect,
+    ) -> Option<Rect> {
+        match target {
+            Some(target) if target.node_id() == node_id => None,
+            Some(target) => {
+                if let Some(rect) = self.map.get(&target.node_id()) {
+                    Some(*rect)
+                } else {
+                    Some(self.layout_object(target, parent))
+                }
+            }
+            None => Some(parent),
         }
     }
 
     fn assign_implicit_width(&mut self, node: &QmlObject, parent: Rect) -> f32 {
-        if matches!(node.type_name().as_str(), "Text" | "TextInput" | "TextEdit") {
+        if matches!(
+            node.data().type_name.as_str(),
+            "Text" | "TextInput" | "TextEdit"
+        ) {
             let (width, _) = self.measure_text(node, None);
             width
         } else {
@@ -824,51 +1078,83 @@ impl<'a> Layout<'a> {
         parent_rect: Rect,
         mut rect: Rect,
     ) -> Option<Rect> {
-        let anchors = |name: &str| node.property(name).as_object().cloned();
-        let fill = anchors("anchors.fill");
-        let center_in = anchors("anchors.centerIn");
-        let left_target = anchors("anchors.left");
-        let right_target = anchors("anchors.right");
-        let top_target = anchors("anchors.top");
-        let bottom_target = anchors("anchors.bottom");
-        let hcenter_target = anchors("anchors.horizontalCenter");
-        let vcenter_target = anchors("anchors.verticalCenter");
-
-        if fill.is_none()
-            && center_in.is_none()
-            && left_target.is_none()
-            && right_target.is_none()
-            && top_target.is_none()
-            && bottom_target.is_none()
-            && hcenter_target.is_none()
-            && vcenter_target.is_none()
-        {
-            return None;
-        }
-
-        let base_margin = number_prop(node, "anchors.margins") as f32;
-        let left_margin = margin_prop(node, "anchors.leftMargin", base_margin);
-        let right_margin = margin_prop(node, "anchors.rightMargin", base_margin);
-        let top_margin = margin_prop(node, "anchors.topMargin", base_margin);
-        let bottom_margin = margin_prop(node, "anchors.bottomMargin", base_margin);
-
-        let target_rect = |target: Option<&QmlObject>, parent: Rect| -> Option<Rect> {
-            match target {
-                Some(target) if target.node_id() == node.node_id() => None,
-                Some(target) => {
-                    if let Some(rect) = self.map.get(&target.node_id()) {
-                        Some(*rect)
-                    } else {
-                        Some(parent)
-                    }
-                }
-                None => Some(parent),
+        let (
+            fill,
+            center_in,
+            left_target,
+            right_target,
+            top_target,
+            bottom_target,
+            hcenter_target,
+            vcenter_target,
+            base_margin,
+            left_margin,
+            right_margin,
+            top_margin,
+            bottom_margin,
+        ) = {
+            let data = node.data();
+            let anchor_ref = |name: &str| data.property(name).and_then(anchor_reference);
+            let fill = data
+                .property("anchors.fill")
+                .and_then(Value::as_object)
+                .cloned();
+            let center_in = data
+                .property("anchors.centerIn")
+                .and_then(Value::as_object)
+                .cloned();
+            let left_target = anchor_ref("anchors.left");
+            let right_target = anchor_ref("anchors.right");
+            let top_target = anchor_ref("anchors.top");
+            let bottom_target = anchor_ref("anchors.bottom");
+            let hcenter_target = anchor_ref("anchors.horizontalCenter");
+            let vcenter_target = anchor_ref("anchors.verticalCenter");
+            if fill.is_none()
+                && center_in.is_none()
+                && left_target.is_none()
+                && right_target.is_none()
+                && top_target.is_none()
+                && bottom_target.is_none()
+                && hcenter_target.is_none()
+                && vcenter_target.is_none()
+            {
+                return None;
             }
+            let margin =
+                |name: &str| data.property(name).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let base_margin = margin("anchors.margins");
+            let margin_or = |name: &str, fallback: f32| {
+                let value = margin(name);
+                if value != 0.0 {
+                    value
+                } else {
+                    fallback
+                }
+            };
+            (
+                fill,
+                center_in,
+                left_target,
+                right_target,
+                top_target,
+                bottom_target,
+                hcenter_target,
+                vcenter_target,
+                base_margin,
+                margin_or("anchors.leftMargin", base_margin),
+                margin_or("anchors.rightMargin", base_margin),
+                margin_or("anchors.topMargin", base_margin),
+                margin_or("anchors.bottomMargin", base_margin),
+            )
         };
+        let _ = base_margin;
+
         let parent = parent_rect;
 
         if let Some(target) = fill {
-            if let Some(target_rect) = target_rect(Some(&target), parent) {
+            if let Some(target_rect) =
+                self.anchor_target_rect(Some(&target), node.node_id(), parent)
+            {
                 rect.x = target_rect.x + left_margin;
                 rect.y = target_rect.y + top_margin;
                 rect.width = (target_rect.width - left_margin - right_margin).max(0.0);
@@ -884,7 +1170,9 @@ impl<'a> Layout<'a> {
             }
         }
         if let Some(target) = center_in {
-            if let Some(target_rect) = target_rect(Some(&target), parent) {
+            if let Some(target_rect) =
+                self.anchor_target_rect(Some(&target), node.node_id(), parent)
+            {
                 rect.x = target_rect.center_x() - rect.width / 2.0;
                 rect.y = target_rect.center_y() - rect.height / 2.0;
                 return Some(rect);
@@ -893,21 +1181,20 @@ impl<'a> Layout<'a> {
 
         let constrain_width = left_target.is_some() && right_target.is_some();
         let constrain_height = top_target.is_some() && bottom_target.is_some();
-        let mut left = left_target
-            .as_ref()
-            .and_then(|target| target_rect(Some(target), parent))
-            .map(|target| target.x + left_margin);
-        let mut right = right_target
-            .as_ref()
-            .and_then(|target| target_rect(Some(target), parent))
-            .map(|target| target.right() - right_margin);
-        if let Some(target) = hcenter_target
-            .as_ref()
-            .and_then(|target| target_rect(Some(target), parent))
-        {
-            let center = target.center_x();
-            left = Some(center - rect.width / 2.0);
-            right = Some(center + rect.width / 2.0);
+        let mut left = left_target.as_ref().and_then(|(target, edge)| {
+            self.anchor_target_rect(Some(target), node.node_id(), parent)
+                .map(|target| reference_x(target, *edge, AnchorEdge::Left) + left_margin)
+        });
+        let mut right = right_target.as_ref().and_then(|(target, edge)| {
+            self.anchor_target_rect(Some(target), node.node_id(), parent)
+                .map(|target| reference_x(target, *edge, AnchorEdge::Right) - right_margin)
+        });
+        if let Some((target, edge)) = hcenter_target.as_ref() {
+            if let Some(target) = self.anchor_target_rect(Some(target), node.node_id(), parent) {
+                let center = reference_x(target, *edge, AnchorEdge::HorizontalCenter);
+                left = Some(center - rect.width / 2.0);
+                right = Some(center + rect.width / 2.0);
+            }
         }
         if let (Some(left), Some(right)) = (left, right) {
             rect.x = left;
@@ -918,21 +1205,20 @@ impl<'a> Layout<'a> {
             rect.x = right - rect.width;
         }
 
-        let mut top = top_target
-            .as_ref()
-            .and_then(|target| target_rect(Some(target), parent))
-            .map(|target| target.y + top_margin);
-        let mut bottom = bottom_target
-            .as_ref()
-            .and_then(|target| target_rect(Some(target), parent))
-            .map(|target| target.bottom() - bottom_margin);
-        if let Some(target) = vcenter_target
-            .as_ref()
-            .and_then(|target| target_rect(Some(target), parent))
-        {
-            let center = target.center_y();
-            top = Some(center - rect.height / 2.0);
-            bottom = Some(center + rect.height / 2.0);
+        let mut top = top_target.as_ref().and_then(|(target, edge)| {
+            self.anchor_target_rect(Some(target), node.node_id(), parent)
+                .map(|target| reference_y(target, *edge, AnchorEdge::Top) + top_margin)
+        });
+        let mut bottom = bottom_target.as_ref().and_then(|(target, edge)| {
+            self.anchor_target_rect(Some(target), node.node_id(), parent)
+                .map(|target| reference_y(target, *edge, AnchorEdge::Bottom) - bottom_margin)
+        });
+        if let Some((target, edge)) = vcenter_target.as_ref() {
+            if let Some(target) = self.anchor_target_rect(Some(target), node.node_id(), parent) {
+                let center = reference_y(target, *edge, AnchorEdge::VerticalCenter);
+                top = Some(center - rect.height / 2.0);
+                bottom = Some(center + rect.height / 2.0);
+            }
         }
         if let (Some(top), Some(bottom)) = (top, bottom) {
             rect.y = top;
@@ -972,38 +1258,62 @@ impl<'a> Layout<'a> {
     }
 
     fn load_image(&mut self, node: &QmlObject) -> Option<Rc<ImageData>> {
-        let source = string_prop(node, "source");
-        if source.is_empty() || source.contains(":/") {
-            return None;
-        }
-        let source = source.strip_prefix("file://").unwrap_or(&source);
-        let path = Path::new(source);
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            node.data().component.base_dir.join(path)
-        };
-        if let Some(cached) = self.image_cache.get(&path) {
-            return cached.clone();
-        }
-        let loaded = image::open(&path).ok().map(|image| {
-            let image = image.to_rgba8();
-            Rc::new(ImageData {
-                width: image.width(),
-                height: image.height(),
-                pixels: image.into_raw(),
-            })
-        });
-        self.image_cache.insert(path, loaded.clone());
-        loaded
+        load_image_shared(
+            self.image_cache,
+            &string_prop(node, "source"),
+            &node.data().component.base_dir,
+        )
     }
+}
+
+fn load_image_shared(
+    image_cache: &mut ImageCache,
+    source: &str,
+    base_dir: &Path,
+) -> Option<Rc<ImageData>> {
+    if source.is_empty() || source.contains(":/") {
+        return None;
+    }
+    let source = source.strip_prefix("file://").unwrap_or(source);
+    let path = Path::new(source);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
+    };
+    let metadata = std::fs::metadata(&path).ok();
+    let key = (
+        path.clone(),
+        metadata
+            .as_ref()
+            .map(|metadata| metadata.len())
+            .unwrap_or(0),
+        metadata.and_then(|metadata| metadata.modified().ok()),
+    );
+    if let Some(cached) = image_cache.get(&key) {
+        return cached.clone();
+    }
+    let loaded = image::open(&path).ok().map(|image| {
+        let image = image.to_rgba8();
+        Rc::new(ImageData {
+            width: image.width(),
+            height: image.height(),
+            pixels: image.into_raw(),
+        })
+    });
+    if image_cache.len() >= 8 {
+        image_cache.clear();
+    }
+    image_cache.insert(key, loaded.clone());
+    loaded
 }
 
 struct Painter<'a> {
     scene: &'a mut Scene,
-    map: HashMap<u64, Rect>,
+    map: FastMap<u64, Rect>,
     text: &'a mut TextMeasurer,
-    image_cache: HashMap<PathBuf, Option<Rc<ImageData>>>,
+    image_cache: &'a mut ImageCache,
+    content_sizes: FastMap<u64, (f32, f32)>,
 }
 
 impl<'a> Painter<'a> {
@@ -1040,6 +1350,7 @@ impl<'a> Painter<'a> {
             .and_then(Value::as_bool)
             .unwrap_or(false)
             || data.type_name == "ListView"
+            || data.type_name == "TreeView"
         {
             Some(match inherited_clip {
                 Some(clip) => clip.intersect(transformed_rect),
@@ -1048,10 +1359,9 @@ impl<'a> Painter<'a> {
         } else {
             inherited_clip
         };
-        let type_name = data.type_name.clone();
         let node_id = data.id;
 
-        match type_name.as_str() {
+        match data.type_name.as_str() {
             "Rectangle" => {
                 let radius = data
                     .property("radius")
@@ -1072,6 +1382,7 @@ impl<'a> Painter<'a> {
                         color: border_color,
                         gradient: None,
                         radius,
+                        border_width,
                         clip: inherited_clip,
                         opacity,
                         transform,
@@ -1100,6 +1411,7 @@ impl<'a> Painter<'a> {
                         color,
                         gradient,
                         radius: inner_radius,
+                        border_width: 0.0,
                         clip: inherited_clip,
                         opacity,
                         transform,
@@ -1124,10 +1436,21 @@ impl<'a> Painter<'a> {
                 }
             }
             "Text" => {
-                let text = data
+                let raw_text = data
                     .property("text")
                     .map(Value::display_string)
                     .unwrap_or_default();
+                let text_format = data
+                    .property("textFormat")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let rich = text_format == 1 || (text_format == 2 && raw_text.contains('<'));
+                let (text, color_spans) = if rich {
+                    let parsed = richtext::parse(&raw_text);
+                    (parsed.text, parsed.spans)
+                } else {
+                    (raw_text, Vec::new())
+                };
                 if !text.is_empty() {
                     let wrap_mode = data
                         .property("wrapMode")
@@ -1140,6 +1463,7 @@ impl<'a> Painter<'a> {
                             .property("color")
                             .and_then(color_value)
                             .unwrap_or(Color::BLACK),
+                        color_spans,
                         font_size: data
                             .property("font.pixelSize")
                             .and_then(Value::as_f64)
@@ -1187,6 +1511,8 @@ impl<'a> Painter<'a> {
                     clip,
                     kind: InputKind::TextInput,
                     transform,
+                    content_width: 0.0,
+                    content_height: 0.0,
                 });
                 let text = data
                     .property("text")
@@ -1225,25 +1551,74 @@ impl<'a> Painter<'a> {
                         .property("horizontalAlignment")
                         .and_then(Value::as_i64)
                         .unwrap_or(1) as i32;
-                    let vertical_alignment = 0x80;
+                    let multiline = data.type_name == "TextEdit";
+                    let vertical_alignment = if multiline { 0 } else { 0x80 };
                     let wrap_mode = 0;
                     let wrap_width = None;
-                    let (text_width, text_height) = self.text.measure(
-                        &display,
-                        font_size,
-                        &font_family,
-                        bold,
-                        italic,
-                        wrap_width,
-                    );
+                    let line_height = (font_size * 1.25).max(1.0);
+                    let total_chars = display.chars().count();
+
+                    // Large editors only need to shape and paint the lines that
+                    // intersect the viewport.  The viewport is derived from the
+                    // effective clip, so editors do not need non-Qt hints.
+                    let (visible_top, visible_height) = match clip {
+                        Some(parent_clip) => {
+                            let visible = parent_clip.intersect(rect);
+                            ((visible.y - rect.y).max(0.0), visible.height)
+                        }
+                        None => (0.0, rect.height),
+                    };
+                    let (render_text, char_start, char_end, text_offset) =
+                        if multiline && visible_height > 0.0 && total_chars > 0 {
+                            let first_line = (visible_top / line_height).floor().max(0.0) as usize;
+                            let visible_lines = (((visible_top - first_line as f32 * line_height
+                                + visible_height)
+                                / line_height)
+                                .ceil() as usize)
+                                .max(1)
+                                + 1;
+                            let (start, end) = visible_char_range(
+                                &display,
+                                first_line,
+                                first_line.saturating_add(visible_lines),
+                            );
+                            let rendered = display
+                                .chars()
+                                .skip(start)
+                                .take(end.saturating_sub(start))
+                                .collect();
+                            (rendered, start, end, first_line as f32 * line_height)
+                        } else {
+                            (display.clone(), 0, total_chars, 0.0)
+                        };
+
+                    let needs_measure = horizontal_alignment & 0xF != 0 || vertical_alignment != 0;
+                    let (text_width, text_height) = if needs_measure {
+                        self.text.measure(
+                            &render_text,
+                            font_size,
+                            &font_family,
+                            bold,
+                            italic,
+                            wrap_width,
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
                     let horizontal_shift = match horizontal_alignment & 0xF {
                         2 => (rect.width - text_width).max(0.0),
                         4 => ((rect.width - text_width) / 2.0).max(0.0),
                         _ => 0.0,
                     };
-                    let vertical_shift = ((rect.height - text_height) / 2.0).max(0.0);
+                    let vertical_shift = if vertical_alignment & 0x40 != 0 {
+                        (rect.height - text_height).max(0.0)
+                    } else if vertical_alignment & 0x80 != 0 {
+                        ((rect.height - text_height) / 2.0).max(0.0)
+                    } else {
+                        0.0
+                    };
                     let mut carets = self.text.caret_positions(CaretLayout {
-                        text: &display,
+                        text: &render_text,
                         font_size,
                         family: &font_family,
                         bold,
@@ -1264,6 +1639,9 @@ impl<'a> Painter<'a> {
                         .property("cursorVisible")
                         .and_then(Value::as_bool)
                         .unwrap_or(true);
+                    let local_cursor = (cursor_position >= char_start
+                        && cursor_position <= char_end)
+                        .then(|| cursor_position - char_start);
                     let selection_start = data
                         .property("selectionStart")
                         .and_then(Value::as_i64)
@@ -1277,17 +1655,29 @@ impl<'a> Painter<'a> {
                             selection_start.min(selection_end) as usize,
                             selection_start.max(selection_end) as usize,
                         ))
-                        .filter(|(start, end)| start != end);
+                        .filter(|(start, end)| start != end)
+                        .and_then(|(start, end)| {
+                            let start = start.max(char_start);
+                            let end = end.min(char_end);
+                            (start < end).then(|| (start - char_start, end - char_start))
+                        });
+                    let text_clip = match clip {
+                        Some(parent_clip) => parent_clip.intersect(rect),
+                        None => rect,
+                    };
+                    let text_rect =
+                        Rect::new(rect.x, rect.y + text_offset, rect.width, rect.height);
                     self.scene.items.push(SceneItem::Text {
                         node_id,
                         text: SceneText {
-                            bounds: rect,
-                            text: display,
+                            bounds: text_rect,
+                            text: render_text,
                             color: data
                                 .property("color")
                                 .and_then(color_value)
                                 .unwrap_or(Color::BLACK)
                                 .with_alpha(if text.is_empty() { 0.45 } else { 1.0 }),
+                            color_spans: Vec::new(),
                             font_size,
                             font_family,
                             bold,
@@ -1295,11 +1685,13 @@ impl<'a> Painter<'a> {
                             horizontal_alignment,
                             vertical_alignment,
                             wrap_mode,
-                            clip: Some(rect),
+                            clip: Some(text_clip),
                             opacity,
                             transform,
                             carets,
-                            cursor: (has_focus && cursor_visible).then_some(cursor_position),
+                            cursor: (has_focus && cursor_visible)
+                                .then_some(local_cursor)
+                                .flatten(),
                             selection,
                             selection_color: data
                                 .property("selectionColor")
@@ -1336,15 +1728,95 @@ impl<'a> Painter<'a> {
                     clip,
                     kind: InputKind::MouseArea,
                     transform,
+                    content_width: 0.0,
+                    content_height: 0.0,
                 });
             }
-            "ListView" => {
+            "ListView" | "TreeView" => {
                 self.scene.input_areas.push(InputArea {
                     node_id,
                     bounds: rect,
                     clip,
                     kind: InputKind::ListView,
                     transform,
+                    content_width: 0.0,
+                    content_height: 0.0,
+                });
+            }
+            "Flickable" => {
+                let (content_width, content_height) = self
+                    .content_sizes
+                    .get(&node_id)
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+                self.scene.input_areas.push(InputArea {
+                    node_id,
+                    bounds: rect,
+                    clip,
+                    kind: InputKind::Flickable,
+                    transform,
+                    content_width,
+                    content_height,
+                });
+            }
+            _ if data.placeholder => {
+                let border = Color::rgba(0.63, 0.66, 0.72, 0.85);
+                let fill = Color::rgba(0.5, 0.55, 0.65, 0.14);
+                self.scene.items.push(SceneItem::Rect {
+                    node_id,
+                    bounds: rect,
+                    color: border,
+                    gradient: None,
+                    radius: 4.0,
+                    border_width: 0.0,
+                    clip: inherited_clip,
+                    opacity,
+                    transform,
+                });
+                if rect.width > 2.0 && rect.height > 2.0 {
+                    self.scene.items.push(SceneItem::Rect {
+                        node_id,
+                        bounds: Rect::new(
+                            rect.x + 1.0,
+                            rect.y + 1.0,
+                            rect.width - 2.0,
+                            rect.height - 2.0,
+                        ),
+                        color: fill,
+                        gradient: None,
+                        radius: 3.0,
+                        border_width: 0.0,
+                        clip: inherited_clip,
+                        opacity,
+                        transform,
+                    });
+                }
+                let text_clip = match clip {
+                    Some(parent_clip) => parent_clip.intersect(rect),
+                    None => rect,
+                };
+                self.scene.items.push(SceneItem::Text {
+                    node_id,
+                    text: SceneText {
+                        bounds: rect,
+                        text: format!("{} (placeholder)", data.type_name),
+                        color: Color::rgba(0.72, 0.75, 0.82, 0.95),
+                        color_spans: Vec::new(),
+                        font_size: 11.0,
+                        font_family: "sans-serif".to_string(),
+                        bold: false,
+                        italic: false,
+                        horizontal_alignment: 4,
+                        vertical_alignment: 0x80,
+                        wrap_mode: 0,
+                        clip: Some(text_clip),
+                        opacity,
+                        transform,
+                        carets: Vec::new(),
+                        cursor: None,
+                        selection: None,
+                        selection_color: Color::TRANSPARENT,
+                    },
                 });
             }
             _ => {}
@@ -1362,30 +1834,7 @@ impl<'a> Painter<'a> {
     }
 
     fn load_image(&mut self, node: &QmlObject, base_dir: &Path) -> Option<Rc<ImageData>> {
-        let source = string_prop(node, "source");
-        if source.is_empty() || source.contains(":/") {
-            return None;
-        }
-        let source = source.strip_prefix("file://").unwrap_or(&source);
-        let path = Path::new(source);
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            base_dir.join(path)
-        };
-        if let Some(cached) = self.image_cache.get(&path) {
-            return cached.clone();
-        }
-        let loaded = image::open(&path).ok().map(|image| {
-            let image = image.to_rgba8();
-            Rc::new(ImageData {
-                width: image.width(),
-                height: image.height(),
-                pixels: image.into_raw(),
-            })
-        });
-        self.image_cache.insert(path, loaded.clone());
-        loaded
+        load_image_shared(self.image_cache, &string_prop(node, "source"), base_dir)
     }
 }
 
@@ -1406,7 +1855,7 @@ fn gradient_for(data: &ObjectData) -> Option<GradientData> {
         .children
         .iter()
         .filter_map(|child| {
-            if child.type_name() != "GradientStop" {
+            if child.data().type_name != "GradientStop" {
                 return None;
             }
             let child = child.data();
@@ -1540,6 +1989,7 @@ pub(crate) fn layout_carets(buffer: &Buffer, default_line_height: f32) -> Vec<Te
     let total_chars = char_offset.saturating_sub(1);
 
     let mut carets = Vec::new();
+    let mut seen = HashSet::new();
     let mut saw_run = false;
     let mut last_run = None;
     for run in buffer.layout_runs() {
@@ -1553,6 +2003,7 @@ pub(crate) fn layout_carets(buffer: &Buffer, default_line_height: f32) -> Vec<Te
             let end = glyph.end.min(run.text.len());
             push_caret(
                 &mut carets,
+                &mut seen,
                 TextCaret {
                     index: line_start + run.text[..start].chars().count(),
                     x: glyph.x,
@@ -1563,6 +2014,7 @@ pub(crate) fn layout_carets(buffer: &Buffer, default_line_height: f32) -> Vec<Te
             let end_x = if run.rtl { glyph.x } else { glyph.x + glyph.w };
             push_caret(
                 &mut carets,
+                &mut seen,
                 TextCaret {
                     index: line_start + run.text[..end].chars().count(),
                     x: end_x,
@@ -1578,6 +2030,7 @@ pub(crate) fn layout_carets(buffer: &Buffer, default_line_height: f32) -> Vec<Te
             .unwrap_or(line_start);
         push_caret(
             &mut carets,
+            &mut seen,
             TextCaret {
                 index: run_end_index,
                 x: run.line_w,
@@ -1590,6 +2043,7 @@ pub(crate) fn layout_carets(buffer: &Buffer, default_line_height: f32) -> Vec<Te
     if !saw_run {
         push_caret(
             &mut carets,
+            &mut seen,
             TextCaret {
                 index: 0,
                 x: 0.0,
@@ -1601,6 +2055,7 @@ pub(crate) fn layout_carets(buffer: &Buffer, default_line_height: f32) -> Vec<Te
         let (y, line_height, width) = last_run.unwrap_or((0.0, default_line_height, 0.0));
         push_caret(
             &mut carets,
+            &mut seen,
             TextCaret {
                 index: total_chars,
                 x: width,
@@ -1612,21 +2067,25 @@ pub(crate) fn layout_carets(buffer: &Buffer, default_line_height: f32) -> Vec<Te
     carets
 }
 
-fn push_caret(carets: &mut Vec<TextCaret>, caret: TextCaret) {
-    if carets.iter().any(|existing| {
-        existing.index == caret.index
-            && (existing.x - caret.x).abs() < 0.01
-            && (existing.y - caret.y).abs() < 0.01
-    }) {
-        return;
+type CaretKey = (usize, i64, i64);
+
+fn push_caret(carets: &mut Vec<TextCaret>, seen: &mut HashSet<CaretKey>, caret: TextCaret) {
+    let key: CaretKey = (
+        caret.index,
+        (caret.x * 100.0).round() as i64,
+        (caret.y * 100.0).round() as i64,
+    );
+    if seen.insert(key) {
+        carets.push(caret);
     }
-    carets.push(caret);
 }
 
 fn visual_children(node: &QmlObject) -> Vec<QmlObject> {
-    node.children()
-        .into_iter()
-        .filter(|child| !is_nonvisual_type(&child.type_name()))
+    let data = node.data();
+    data.children
+        .iter()
+        .filter(|child| !is_nonvisual_type(&child.data().type_name))
+        .cloned()
         .collect()
 }
 
@@ -1640,6 +2099,7 @@ fn is_nonvisual_type(type_name: &str) -> bool {
             | "DelegateModel"
             | "Component"
             | "Timer"
+            | "Shortcut"
             | "Connections"
             | "QtObject"
             | "Binding"
@@ -1662,24 +2122,45 @@ fn is_nonvisual_type(type_name: &str) -> bool {
 }
 
 fn number_prop(node: &QmlObject, name: &str) -> f64 {
-    node.property(name).as_f64().unwrap_or(0.0)
+    node.data()
+        .property(name)
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
 }
 
 fn bool_prop(node: &QmlObject, name: &str) -> bool {
-    node.property(name).as_bool().unwrap_or(false)
+    node.data()
+        .property(name)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn string_prop(node: &QmlObject, name: &str) -> String {
-    node.property(name).display_string()
+    node.data()
+        .property(name)
+        .map(Value::display_string)
+        .unwrap_or_default()
 }
 
-fn margin_prop(node: &QmlObject, name: &str, fallback: f32) -> f32 {
-    let value = number_prop(node, name) as f32;
-    if value != 0.0 {
-        value
-    } else {
-        fallback
+fn visible_char_range(text: &str, first_line: usize, last_line: usize) -> (usize, usize) {
+    let total = text.chars().count();
+    let mut line = 0usize;
+    let mut start = None;
+    let mut end = total;
+    for (index, ch) in text.chars().enumerate() {
+        if line == first_line && start.is_none() {
+            start = Some(index);
+        }
+        if line == last_line {
+            end = index;
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+        }
     }
+    let start = start.unwrap_or(total);
+    (start.min(total), end.min(total))
 }
 
 fn color_value(value: &Value) -> Option<Color> {

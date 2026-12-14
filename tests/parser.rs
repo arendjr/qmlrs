@@ -131,6 +131,34 @@ fn comments_after_bindings_do_not_extend_the_expression() {
 }
 
 #[test]
+fn trailing_comments_after_values_do_not_break_following_members() {
+    let document = parse_document(
+        r##"
+        Rectangle {
+            color: "#123456" // trailing note
+            width: 120
+            Text { text: "hi" } // child note
+            height: 40
+        }
+        "##,
+    )
+    .unwrap();
+    assert_eq!(
+        document.root.assignment("color").unwrap().value,
+        ValueExpr::Binding("\"#123456\" // trailing note".into())
+    );
+    assert_eq!(
+        document.root.assignment("width").unwrap().value,
+        ValueExpr::Binding("120".into())
+    );
+    assert_eq!(
+        document.root.assignment("height").unwrap().value,
+        ValueExpr::Binding("40".into())
+    );
+    assert_eq!(document.root.children.len(), 1);
+}
+
+#[test]
 fn reports_parse_errors() {
     let error = parse_document("Rectangle { width: 10 ").unwrap_err();
     assert!(error.to_string().contains("unterminated"));

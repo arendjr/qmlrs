@@ -93,14 +93,15 @@ fn print_help() {
            qmlproject native [PROJECT_DIR] [--release]\n\
            qmlproject run [PROJECT_DIR] [--release]\n\
          \n\
-         Each project directory contains qml-project.toml, QML files and an\n\
-         optional shared Rust backend:\n\
+         Each project directory contains qml-project.toml, QML files and\n\
+         optional shared Rust sources:\n\
          \n\
            [project]\n\
            name = \"todo\"\n\
            entry = \"Main.qml\"\n\
            title = \"qmlrs — Todo\"\n\
-           backend = \"backend.rs\"      # optional, target-independent\n\
+           backend = \"backend.rs\"            # optional models/IO\n\
+           components = \"components.rs\"      # optional QML types in Rust\n\
          \n\
            [imports]\n\
            paths = [\"../common\"]       # optional component search paths\n\

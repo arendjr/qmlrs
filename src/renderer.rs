@@ -4,6 +4,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -12,6 +13,7 @@ use cosmic_text::{
     Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache,
     SwashContent, Weight,
 };
+use image::ImageEncoder;
 use wgpu::util::DeviceExt;
 
 use crate::error::{Error, Result};
@@ -33,6 +35,7 @@ struct Instance {
     @location(4) clip: vec4<f32>,
     @location(5) transform0: vec4<f32>, // a, b, c, d
     @location(6) transform1: vec4<f32>, // e, f, gradient-v, horizontal
+    @location(7) border: vec2<f32>, // border width, unused
 };
 
 struct VsOut {
@@ -45,6 +48,7 @@ struct VsOut {
     @location(5) local: vec2<f32>,
     @location(6) gradient_row: f32,
     @location(7) gradient_horizontal: f32,
+    @location(8) border_width: f32,
 };
 
 @vertex
@@ -68,6 +72,7 @@ fn vs_main(@location(0) pos: vec2<f32>, instance: Instance) -> VsOut {
     out.local = local;
     out.gradient_row = instance.transform1.z;
     out.gradient_horizontal = instance.transform1.w;
+    out.border_width = instance.border.x;
     return out;
 }
 
@@ -84,6 +89,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             discard;
         }
     }
+    var fill = in.color;
+    if (in.params.w > 0.5) {
+        let t = select(
+            (in.local.y - in.rect.y) / max(in.rect.w, 0.0001),
+            (in.local.x - in.rect.x) / max(in.rect.z, 0.0001),
+            in.gradient_horizontal > 0.5
+        );
+        fill = textureSample(
+            gradient_texture,
+            gradient_sampler,
+            vec2<f32>(clamp(t, 0.0, 1.0), in.gradient_row)
+        );
+    }
+    if (in.params.x <= 0.0 && in.border_width <= 0.0) {
+        return vec4<f32>(fill.rgb, fill.a * in.params.y);
+    }
     let center = in.rect.xy + in.rect.zw * 0.5;
     let half_size = in.rect.zw * 0.5;
     let radius = min(in.params.x, min(half_size.x, half_size.y));
@@ -91,17 +112,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (d > 0.0) {
         discard;
     }
-    let t = select(
-        (in.local.y - in.rect.y) / max(in.rect.w, 0.0001),
-        (in.local.x - in.rect.x) / max(in.rect.z, 0.0001),
-        in.gradient_horizontal > 0.5
-    );
-    let sampled = textureSample(
-        gradient_texture,
-        gradient_sampler,
-        vec2<f32>(clamp(t, 0.0, 1.0), in.gradient_row)
-    );
-    let fill = select(in.color, sampled, in.params.w > 0.5);
+    if (in.border_width > 0.0) {
+        let inner_half = max(half_size - vec2<f32>(in.border_width), vec2<f32>(0.0));
+        let inner_radius = max(radius - in.border_width, 0.0);
+        let inner_d = rounded_box(in.local - center, inner_half, inner_radius);
+        if (inner_d < 0.0) {
+            discard;
+        }
+    }
     return vec4<f32>(fill.rgb, fill.a * in.params.y);
 }
 "#;
@@ -286,6 +304,7 @@ struct RectInstance {
     clip: [f32; 4],
     transform: [f32; 4],
     translation: [f32; 4],
+    border: [f32; 2],
 }
 
 #[repr(C)]
@@ -308,12 +327,110 @@ struct TextShapeKey {
     alignment: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PreparedTextKey {
+    text: String,
+    font_size: u32,
+    family: String,
+    bold: bool,
+    italic: bool,
+    wrap_width: u32,
+    horizontal_alignment: i32,
+    vertical_alignment: i32,
+    bounds: [u32; 4],
+    color: [u32; 4],
+    spans: Vec<(usize, usize, [u32; 4])>,
+    opacity: u32,
+    transform: [u32; 6],
+    clip: Option<[u32; 4]>,
+    cursor: Option<usize>,
+    selection: Option<(usize, usize)>,
+    selection_color: [u32; 4],
+    carets: Vec<(usize, u32, u32, u32)>,
+    width: u32,
+    height: u32,
+    scale: u32,
+}
+
+fn color_bits(color: crate::value::Color) -> [u32; 4] {
+    [
+        color.r.to_bits(),
+        color.g.to_bits(),
+        color.b.to_bits(),
+        color.a.to_bits(),
+    ]
+}
+
+fn rect_bits(rect: Rect) -> [u32; 4] {
+    [
+        rect.x.to_bits(),
+        rect.y.to_bits(),
+        rect.width.to_bits(),
+        rect.height.to_bits(),
+    ]
+}
+
+fn prepared_text_key(text: &SceneText, width: u32, height: u32, scale: f32) -> PreparedTextKey {
+    let font_size = text.font_size.max(1.0) * scale;
+    let wrap_width = if text.wrap_mode != 0 && text.bounds.width > 0.0 {
+        (text.bounds.width * scale).to_bits()
+    } else {
+        0
+    };
+    PreparedTextKey {
+        text: text.text.clone(),
+        font_size: font_size.to_bits(),
+        family: text.font_family.clone(),
+        bold: text.bold,
+        italic: text.italic,
+        wrap_width,
+        horizontal_alignment: text.horizontal_alignment,
+        vertical_alignment: text.vertical_alignment,
+        bounds: rect_bits(text.bounds),
+        color: color_bits(text.color),
+        spans: text
+            .color_spans
+            .iter()
+            .map(|span| (span.start, span.end, color_bits(span.color)))
+            .collect(),
+        opacity: text.opacity.to_bits(),
+        transform: text.transform.m.map(f32::to_bits),
+        clip: text.clip.map(rect_bits),
+        cursor: text.cursor,
+        selection: text.selection,
+        selection_color: color_bits(text.selection_color),
+        carets: text
+            .carets
+            .iter()
+            .map(|caret| {
+                (
+                    caret.index,
+                    caret.x.to_bits(),
+                    caret.y.to_bits(),
+                    caret.line_height.to_bits(),
+                )
+            })
+            .collect(),
+        width,
+        height,
+        scale: scale.to_bits(),
+    }
+}
+
 struct PreparedTextLayout<'a> {
     key: TextShapeKey,
     buffer: Buffer,
     left: f32,
     top: f32,
     text: &'a SceneText,
+    source_index: usize,
+}
+
+enum DrawCommand {
+    Rects { start: usize, count: usize },
+    Image(usize),
+    Shader(usize),
+    Text { first: usize, count: usize },
 }
 
 #[repr(C)]
@@ -385,6 +502,15 @@ pub struct WgpuRenderer {
     text_vertex_buffer: wgpu::Buffer,
     text_vertex_capacity: usize,
     text_cache: HashMap<TextShapeKey, Buffer>,
+    prepared_text_signature: Option<u64>,
+    prepared_text_ranges: Vec<(usize, usize)>,
+    prepared_text_vertex_cache: HashMap<PreparedTextKey, Rc<Vec<TextVertex>>>,
+    image_texture_cache: Vec<(
+        Rc<ImageData>,
+        wgpu::Texture,
+        wgpu::TextureView,
+        wgpu::BindGroup,
+    )>,
     format: wgpu::TextureFormat,
 }
 
@@ -703,7 +829,8 @@ impl WgpuRenderer {
             3 => Float32x4,
             4 => Float32x4,
             5 => Float32x4,
-            6 => Float32x4
+            6 => Float32x4,
+            7 => Float32x2
         ];
         let rect_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("qmlrs rect pipeline"),
@@ -981,6 +1108,10 @@ impl WgpuRenderer {
             text_vertex_buffer,
             text_vertex_capacity,
             text_cache: HashMap::new(),
+            prepared_text_signature: None,
+            prepared_text_ranges: Vec::new(),
+            prepared_text_vertex_cache: HashMap::new(),
+            image_texture_cache: Vec::new(),
             format,
         })
     }
@@ -998,6 +1129,28 @@ impl WgpuRenderer {
         height: u32,
         scene: &Scene,
     ) -> Result<()> {
+        self.render_scaled(device, queue, view, width, height, scene, 1.0)
+    }
+
+    /// Renders a scene whose coordinates are logical QML pixels into a
+    /// physical pixel target.  `scale_factor` is the display's device pixel
+    /// ratio; text is shaped at the physical size so it stays crisp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scaled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        scene: &Scene,
+        scale_factor: f32,
+    ) -> Result<()> {
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
         let globals = Globals {
             resolution: [width as f32, height as f32],
             padding: [0.0; 2],
@@ -1010,15 +1163,22 @@ impl WgpuRenderer {
         let mut shader_vertices = Vec::new();
         let mut shader_batches: Vec<(usize, usize, u64, String)> = Vec::new();
         let mut image_batches: Vec<(usize, usize, wgpu::BindGroup)> = Vec::new();
-        let mut image_textures = Vec::new();
         let mut text_items = Vec::new();
+        let mut commands = Vec::new();
+        let mut text_hasher = DefaultHasher::new();
+        width.hash(&mut text_hasher);
+        height.hash(&mut text_hasher);
+        scale.to_bits().hash(&mut text_hasher);
 
-        for item in &scene.items {
+        let item_order = batch_scene_items(&scene.items);
+        for &item_index in &item_order {
+            let item = &scene.items[item_index];
             match item {
                 SceneItem::Rect {
                     bounds,
                     color,
                     radius,
+                    border_width,
                     clip,
                     opacity,
                     transform,
@@ -1034,9 +1194,9 @@ impl WgpuRenderer {
                             (0.0, 0.0, false)
                         };
                     rect_instances.push(RectInstance {
-                        rect: bounds_array(*bounds),
+                        rect: bounds_array(scaled_rect(*bounds, scale)),
                         color,
-                        params: [*radius, *opacity, 0.0, gradient_enabled],
+                        params: [*radius * scale, *opacity, 0.0, gradient_enabled],
                         clip: [0.0; 4],
                         transform: [
                             transform.m[0],
@@ -1045,17 +1205,26 @@ impl WgpuRenderer {
                             transform.m[3],
                         ],
                         translation: [
-                            transform.m[4],
-                            transform.m[5],
+                            transform.m[4] * scale,
+                            transform.m[5] * scale,
                             gradient_row,
                             if horizontal { 1.0 } else { 0.0 },
                         ],
+                        border: [*border_width * scale, 0.0],
                     });
                     if let Some(clip) = clip {
                         if let Some(last) = rect_instances.last_mut() {
                             last.params[2] = 1.0;
-                            last.clip = clip_array(*clip);
+                            last.clip = clip_array(scaled_rect(*clip, scale));
                         }
+                    }
+                    if let Some(DrawCommand::Rects { count, .. }) = commands.last_mut() {
+                        *count += 1;
+                    } else {
+                        commands.push(DrawCommand::Rects {
+                            start: rect_instances.len() - 1,
+                            count: 1,
+                        });
                     }
                 }
                 SceneItem::Image {
@@ -1070,30 +1239,16 @@ impl WgpuRenderer {
                     let start = image_vertices.len();
                     push_image_vertices(
                         &mut image_vertices,
-                        *bounds,
+                        scaled_rect(*bounds, scale),
                         *fill_mode,
                         image,
-                        *clip,
+                        clip.map(|clip| scaled_rect(clip, scale)),
                         *opacity,
-                        *transform,
+                        scaled_transform(*transform, scale),
                     );
-                    let texture = create_image_texture(device, queue, image);
-                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("qmlrs image bind group"),
-                        layout: &self.image_bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&texture.1),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&self.image_sampler),
-                            },
-                        ],
-                    });
-                    image_textures.push(texture);
+                    let bind_group = self.image_bind_group(device, queue, image);
                     image_batches.push((start, image_vertices.len() - start, bind_group));
+                    commands.push(DrawCommand::Image(image_batches.len() - 1));
                 }
                 SceneItem::ShaderEffect {
                     bounds,
@@ -1106,8 +1261,8 @@ impl WgpuRenderer {
                     let start = shader_vertices.len();
                     push_shader_effect_vertices(
                         &mut shader_vertices,
-                        *bounds,
-                        *transform,
+                        scaled_rect(*bounds, scale),
+                        scaled_transform(*transform, scale),
                         *color,
                         *opacity,
                     );
@@ -1119,8 +1274,21 @@ impl WgpuRenderer {
                         hasher.finish(),
                         fragment_shader.clone(),
                     ));
+                    commands.push(DrawCommand::Shader(shader_batches.len() - 1));
                 }
-                SceneItem::Text { text, .. } => text_items.push(text),
+                SceneItem::Text { text, .. } => {
+                    hash_scene_text(text, &mut text_hasher);
+                    let index = text_items.len();
+                    text_items.push(text);
+                    if let Some(DrawCommand::Text { count, .. }) = commands.last_mut() {
+                        *count += 1;
+                    } else {
+                        commands.push(DrawCommand::Text {
+                            first: index,
+                            count: 1,
+                        });
+                    }
+                }
             }
         }
 
@@ -1230,7 +1398,15 @@ impl WgpuRenderer {
             );
         }
 
-        let text_vertex_count = self.prepare_text(device, queue, text_items, width, height)?;
+        let text_signature = text_hasher.finish();
+        let text_ranges = if self.prepared_text_signature == Some(text_signature) {
+            self.prepared_text_ranges.clone()
+        } else {
+            let (_, ranges) = self.prepare_text(device, queue, text_items, width, height, scale)?;
+            self.prepared_text_signature = Some(text_signature);
+            self.prepared_text_ranges = ranges.clone();
+            ranges
+        };
 
         let background = scene.background.to_linear();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1257,44 +1433,100 @@ impl WgpuRenderer {
                 occlusion_query_set: None,
             });
 
-            if !rect_instances.is_empty() {
-                pass.set_pipeline(&self.rect_pipeline);
-                pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                pass.set_bind_group(1, &self.gradient_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.quad_buffer.slice(..));
-                pass.set_vertex_buffer(1, self.rect_instance_buffer.slice(..));
-                pass.draw(0..6, 0..rect_instances.len() as u32);
-            }
-            if !image_batches.is_empty() {
-                pass.set_pipeline(&self.image_pipeline);
-                pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.image_vertex_buffer.slice(..));
-                for (start, count, bind_group) in &image_batches {
-                    pass.set_bind_group(1, bind_group, &[]);
-                    pass.draw(*start as u32..(*start + *count) as u32, 0..1);
-                }
-            }
-            if !shader_batches.is_empty() {
-                pass.set_bind_group(0, &self.shader_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.shader_vertex_buffer.slice(..));
-                for (start, count, hash, _) in &shader_batches {
-                    if let Some(pipeline) = self.shader_pipelines.get(hash) {
-                        pass.set_pipeline(pipeline);
+            for command in &commands {
+                match command {
+                    DrawCommand::Rects { start, count } => {
+                        if *count == 0 {
+                            continue;
+                        }
+                        pass.set_pipeline(&self.rect_pipeline);
+                        pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                        pass.set_bind_group(1, &self.gradient_bind_group, &[]);
+                        pass.set_vertex_buffer(0, self.quad_buffer.slice(..));
+                        pass.set_vertex_buffer(1, self.rect_instance_buffer.slice(..));
+                        pass.draw(0..6, *start as u32..(*start + *count) as u32);
+                    }
+                    DrawCommand::Image(index) => {
+                        let (start, count, bind_group) = &image_batches[*index];
+                        pass.set_pipeline(&self.image_pipeline);
+                        pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                        pass.set_vertex_buffer(0, self.image_vertex_buffer.slice(..));
+                        pass.set_bind_group(1, bind_group, &[]);
                         pass.draw(*start as u32..(*start + *count) as u32, 0..1);
+                    }
+                    DrawCommand::Shader(index) => {
+                        let (start, count, hash, _) = &shader_batches[*index];
+                        pass.set_bind_group(0, &self.shader_bind_group, &[]);
+                        pass.set_vertex_buffer(0, self.shader_vertex_buffer.slice(..));
+                        if let Some(pipeline) = self.shader_pipelines.get(hash) {
+                            pass.set_pipeline(pipeline);
+                            pass.draw(*start as u32..(*start + *count) as u32, 0..1);
+                        }
+                    }
+                    DrawCommand::Text { first, count } => {
+                        let mut start = None;
+                        let mut end = 0usize;
+                        for &(range_start, range_count) in
+                            text_ranges.iter().skip(*first).take(*count)
+                        {
+                            if range_count > 0 {
+                                start.get_or_insert(range_start);
+                                end = range_start + range_count;
+                            }
+                        }
+                        let Some(start) = start else {
+                            continue;
+                        };
+                        if start >= end {
+                            continue;
+                        }
+                        pass.set_pipeline(&self.text_pipeline);
+                        pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                        pass.set_bind_group(1, &self.glyph_atlas.bind_group, &[]);
+                        pass.set_vertex_buffer(0, self.text_vertex_buffer.slice(..));
+                        pass.draw(start as u32..end as u32, 0..1);
                     }
                 }
             }
-            if text_vertex_count > 0 {
-                pass.set_pipeline(&self.text_pipeline);
-                pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                pass.set_bind_group(1, &self.glyph_atlas.bind_group, &[]);
-                pass.set_vertex_buffer(0, self.text_vertex_buffer.slice(..));
-                pass.draw(0..text_vertex_count as u32, 0..1);
-            }
         }
         queue.submit(Some(encoder.finish()));
-        drop(image_textures);
         Ok(())
+    }
+
+    fn image_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        image: &Rc<ImageData>,
+    ) -> wgpu::BindGroup {
+        if let Some((_, _, _, bind_group)) = self
+            .image_texture_cache
+            .iter()
+            .find(|(cached, _, _, _)| Rc::ptr_eq(cached, image))
+        {
+            return bind_group.clone();
+        }
+        let (texture, view) = create_image_texture(device, queue, image);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("qmlrs image bind group"),
+            layout: &self.image_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                },
+            ],
+        });
+        if self.image_texture_cache.len() >= 8 {
+            self.image_texture_cache.remove(0);
+        }
+        self.image_texture_cache
+            .push((image.clone(), texture, view, bind_group.clone()));
+        bind_group
     }
 
     fn ensure_shader_pipeline(
@@ -1364,253 +1596,343 @@ impl WgpuRenderer {
         text_items: Vec<&SceneText>,
         width: u32,
         height: u32,
-    ) -> Result<usize> {
-        let mut cache = std::mem::take(&mut self.text_cache);
-        let mut layouts = Vec::new();
-
-        for text in text_items {
-            if text.text.is_empty() && text.cursor.is_none() {
-                continue;
-            }
-            let font_size = text.font_size.max(1.0);
-            let line_height = (font_size * 1.25).max(1.0);
-            let wrap_width = if text.wrap_mode != 0 && text.bounds.width > 0.0 {
-                Some(text.bounds.width)
-            } else {
-                None
-            };
-            let key = TextShapeKey {
-                text: text.text.clone(),
-                font_size: font_size.to_bits(),
-                family: text.font_family.clone(),
-                bold: text.bold,
-                italic: text.italic,
-                wrap_width: wrap_width.map(f32::to_bits).unwrap_or(0),
-                alignment: text.horizontal_alignment,
-            };
-            let buffer = if let Some(buffer) = cache.remove(&key) {
-                buffer
-            } else {
-                let metrics = Metrics::new(font_size, line_height);
-                let mut buffer = Buffer::new(&mut self.font_system, metrics);
-                buffer.set_size(&mut self.font_system, wrap_width, None);
-                let family = match text.font_family.as_str() {
-                    "" | "sans-serif" | "Sans" => Family::SansSerif,
-                    "serif" => Family::Serif,
-                    "monospace" => Family::Monospace,
-                    other => Family::Name(other),
-                };
-                let mut attrs = Attrs::new().family(family);
-                if text.bold {
-                    attrs = attrs.weight(Weight::BOLD);
-                }
-                if text.italic {
-                    attrs = attrs.style(Style::Italic);
-                }
-                let align = match text.horizontal_alignment & 0xF {
-                    2 => Some(Align::Right),
-                    4 => Some(Align::Center),
-                    8 => Some(Align::Justified),
-                    _ => Some(Align::Left),
-                };
-                buffer.set_rich_text(
-                    &mut self.font_system,
-                    [(text.text.as_str(), attrs.clone())],
-                    &attrs,
-                    Shaping::Advanced,
-                    align,
-                );
-                buffer.shape_until_scroll(&mut self.font_system, false);
-                buffer
-            };
-            let mut text_width: f32 = 0.0;
-            let mut lines = 0usize;
-            for run in buffer.layout_runs() {
-                text_width = text_width.max(run.line_w);
-                lines += 1;
-            }
-            if lines == 0 {
-                lines = 1;
-            }
-            let text_height = lines as f32 * line_height;
-            let horizontal_shift = if wrap_width.is_none() {
-                match text.horizontal_alignment & 0xF {
-                    2 => (text.bounds.width - text_width).max(0.0),
-                    4 => ((text.bounds.width - text_width) / 2.0).max(0.0),
-                    _ => 0.0,
-                }
-            } else {
-                0.0
-            };
-            let vertical_shift = if text.vertical_alignment & 0x40 != 0 {
-                (text.bounds.height - text_height).max(0.0)
-            } else if text.vertical_alignment & 0x80 != 0 {
-                ((text.bounds.height - text_height) / 2.0).max(0.0)
-            } else {
-                0.0
-            };
-            layouts.push(PreparedTextLayout {
-                key,
-                buffer,
-                left: text.bounds.x + horizontal_shift,
-                top: text.bounds.y + vertical_shift,
-                text,
-            });
-        }
-
-        let vertices = loop {
-            if let Some(vertices) = self.build_text_vertices(&layouts, width, height, queue) {
-                break vertices;
-            }
-            if !self.glyph_atlas.grow(device) {
-                break Vec::new();
-            }
-        };
-
-        if cache.len() + layouts.len() > 512 {
-            cache.clear();
-        }
-        for layout in layouts.drain(..) {
-            cache.insert(layout.key, layout.buffer);
-        }
-        self.text_cache = cache;
-
-        if vertices.len() > self.text_vertex_capacity {
-            self.text_vertex_capacity = vertices.len().next_power_of_two();
-            self.text_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("qmlrs text vertices"),
-                size: (self.text_vertex_capacity * size_of::<TextVertex>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        if !vertices.is_empty() {
-            queue.write_buffer(&self.text_vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-        }
-        Ok(vertices.len())
-    }
-
-    fn build_text_vertices(
-        &mut self,
-        layouts: &[PreparedTextLayout<'_>],
-        width: u32,
-        height: u32,
-        queue: &wgpu::Queue,
-    ) -> Option<Vec<TextVertex>> {
-        let mut vertices = Vec::new();
+        scale: f32,
+    ) -> Result<(usize, Vec<(usize, usize)>)> {
+        let text_count = text_items.len();
         let page_clip = Rect::new(0.0, 0.0, width as f32, height as f32);
 
-        for layout in layouts {
-            let text = layout.text;
-            let clip = text.clip.unwrap_or(page_clip);
-            let clip_array = [clip.x, clip.y, clip.right(), clip.bottom()];
-            let [r, g, b, a] = text.color.to_linear();
-            let color = [r, g, b, a * text.opacity];
-            let [sr, sg, sb, sa] = text.selection_color.to_linear();
-            let selection_color = [sr, sg, sb, sa * text.opacity];
-            let [cr, cg, cb, _] = text.color.to_linear();
-            let cursor_color = [cr, cg, cb, text.opacity];
-            let selection = text.selection.map(|(start, end)| {
-                (
-                    char_to_byte(&text.text, start),
-                    char_to_byte(&text.text, end),
-                )
-            });
-            let line_starts = line_char_starts(&layout.buffer);
+        loop {
+            let mut cache = std::mem::take(&mut self.text_cache);
+            let mut layouts = Vec::new();
+            let mut keys = Vec::new();
+            let mut blocks: Vec<Option<Rc<Vec<TextVertex>>>> = vec![None; text_count];
 
-            if let Some((selection_start, selection_end)) = selection {
-                for run in layout.buffer.layout_runs() {
-                    let line_start = line_starts.get(run.line_i).copied().unwrap_or(0);
-                    for glyph in run.glyphs {
-                        let start = glyph.start.min(run.text.len());
-                        let end = glyph.end.min(run.text.len());
-                        let glyph_start = line_start + run.text[..start].chars().count();
-                        let glyph_end = line_start + run.text[..end].chars().count();
-                        if glyph_start < selection_end && glyph_end > selection_start {
-                            push_text_quad(
-                                text.transform,
-                                TextQuad {
-                                    rect: [
-                                        layout.left + glyph.x,
-                                        layout.top + run.line_top,
-                                        layout.left + glyph.x + glyph.w,
-                                        layout.top + run.line_top + run.line_height,
-                                    ],
-                                    uv: [[0.0, 0.0]; 4],
-                                    color: selection_color,
-                                    clip: clip_array,
-                                    mode: 2.0,
-                                },
-                                &mut vertices,
-                            );
-                        }
-                    }
+            for source_index in 0..text_count {
+                let text = text_items[source_index];
+                if text.text.is_empty() && text.cursor.is_none() {
+                    continue;
                 }
-            }
-
-            for run in layout.buffer.layout_runs() {
-                for glyph in run.glyphs {
-                    let physical = glyph.physical((layout.left, layout.top), 1.0);
-                    let atlas = self.glyph_atlas.ensure_glyph(
-                        queue,
+                let prepared_key = prepared_text_key(text, width, height, scale);
+                if let Some(block) = self.prepared_text_vertex_cache.get(&prepared_key).cloned() {
+                    blocks[source_index] = Some(block);
+                    continue;
+                }
+                let font_size = text.font_size.max(1.0) * scale;
+                let line_height = (font_size * 1.25).max(1.0);
+                let wrap_width = if text.wrap_mode != 0 && text.bounds.width > 0.0 {
+                    Some(text.bounds.width * scale)
+                } else {
+                    None
+                };
+                let key = TextShapeKey {
+                    text: text.text.clone(),
+                    font_size: font_size.to_bits(),
+                    family: text.font_family.clone(),
+                    bold: text.bold,
+                    italic: text.italic,
+                    wrap_width: wrap_width.map(f32::to_bits).unwrap_or(0),
+                    alignment: text.horizontal_alignment,
+                };
+                let buffer = if let Some(buffer) = cache.remove(&key) {
+                    buffer
+                } else {
+                    let metrics = Metrics::new(font_size, line_height);
+                    let mut buffer = Buffer::new(&mut self.font_system, metrics);
+                    buffer.set_size(&mut self.font_system, wrap_width, None);
+                    let family = match text.font_family.as_str() {
+                        "" | "sans-serif" | "Sans" => Family::SansSerif,
+                        "serif" => Family::Serif,
+                        "monospace" => Family::Monospace,
+                        other => Family::Name(other),
+                    };
+                    let mut attrs = Attrs::new().family(family);
+                    if text.bold {
+                        attrs = attrs.weight(Weight::BOLD);
+                    }
+                    if text.italic {
+                        attrs = attrs.style(Style::Italic);
+                    }
+                    let align = match text.horizontal_alignment & 0xF {
+                        2 => Some(Align::Right),
+                        4 => Some(Align::Center),
+                        8 => Some(Align::Justified),
+                        _ => Some(Align::Left),
+                    };
+                    buffer.set_rich_text(
                         &mut self.font_system,
-                        &mut self.swash_cache,
-                        physical.cache_key,
-                    )?;
-                    if atlas.width == 0 || atlas.height == 0 {
-                        continue;
-                    }
-                    let x0 = physical.x as f32 + atlas.left as f32;
-                    let y0 = physical.y as f32 + run.line_y.round() - atlas.top as f32;
-                    let x1 = x0 + atlas.width as f32;
-                    let y1 = y0 + atlas.height as f32;
-                    let size = self.glyph_atlas.size as f32;
-                    let u0 = (atlas.x as f32 + 0.5) / size;
-                    let v0 = (atlas.y as f32 + 0.5) / size;
-                    let u1 = (atlas.x as f32 + atlas.width as f32 - 0.5) / size;
-                    let v1 = (atlas.y as f32 + atlas.height as f32 - 0.5) / size;
-                    push_text_quad(
-                        text.transform,
-                        TextQuad {
-                            rect: [x0, y0, x1, y1],
-                            uv: [[u0, v0], [u1, v0], [u0, v1], [u1, v1]],
-                            color,
-                            clip: clip_array,
-                            mode: if atlas.color { 1.0 } else { 0.0 },
+                        [(text.text.as_str(), attrs.clone())],
+                        &attrs,
+                        if text.font_family == "monospace" {
+                            Shaping::Basic
+                        } else {
+                            Shaping::Advanced
                         },
-                        &mut vertices,
+                        align,
                     );
+                    buffer.shape_until_scroll(&mut self.font_system, false);
+                    buffer
+                };
+                let mut text_width: f32 = 0.0;
+                let mut lines = 0usize;
+                for run in buffer.layout_runs() {
+                    text_width = text_width.max(run.line_w);
+                    lines += 1;
+                }
+                if lines == 0 {
+                    lines = 1;
+                }
+                let text_height = lines as f32 * line_height;
+                let horizontal_shift = if wrap_width.is_none() {
+                    match text.horizontal_alignment & 0xF {
+                        2 => (text.bounds.width * scale - text_width).max(0.0),
+                        4 => ((text.bounds.width * scale - text_width) / 2.0).max(0.0),
+                        _ => 0.0,
+                    }
+                } else {
+                    0.0
+                };
+                let vertical_shift = if text.vertical_alignment & 0x40 != 0 {
+                    (text.bounds.height * scale - text_height).max(0.0)
+                } else if text.vertical_alignment & 0x80 != 0 {
+                    ((text.bounds.height * scale - text_height) / 2.0).max(0.0)
+                } else {
+                    0.0
+                };
+                layouts.push(PreparedTextLayout {
+                    key,
+                    buffer,
+                    left: (text.bounds.x + horizontal_shift) * scale,
+                    top: (text.bounds.y + vertical_shift) * scale,
+                    text,
+                    source_index,
+                });
+                keys.push(prepared_key);
+            }
+
+            let mut built = Vec::with_capacity(layouts.len());
+            let mut needs_grow = false;
+            for layout in &layouts {
+                match self.build_text_item_vertices(layout, page_clip, queue, scale) {
+                    Some(block) => built.push(block),
+                    None => {
+                        needs_grow = true;
+                        break;
+                    }
+                }
+            }
+            if needs_grow {
+                self.text_cache = cache;
+                if self.glyph_atlas.grow(device) {
+                    self.prepared_text_vertex_cache.clear();
+                    continue;
+                }
+                return Ok((0, vec![(0, 0); text_count]));
+            }
+            for ((layout, key), block) in layouts.into_iter().zip(keys).zip(built) {
+                let block = Rc::new(block);
+                if self.prepared_text_vertex_cache.len() >= 512 {
+                    self.prepared_text_vertex_cache.clear();
+                }
+                self.prepared_text_vertex_cache.insert(key, block.clone());
+                if cache.len() >= 512 {
+                    cache.clear();
+                }
+                cache.insert(layout.key, layout.buffer);
+                blocks[layout.source_index] = Some(block);
+            }
+            self.text_cache = cache;
+
+            // Assemble vertices in scene paint order so merged draw commands
+            // always reference monotonically increasing vertex ranges.
+            let mut vertices = Vec::new();
+            let mut ranges = vec![(0usize, 0usize); text_count];
+            for (source_index, block) in blocks.into_iter().enumerate() {
+                if let Some(block) = block {
+                    let start = vertices.len();
+                    vertices.extend_from_slice(&block);
+                    ranges[source_index] = (start, block.len());
                 }
             }
 
-            if let Some(cursor) = text.cursor {
-                let caret = text
-                    .carets
-                    .iter()
-                    .rfind(|caret| caret.index == cursor)
-                    .or_else(|| {
-                        text.carets
-                            .iter()
-                            .min_by_key(|caret| caret.index.abs_diff(cursor))
-                    });
-                if let Some(caret) = caret {
-                    push_text_quad(
-                        text.transform,
-                        TextQuad {
-                            rect: [
-                                text.bounds.x + caret.x,
-                                text.bounds.y + caret.y,
-                                text.bounds.x + caret.x + 1.2,
-                                text.bounds.y + caret.y + caret.line_height,
-                            ],
-                            uv: [[0.0, 0.0]; 4],
-                            color: cursor_color,
-                            clip: clip_array,
-                            mode: 2.0,
-                        },
-                        &mut vertices,
-                    );
+            if vertices.len() > self.text_vertex_capacity {
+                self.text_vertex_capacity = vertices.len().next_power_of_two();
+                self.text_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("qmlrs text vertices"),
+                    size: (self.text_vertex_capacity * size_of::<TextVertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            if !vertices.is_empty() {
+                queue.write_buffer(&self.text_vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+            }
+            return Ok((vertices.len(), ranges));
+        }
+    }
+
+    fn build_text_item_vertices(
+        &mut self,
+        layout: &PreparedTextLayout<'_>,
+        page_clip: Rect,
+        queue: &wgpu::Queue,
+        scale: f32,
+    ) -> Option<Vec<TextVertex>> {
+        let mut vertices = Vec::new();
+        let text = layout.text;
+        let clip = text
+            .clip
+            .map(|clip| scaled_rect(clip, scale))
+            .unwrap_or(page_clip);
+        let clip_array = [clip.x, clip.y, clip.right(), clip.bottom()];
+        let transform = scaled_transform(text.transform, scale);
+        let [sr, sg, sb, sa] = text.selection_color.to_linear();
+        let selection_color = [sr, sg, sb, sa * text.opacity];
+        let [cr, cg, cb, _] = text.color.to_linear();
+        let cursor_color = [cr, cg, cb, text.opacity];
+        let selection = text.selection.map(|(start, end)| {
+            (
+                char_to_byte(&text.text, start),
+                char_to_byte(&text.text, end),
+            )
+        });
+        let line_starts = line_char_starts(&layout.buffer);
+
+        if let Some((selection_start, selection_end)) = selection {
+            for run in layout.buffer.layout_runs() {
+                let line_start = line_starts.get(run.line_i).copied().unwrap_or(0);
+                let mut last_byte = 0usize;
+                let mut last_char = 0usize;
+                for glyph in run.glyphs {
+                    let start = glyph.start.min(run.text.len());
+                    let end = glyph.end.min(run.text.len());
+                    let (glyph_start, glyph_end) = if start >= last_byte && end >= start {
+                        last_char += run.text[last_byte..start].chars().count();
+                        let start_char = last_char;
+                        let end_char = start_char + run.text[start..end].chars().count();
+                        last_byte = end;
+                        last_char = end_char;
+                        (line_start + start_char, line_start + end_char)
+                    } else {
+                        (
+                            line_start + run.text[..start].chars().count(),
+                            line_start + run.text[..end].chars().count(),
+                        )
+                    };
+                    if glyph_start < selection_end && glyph_end > selection_start {
+                        push_text_quad(
+                            transform,
+                            TextQuad {
+                                rect: [
+                                    layout.left + glyph.x,
+                                    layout.top + run.line_top,
+                                    layout.left + glyph.x + glyph.w,
+                                    layout.top + run.line_top + run.line_height,
+                                ],
+                                uv: [[0.0, 0.0]; 4],
+                                color: selection_color,
+                                clip: clip_array,
+                                mode: 2.0,
+                            },
+                            &mut vertices,
+                        );
+                    }
                 }
+            }
+        }
+
+        let mut span_index = 0usize;
+        let mut last_glyph_char = 0usize;
+        for run in layout.buffer.layout_runs() {
+            let line_start = line_starts.get(run.line_i).copied().unwrap_or(0);
+            let mut last_byte = 0usize;
+            let mut last_char = 0usize;
+            for glyph in run.glyphs {
+                let physical = glyph.physical((layout.left, layout.top), 1.0);
+                let start = glyph.start.min(run.text.len());
+                let line_char = if start >= last_byte {
+                    last_char += run.text[last_byte..start].chars().count();
+                    last_byte = start;
+                    last_char
+                } else {
+                    run.text[..start].chars().count()
+                };
+                let glyph_char = line_start + line_char;
+                if glyph_char < last_glyph_char {
+                    span_index = 0;
+                }
+                last_glyph_char = glyph_char;
+                while let Some(span) = text.color_spans.get(span_index) {
+                    if span.end <= glyph_char {
+                        span_index += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let style_color = match text.color_spans.get(span_index) {
+                    Some(span) if span.start <= glyph_char => span.color,
+                    _ => text.color,
+                };
+                let [r, g, b, a] = style_color.to_linear();
+                let color = [r, g, b, a * text.opacity];
+                let atlas = self.glyph_atlas.ensure_glyph(
+                    queue,
+                    &mut self.font_system,
+                    &mut self.swash_cache,
+                    physical.cache_key,
+                )?;
+                if atlas.width == 0 || atlas.height == 0 {
+                    continue;
+                }
+                let x0 = physical.x as f32 + atlas.left as f32;
+                let y0 = physical.y as f32 + run.line_y.round() - atlas.top as f32;
+                let x1 = x0 + atlas.width as f32;
+                let y1 = y0 + atlas.height as f32;
+                let size = self.glyph_atlas.size as f32;
+                let u0 = (atlas.x as f32 + 0.5) / size;
+                let v0 = (atlas.y as f32 + 0.5) / size;
+                let u1 = (atlas.x as f32 + atlas.width as f32 - 0.5) / size;
+                let v1 = (atlas.y as f32 + atlas.height as f32 - 0.5) / size;
+                push_text_quad(
+                    transform,
+                    TextQuad {
+                        rect: [x0, y0, x1, y1],
+                        uv: [[u0, v0], [u1, v0], [u0, v1], [u1, v1]],
+                        color,
+                        clip: clip_array,
+                        mode: if atlas.color { 1.0 } else { 0.0 },
+                    },
+                    &mut vertices,
+                );
+            }
+        }
+
+        if let Some(cursor) = text.cursor {
+            let caret = text
+                .carets
+                .iter()
+                .rfind(|caret| caret.index == cursor)
+                .or_else(|| {
+                    text.carets
+                        .iter()
+                        .min_by_key(|caret| caret.index.abs_diff(cursor))
+                });
+            if let Some(caret) = caret {
+                push_text_quad(
+                    transform,
+                    TextQuad {
+                        rect: [
+                            (text.bounds.x + caret.x) * scale,
+                            (text.bounds.y + caret.y) * scale,
+                            (text.bounds.x + caret.x + 1.2) * scale,
+                            (text.bounds.y + caret.y + caret.line_height) * scale,
+                        ],
+                        uv: [[0.0, 0.0]; 4],
+                        color: cursor_color,
+                        clip: clip_array,
+                        mode: 2.0,
+                    },
+                    &mut vertices,
+                );
             }
         }
         Some(vertices)
@@ -1817,12 +2139,138 @@ fn sample_gradient(stops: &[GradientStopData], t: f32) -> crate::Color {
     last.color
 }
 
+fn scaled_rect(rect: Rect, scale: f32) -> Rect {
+    Rect::new(
+        rect.x * scale,
+        rect.y * scale,
+        rect.width * scale,
+        rect.height * scale,
+    )
+}
+
+fn scaled_transform(transform: crate::scene::Transform2D, scale: f32) -> crate::scene::Transform2D {
+    crate::scene::Transform2D {
+        m: [
+            transform.m[0],
+            transform.m[1],
+            transform.m[2],
+            transform.m[3],
+            transform.m[4] * scale,
+            transform.m[5] * scale,
+        ],
+    }
+}
+
 fn bounds_array(rect: Rect) -> [f32; 4] {
     [rect.x, rect.y, rect.width, rect.height]
 }
 
 fn clip_array(rect: Rect) -> [f32; 4] {
     [rect.x, rect.y, rect.width, rect.height]
+}
+
+fn batch_kind(item: &SceneItem) -> Option<u8> {
+    match item {
+        SceneItem::Rect { .. } => Some(0),
+        SceneItem::Text { .. } => Some(1),
+        _ => None,
+    }
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.width > 0.0
+        && a.height > 0.0
+        && b.width > 0.0
+        && b.height > 0.0
+        && a.x < b.right()
+        && b.x < a.right()
+        && a.y < b.bottom()
+        && b.y < a.bottom()
+}
+
+/// Group consecutive-like primitives when moving them cannot change visuals.
+///
+/// Scene items are painted back-to-front.  A later item may be moved before
+/// intervening items as long as their axis-aligned bounds do not intersect, so
+/// draw commands can be batched without changing overlap order.
+fn batch_scene_items(items: &[SceneItem]) -> Vec<usize> {
+    let bounds: Vec<Rect> = items.iter().map(SceneItem::bounds).collect();
+    let mut order = Vec::with_capacity(items.len());
+    for index in 0..items.len() {
+        let Some(kind) = batch_kind(&items[index]) else {
+            order.push(index);
+            continue;
+        };
+        let last_same = order
+            .iter()
+            .rposition(|&item| batch_kind(&items[item]) == Some(kind));
+        match last_same {
+            Some(position) if position + 1 == order.len() => order.push(index),
+            Some(position) => {
+                let current = bounds[index];
+                let conflicts = order[position + 1..]
+                    .iter()
+                    .any(|&other| rects_overlap(current, bounds[other]));
+                if conflicts {
+                    order.push(index);
+                } else {
+                    order.insert(position + 1, index);
+                }
+            }
+            None => order.push(index),
+        }
+    }
+    order
+}
+
+fn hash_color(hasher: &mut impl Hasher, color: crate::value::Color) {
+    color.r.to_bits().hash(hasher);
+    color.g.to_bits().hash(hasher);
+    color.b.to_bits().hash(hasher);
+    color.a.to_bits().hash(hasher);
+}
+
+fn hash_rect(hasher: &mut impl Hasher, rect: Rect) {
+    rect.x.to_bits().hash(hasher);
+    rect.y.to_bits().hash(hasher);
+    rect.width.to_bits().hash(hasher);
+    rect.height.to_bits().hash(hasher);
+}
+
+fn hash_scene_text(text: &SceneText, hasher: &mut DefaultHasher) {
+    text.text.hash(hasher);
+    hash_rect(hasher, text.bounds);
+    hash_color(hasher, text.color);
+    text.color_spans.len().hash(hasher);
+    for span in &text.color_spans {
+        span.start.hash(hasher);
+        span.end.hash(hasher);
+        hash_color(hasher, span.color);
+    }
+    text.font_size.to_bits().hash(hasher);
+    text.font_family.hash(hasher);
+    text.bold.hash(hasher);
+    text.italic.hash(hasher);
+    text.horizontal_alignment.hash(hasher);
+    text.vertical_alignment.hash(hasher);
+    text.wrap_mode.hash(hasher);
+    if let Some(clip) = text.clip {
+        hash_rect(hasher, clip);
+    }
+    text.opacity.to_bits().hash(hasher);
+    for value in text.transform.m {
+        value.to_bits().hash(hasher);
+    }
+    text.carets.len().hash(hasher);
+    for caret in &text.carets {
+        caret.index.hash(hasher);
+        caret.x.to_bits().hash(hasher);
+        caret.y.to_bits().hash(hasher);
+        caret.line_height.to_bits().hash(hasher);
+    }
+    text.cursor.hash(hasher);
+    text.selection.hash(hasher);
+    hash_color(hasher, text.selection_color);
 }
 
 fn create_image_texture(
@@ -2028,18 +2476,24 @@ impl HeadlessRenderer {
     pub fn synchronize(&self) -> Result<()> {
         self.device
             .poll(wgpu::PollType::Wait)
-            .map_err(|error| Error::Renderer(error.to_string()))?;
-        Ok(())
+            .map(|_| ())
+            .map_err(|error| Error::Renderer(error.to_string()))
     }
 
     pub fn render(&mut self, scene: &Scene) -> Result<Vec<u8>> {
-        self.renderer.render(
+        self.render_scaled(scene, 1.0)
+    }
+
+    /// Renders a logical-coordinate scene into this physical-size target.
+    pub fn render_scaled(&mut self, scene: &Scene, scale_factor: f32) -> Result<Vec<u8>> {
+        self.renderer.render_scaled(
             &self.device,
             &self.queue,
             &self.view,
             self.width,
             self.height,
             scene,
+            scale_factor,
         )?;
         let padded_bytes_per_row = align_to(self.width.max(1) * 4, 256);
         let mut encoder = self
@@ -2102,6 +2556,27 @@ impl HeadlessRenderer {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Renders a frame and encodes it as PNG.
+    pub fn render_png(&mut self, scene: &Scene) -> Result<Vec<u8>> {
+        self.render_png_scaled(scene, 1.0)
+    }
+
+    /// Renders a logical-coordinate scene at `scale_factor` and encodes it as
+    /// PNG.
+    pub fn render_png_scaled(&mut self, scene: &Scene, scale_factor: f32) -> Result<Vec<u8>> {
+        let pixels = self.render_scaled(scene, scale_factor)?;
+        let mut output = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut output)
+            .write_image(
+                &pixels,
+                self.width.max(1),
+                self.height.max(1),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|error| Error::Renderer(error.to_string()))?;
+        Ok(output)
     }
 }
 

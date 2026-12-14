@@ -22,10 +22,10 @@ use boa_engine::{
 use boa_gc::{empty_trace, Finalize, Trace};
 use indexmap::IndexMap;
 
-use crate::engine::EngineState;
+use crate::engine::{EngineState, TimerCommand};
 use crate::error::{Error, Result};
 use crate::model::{model_from_value, ModelHandle};
-use crate::object::{ExternalObject, QmlObject};
+use crate::object::{ExternalObject, QmlObject, WeakExternalObject};
 use crate::value::Value;
 
 #[derive(Clone)]
@@ -49,12 +49,53 @@ unsafe impl Trace for PropertyCapture {
 }
 
 #[derive(Clone)]
+struct TimerMethodCapture {
+    state: StateCapture,
+    node: u64,
+    method: String,
+}
+
+impl Finalize for TimerMethodCapture {}
+unsafe impl Trace for TimerMethodCapture {
+    empty_trace!();
+}
+
+#[derive(Clone)]
 enum ScopeSource {
-    Property { node: u64, property: String },
+    Property {
+        node: u64,
+        property: String,
+    },
+    /// Look up a context value by name at access time.  Capturing the value
+    /// itself would keep Rust host objects (and their graphics resources)
+    /// alive inside Boa's thread-local GC closures after the engine is gone.
+    Context(String),
+    /// A Rust object referenced by its engine-assigned id.
+    External(u64),
+    /// A value from the node's generated extra scope.
+    Extra {
+        node: u64,
+        name: String,
+    },
     Constant(Value),
     Object(u64),
-    Function { node: u64, name: String },
-    Signal { node: u64, name: String },
+    Function {
+        node: u64,
+        name: String,
+    },
+    Signal {
+        node: u64,
+        name: String,
+    },
+}
+
+impl ScopeSource {
+    fn from_value(value: Value) -> Self {
+        match value {
+            Value::External(external) => Self::External(external.id),
+            other => Self::Constant(other),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -95,7 +136,7 @@ unsafe impl Trace for SignalCapture {
 #[derive(Clone)]
 struct ExternalPropertyCapture {
     state: StateCapture,
-    external: ExternalObject,
+    external: WeakExternalObject,
     property: String,
 }
 
@@ -107,7 +148,7 @@ unsafe impl Trace for ExternalPropertyCapture {
 #[derive(Clone)]
 struct ExternalMethodCapture {
     state: StateCapture,
-    external: ExternalObject,
+    external: WeakExternalObject,
     method: String,
 }
 
@@ -177,6 +218,10 @@ pub(crate) fn install_prelude(context: &mut Context) -> Result<()> {
     Qt.Key_Right = 0x01000014;
     Qt.Key_Up = 0x01000013;
     Qt.Key_Down = 0x01000015;
+    Qt.WidgetShortcut = 0;
+    Qt.WidgetWithChildrenShortcut = 1;
+    Qt.WindowShortcut = 2;
+    Qt.ApplicationShortcut = 3;
 
     function byte(v) {
         return Math.max(0, Math.min(255, Math.round(v * 255)));
@@ -237,6 +282,7 @@ pub(crate) fn install_prelude(context: &mut Context) -> Result<()> {
     };
     globalThis.ListView = { Vertical: 0, Horizontal: 1 };
     globalThis.MouseArea = { LeftButton: 1, RightButton: 2, MiddleButton: 4 };
+    globalThis.FileDialog = { OpenFile: 0, OpenFiles: 1, SaveFile: 2 };
     globalThis.Animation = { Infinite: -1, Once: 1 };
     globalThis.Easing = {
         Linear: 0, InQuad: 1, OutQuad: 2, InOutQuad: 3,
@@ -319,6 +365,7 @@ pub(crate) fn eval_expression(
         context,
         state,
         node,
+        node,
         source,
         extra_args,
         EvalMode::Expression,
@@ -334,10 +381,22 @@ pub(crate) fn eval_handler(
     source: &str,
     extra_args: &[(String, Value)],
 ) -> Result<Value> {
+    eval_handler_scoped(context, state, node, node, source, extra_args)
+}
+
+pub(crate) fn eval_handler_scoped(
+    context: &mut Context,
+    state: &Rc<RefCell<EngineState>>,
+    scope_node: &QmlObject,
+    this_node: &QmlObject,
+    source: &str,
+    extra_args: &[(String, Value)],
+) -> Result<Value> {
     let js = eval_code(
         context,
         state,
-        node,
+        scope_node,
+        this_node,
         source,
         extra_args,
         EvalMode::Statements,
@@ -354,30 +413,77 @@ enum EvalMode {
 fn eval_code(
     context: &mut Context,
     state: &Rc<RefCell<EngineState>>,
-    node: &QmlObject,
+    scope_node: &QmlObject,
+    this_node: &QmlObject,
     source: &str,
     extra_args: &[(String, Value)],
     mode: EvalMode,
 ) -> JsResult<JsValue> {
-    let scope = build_scope(context, state, node, extra_args)?;
-    let this = build_object_bridge(context, state, node)?;
-    let global = context.global_object().clone();
-    global.set(js_string!("__qmlScope"), scope, false, context)?;
-    global.set(js_string!("__qmlThis"), this, false, context)?;
-
-    let source = match mode {
-        EvalMode::Expression => {
-            format!(
-                "(function() {{ with (__qmlScope) {{ return ({}); }} }}).call(__qmlThis)",
-                source
-            )
-        }
-        EvalMode::Statements => format!(
-            "(function() {{ with (__qmlScope) {{\n{}\n}} }}).call(__qmlThis)",
-            source
-        ),
+    let key = match mode {
+        EvalMode::Expression => format!("e:{source}"),
+        EvalMode::Statements => format!("s:{source}"),
     };
-    context.eval(Source::from_bytes(&source))
+    let cached = state.borrow().compiled_js.get(&key).cloned();
+    let function = if let Some(function) = cached {
+        function
+    } else {
+        let wrapped = match mode {
+            EvalMode::Expression => format!(
+                // Newlines keep a trailing `// comment` from swallowing the
+                // closing parenthesis.
+                "(function(__qmlScope) {{ with (__qmlScope) {{ return (\n{}\n); }} }})",
+                source
+            ),
+            EvalMode::Statements => {
+                format!(
+                    "(function(__qmlScope) {{ with (__qmlScope) {{\n{}\n}} }})",
+                    source
+                )
+            }
+        };
+        let value = context.eval(Source::from_bytes(&wrapped))?;
+        let Some(function) = value.as_object() else {
+            return Err(JsNativeError::typ()
+                .with_message("QML expression did not compile to a function")
+                .into());
+        };
+        state.borrow_mut().compiled_js.insert(key, function.clone());
+        function
+    };
+
+    let scope_id = scope_node.node_id();
+    let base_scope = {
+        let cached = state.borrow().scope_cache.get(&scope_id).cloned();
+        match cached {
+            Some(scope) => scope,
+            None => {
+                let scope = build_scope(context, state, scope_node, &[])?;
+                state
+                    .borrow_mut()
+                    .scope_cache
+                    .insert(scope_id, scope.clone());
+                scope
+            }
+        }
+    };
+    let scope = if extra_args.is_empty() {
+        base_scope
+    } else {
+        let child = JsObject::with_object_proto(context.intrinsics());
+        child.set_prototype(Some(base_scope));
+        for (name, value) in extra_args {
+            let js_value = value_to_js(context, state, value)?;
+            let descriptor = PropertyDescriptor::builder()
+                .value(js_value)
+                .writable(true)
+                .enumerable(false)
+                .configurable(true);
+            child.define_property_or_throw(JsString::from(name.as_str()), descriptor, context)?;
+        }
+        child
+    };
+    let this = cached_object_bridge(context, state, this_node)?;
+    function.call(&this.clone().into(), &[scope.into()], context)
 }
 
 fn build_scope(
@@ -657,13 +763,20 @@ fn collect_scope_entries(
     let mut entries = Vec::new();
 
     for (name, value) in extra_args {
-        entries.push((name.clone(), ScopeSource::Constant(value.clone())));
+        entries.push((name.clone(), ScopeSource::from_value(value.clone())));
     }
 
     {
         let extra = node.inner.borrow().extra_scope.clone();
-        for (name, value) in extra.values.borrow().iter() {
-            entries.push((name.clone(), ScopeSource::Constant(value.clone())));
+        let id = node.node_id();
+        for name in extra.values.borrow().keys() {
+            entries.push((
+                name.clone(),
+                ScopeSource::Extra {
+                    node: id,
+                    name: name.clone(),
+                },
+            ));
         }
     }
 
@@ -719,8 +832,8 @@ fn collect_scope_entries(
         current = data.parent_object();
     }
 
-    for (name, value) in state.borrow().context_values.clone() {
-        entries.push((name, ScopeSource::Constant(value)));
+    for name in state.borrow().context_values.keys() {
+        entries.push((name.clone(), ScopeSource::Context(name.clone())));
     }
     entries
 }
@@ -740,11 +853,41 @@ fn scope_get(context: &mut Context, capture: &ScopeCapture) -> JsResult<JsValue>
             }
         }
         ScopeSource::Constant(value) => value_to_js(context, &capture.state.0, value),
+        ScopeSource::Context(name) => {
+            let value = capture.state.0.borrow().context_values.get(name).cloned();
+            match value {
+                Some(value) => value_to_js(context, &capture.state.0, &value),
+                None => Ok(JsValue::undefined()),
+            }
+        }
+        ScopeSource::External(id) => {
+            let external = capture.state.0.borrow().externals.get(id).cloned();
+            match external {
+                Some(external) => {
+                    Ok(cached_external_bridge(context, &capture.state.0, &external)?.into())
+                }
+                None => Ok(JsValue::undefined()),
+            }
+        }
+        ScopeSource::Extra { node, name } => {
+            let value = {
+                let state = capture.state.0.borrow();
+                state.node(*node).and_then(|object| {
+                    let extra = object.inner.borrow().extra_scope.clone();
+                    let value = extra.values.borrow().get(name).cloned();
+                    value
+                })
+            };
+            match value {
+                Some(value) => value_to_js(context, &capture.state.0, &value),
+                None => Ok(JsValue::undefined()),
+            }
+        }
         ScopeSource::Object(node) => {
             let object = capture.state.0.borrow().node(*node);
             match object {
                 Some(object) => {
-                    let bridge = build_object_bridge(context, &capture.state.0, &object)?;
+                    let bridge = cached_object_bridge(context, &capture.state.0, &object)?;
                     Ok(bridge.into())
                 }
                 None => Ok(JsValue::undefined()),
@@ -755,15 +898,13 @@ fn scope_get(context: &mut Context, capture: &ScopeCapture) -> JsResult<JsValue>
             let Some(object) = capture.state.0.borrow().node(*node) else {
                 return Ok(JsValue::undefined());
             };
-            let function = make_qml_function(context, &capture.state.0, &object, name)?;
-            Ok(function.into())
+            cached_qml_function(context, &capture.state.0, &object, name)
         }
         ScopeSource::Signal { node, name } => {
             let Some(object) = capture.state.0.borrow().node(*node) else {
                 return Ok(JsValue::undefined());
             };
-            let function = make_signal_function(context, &capture.state.0, &object, name)?;
-            Ok(function.into())
+            cached_signal_function(context, &capture.state.0, &object, name)
         }
     }
 }
@@ -789,6 +930,91 @@ fn scope_set(context: &mut Context, capture: &ScopeCapture, args: &[JsValue]) ->
         .set_property_value(&object, property, value, false, true)
         .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
     Ok(JsValue::undefined())
+}
+
+fn cached_object_bridge(
+    context: &mut Context,
+    state: &Rc<RefCell<EngineState>>,
+    node: &QmlObject,
+) -> JsResult<JsObject> {
+    let id = node.node_id();
+    if let Some(cached) = state.borrow().bridge_cache.get(&id).cloned() {
+        return Ok(cached);
+    }
+    let bridge = build_object_bridge(context, state, node)?;
+    state.borrow_mut().bridge_cache.insert(id, bridge.clone());
+    Ok(bridge)
+}
+
+fn cached_external_bridge(
+    context: &mut Context,
+    state: &Rc<RefCell<EngineState>>,
+    external: &ExternalObject,
+) -> JsResult<JsObject> {
+    let id = external.id;
+    if let Some(cached) = state.borrow().external_bridge_cache.get(&id).cloned() {
+        return Ok(cached);
+    }
+    let bridge = build_external_bridge(context, state, external)?;
+    state
+        .borrow_mut()
+        .external_bridge_cache
+        .insert(id, bridge.clone());
+    Ok(bridge)
+}
+
+fn cached_group_bridge(
+    context: &mut Context,
+    state: &Rc<RefCell<EngineState>>,
+    node: &QmlObject,
+    group: &str,
+) -> JsResult<JsObject> {
+    let key = (node.node_id(), group.to_string());
+    if let Some(cached) = state.borrow().group_bridge_cache.get(&key).cloned() {
+        return Ok(cached);
+    }
+    let bridge = build_group_bridge(context, state, node, group)?;
+    state
+        .borrow_mut()
+        .group_bridge_cache
+        .insert(key, bridge.clone());
+    Ok(bridge)
+}
+
+fn cached_qml_function(
+    context: &mut Context,
+    state: &Rc<RefCell<EngineState>>,
+    node: &QmlObject,
+    name: &str,
+) -> JsResult<JsValue> {
+    let key = (node.node_id(), name.to_string());
+    if let Some(cached) = state.borrow().function_cache.get(&key).cloned() {
+        return Ok(cached.into());
+    }
+    let function = make_qml_function(context, state, node, name)?;
+    let value: JsValue = function.into();
+    let object = value
+        .as_object()
+        .expect("QML function wrapper is an object");
+    state.borrow_mut().function_cache.insert(key, object);
+    Ok(value)
+}
+
+fn cached_signal_function(
+    context: &mut Context,
+    state: &Rc<RefCell<EngineState>>,
+    node: &QmlObject,
+    name: &str,
+) -> JsResult<JsValue> {
+    let key = (node.node_id(), name.to_string());
+    if let Some(cached) = state.borrow().signal_cache.get(&key).cloned() {
+        return Ok(cached.into());
+    }
+    let function = make_signal_function(context, state, node, name)?;
+    let value: JsValue = function.into();
+    let object = value.as_object().expect("QML signal wrapper is an object");
+    state.borrow_mut().signal_cache.insert(key, object);
+    Ok(value)
 }
 
 fn build_object_bridge(
@@ -852,6 +1078,12 @@ fn build_object_bridge(
             names.insert(name.to_string());
         }
     }
+    let is_timer = type_name == "Timer";
+    if is_timer {
+        for name in ["start", "stop", "restart"] {
+            names.insert(name.to_string());
+        }
+    }
 
     for name in names {
         let is_function = functions.iter().any(|n| n == &name);
@@ -861,6 +1093,7 @@ fn build_object_bridge(
                 name.as_str(),
                 "append" | "insert" | "remove" | "clear" | "get" | "set" | "setProperty"
             );
+        let is_timer_method = is_timer && matches!(name.as_str(), "start" | "stop" | "restart");
         let capture = PropertyCapture {
             state: StateCapture(state.clone()),
             node: node_id,
@@ -876,6 +1109,7 @@ fn build_object_bridge(
         let writable = !is_function
             && !is_signal
             && !is_model_method
+            && !is_timer_method
             && !matches!(name.as_str(), "parent" | "children" | "id" | "type")
             && node.inner.borrow().properties.contains_key(&name);
         let setter = if writable {
@@ -919,13 +1153,11 @@ fn object_bridge_get(context: &mut Context, capture: &PropertyCapture) -> JsResu
     let name = capture.property.as_str();
     if data.functions.contains_key(name) {
         drop(data);
-        let function = make_qml_function(context, &capture.state.0, &object, name)?;
-        return Ok(function.into());
+        return cached_qml_function(context, &capture.state.0, &object, name);
     }
     if data.declared_signals.contains_key(name) {
         drop(data);
-        let function = make_signal_function(context, &capture.state.0, &object, name)?;
-        return Ok(function.into());
+        return cached_signal_function(context, &capture.state.0, &object, name);
     }
     if data.qml_model.is_some()
         && matches!(
@@ -942,15 +1174,10 @@ fn object_bridge_get(context: &mut Context, capture: &PropertyCapture) -> JsResu
         )?;
         return Ok(function.into());
     }
-    if matches!(
-        name,
-        "left" | "right" | "top" | "bottom" | "horizontalCenter" | "verticalCenter"
-    ) {
+    if data.type_name == "Timer" && matches!(name, "start" | "stop" | "restart") {
         drop(data);
-        // QML anchor lines are references to an item.  The layout resolves
-        // the actual edge from the `anchors.*` property name, so returning the
-        // item itself is sufficient for `anchors.left: parent.left`.
-        return Ok(build_object_bridge(context, &capture.state.0, &object)?.into());
+        let function = make_timer_method(context, &capture.state.0, &object, name)?;
+        return Ok(function.into());
     }
     drop(data);
     capture
@@ -994,7 +1221,7 @@ fn object_property_to_js(
             let parent = object.parent();
             match parent {
                 Some(parent) => {
-                    let bridge = build_object_bridge(context, state, &parent)?;
+                    let bridge = cached_object_bridge(context, state, &parent)?;
                     Ok(bridge.into())
                 }
                 None => Ok(JsValue::null()),
@@ -1004,7 +1231,7 @@ fn object_property_to_js(
             let children = object.children();
             let array = JsArray::new(context)?;
             for child in children {
-                let bridge = build_object_bridge(context, state, &child)?;
+                let bridge = cached_object_bridge(context, state, &child)?;
                 array.push(bridge, context)?;
             }
             Ok(array.into())
@@ -1015,7 +1242,16 @@ fn object_property_to_js(
             .unwrap_or_else(JsValue::undefined)),
         "type" => Ok(JsValue::from(JsString::from(object.type_name()))),
         "left" | "right" | "top" | "bottom" | "horizontalCenter" | "verticalCenter" => {
-            Ok(build_object_bridge(context, state, object)?.into())
+            let target = cached_object_bridge(context, state, object)?;
+            let wrapper = JsObject::with_object_proto(context.intrinsics());
+            wrapper.set(js_string!("qmlrsAnchorTarget"), target, false, context)?;
+            wrapper.set(
+                js_string!("qmlrsAnchorEdge"),
+                JsValue::from(JsString::from(name)),
+                false,
+                context,
+            )?;
+            Ok(wrapper.into())
         }
         "count" if object.data().qml_model.is_some() => {
             let model = object.data().qml_model.clone().expect("model checked");
@@ -1023,14 +1259,34 @@ fn object_property_to_js(
             Ok(JsValue::from(count as f64))
         }
         "anchors" | "font" | "border" | "sourceSize" => {
-            let bridge = build_group_bridge(context, state, object, name)?;
+            let bridge = cached_group_bridge(context, state, object, name)?;
             Ok(bridge.into())
         }
         _ => {
-            if let Some(value) = object.data().property(name).cloned() {
-                value_to_js(context, state, &value)
+            let (value, version) = {
+                let data = object.data();
+                let Some(slot) = data.properties.get(name) else {
+                    return Ok(JsValue::undefined());
+                };
+                (slot.value.clone(), slot.version)
+            };
+            if matches!(value, Value::Map(_) | Value::List(_)) {
+                let key = (object.node_id(), name.to_string());
+                if let Some((cached_version, cached)) = state.borrow().property_js_cache.get(&key) {
+                    if *cached_version == version {
+                        return Ok(cached.clone().into());
+                    }
+                }
+                let js = value_to_js(context, state, &value)?;
+                if let Some(cached) = js.as_object() {
+                    state
+                        .borrow_mut()
+                        .property_js_cache
+                        .insert(key, (version, cached));
+                }
+                Ok(js)
             } else {
-                Ok(JsValue::undefined())
+                value_to_js(context, state, &value)
             }
         }
     }
@@ -1140,6 +1396,7 @@ fn make_qml_function(
                 context,
                 &capture.state.0,
                 &node,
+                &node,
                 &strip_block(&function.body),
                 &extra,
                 EvalMode::Statements,
@@ -1196,7 +1453,7 @@ fn build_external_bridge(
         if is_method {
             let capture = ExternalMethodCapture {
                 state: StateCapture(state.clone()),
-                external: external.clone(),
+                external: external.downgrade(),
                 method: name.clone(),
             };
             let function = NativeFunction::from_copy_closure_with_captures(
@@ -1205,14 +1462,23 @@ fn build_external_bridge(
                     for arg in args {
                         values.push(js_to_value(context, &capture.state.0, arg)?);
                     }
-                    let result = capture
-                        .external
+                    let external = capture.external.upgrade().ok_or_else(|| {
+                        JsNativeError::typ().with_message("host object is no longer available")
+                    })?;
+                    let external_id = external.id;
+                    let result = external
                         .invoke(&capture.method, &values)
                         .map_err(|message| JsNativeError::typ().with_message(message))?;
+                    let changed = external.take_changed_properties();
                     {
                         let mut state = capture.state.0.borrow_mut();
-                        state.mark_all_bindings_dirty();
-                        state.repeaters_dirty = true;
+                        if let Some(names) = changed {
+                            for name in names {
+                                state.mark_dependents_dirty(external_id, &name);
+                            }
+                        } else {
+                            state.mark_external_dependents_dirty(external_id);
+                        }
                     }
                     value_to_js(context, &capture.state.0, &result)
                 },
@@ -1228,14 +1494,21 @@ fn build_external_bridge(
         } else {
             let capture = ExternalPropertyCapture {
                 state: StateCapture(state.clone()),
-                external: external.clone(),
+                external: external.downgrade(),
                 property: name.clone(),
             };
             let getter_capture = capture.clone();
             let getter = NativeFunction::from_copy_closure_with_captures(
                 |_this, _args, capture: &ExternalPropertyCapture, context| {
-                    let value = capture
-                        .external
+                    let Some(external) = capture.external.upgrade() else {
+                        return Ok(JsValue::undefined());
+                    };
+                    capture
+                        .state
+                        .0
+                        .borrow_mut()
+                        .record_dependency(capture.external.id(), capture.property.clone());
+                    let value = external
                         .get_property(&capture.property)
                         .unwrap_or(Value::Undefined);
                     value_to_js(context, &capture.state.0, &value)
@@ -1250,7 +1523,10 @@ fn build_external_bridge(
                         &capture.state.0,
                         args.first().unwrap_or(&JsValue::undefined()),
                     )?;
-                    if !capture.external.set_property(&capture.property, value) {
+                    let external = capture.external.upgrade().ok_or_else(|| {
+                        JsNativeError::typ().with_message("host object is no longer available")
+                    })?;
+                    if !external.set_property(&capture.property, value) {
                         return Err(JsNativeError::typ()
                             .with_message(format!(
                                 "property '{}' is not writable",
@@ -1258,7 +1534,11 @@ fn build_external_bridge(
                             ))
                             .into());
                     }
-                    capture.state.0.borrow_mut().mark_all_bindings_dirty();
+                    capture
+                        .state
+                        .0
+                        .borrow_mut()
+                        .mark_dependents_dirty(external.id, &capture.property);
                     Ok(JsValue::undefined())
                 },
                 capture,
@@ -1351,6 +1631,47 @@ fn build_model_bridge(
         .configurable(false);
     object.define_property_or_throw(js_string!("__qmlrs_model_id"), descriptor, context)?;
     Ok(object)
+}
+
+fn make_timer_method(
+    context: &mut Context,
+    state: &Rc<RefCell<EngineState>>,
+    node: &QmlObject,
+    method: &str,
+) -> JsResult<JsFunction> {
+    let capture = TimerMethodCapture {
+        state: StateCapture(state.clone()),
+        node: node.node_id(),
+        method: method.to_string(),
+    };
+    Ok(NativeFunction::from_copy_closure_with_captures(
+        |_this, _args, capture: &TimerMethodCapture, _context| timer_method(capture),
+        capture,
+    )
+    .to_js_function(context.realm()))
+}
+
+fn timer_method(capture: &TimerMethodCapture) -> JsResult<JsValue> {
+    let Some(object) = capture.state.0.borrow().node(capture.node) else {
+        return Ok(JsValue::undefined());
+    };
+    let running = object.property("running").as_bool().unwrap_or(false);
+    let mut state = capture.state.0.borrow_mut();
+    let (new_running, record_restart) = match capture.method.as_str() {
+        "start" | "restart" => (true, true),
+        "stop" => (false, false),
+        _ => return Ok(JsValue::undefined()),
+    };
+    if record_restart {
+        state.timer_commands.push(TimerCommand {
+            node: capture.node,
+            was_running: running,
+        });
+    }
+    state
+        .set_property_value(&object, "running", Value::Bool(new_running), false, true)
+        .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
+    Ok(JsValue::undefined())
 }
 
 fn make_model_method(
@@ -1466,7 +1787,7 @@ fn model_method(
     update_model_views(&capture.state.0, &model, count);
     {
         let mut state = capture.state.0.borrow_mut();
-        state.repeaters_dirty = true;
+        state.all_views_dirty = true;
         state.mark_all_bindings_dirty();
     }
     Ok(JsValue::from(result))
@@ -1555,8 +1876,8 @@ pub(crate) fn value_to_js(
             }
             object.into()
         }
-        Value::Object(object) => build_object_bridge(context, state, object)?.into(),
-        Value::External(external) => build_external_bridge(context, state, external)?.into(),
+        Value::Object(object) => cached_object_bridge(context, state, object)?.into(),
+        Value::External(external) => cached_external_bridge(context, state, external)?.into(),
         Value::Model(model) => build_model_bridge(context, state, model)?.into(),
         Value::Component(component) => {
             let id = {

@@ -39,6 +39,10 @@ const QmlRs = (() => {
     Key_Right: 0x01000014,
     Key_Up: 0x01000013,
     Key_Down: 0x01000015,
+    WidgetShortcut: 0,
+    WidgetWithChildrenShortcut: 1,
+    WindowShortcut: 2,
+    ApplicationShortcut: 3,
     rgba(r, g, b, a) {
       const byte = (v) => Math.max(0, Math.min(255, Math.round(v * 255)));
       const alpha = a === undefined ? 1 : Math.max(0, Math.min(1, a));
@@ -118,6 +122,43 @@ const QmlRs = (() => {
   };
   globalThis.ListView = { Vertical: 0, Horizontal: 1 };
   globalThis.MouseArea = { LeftButton: 1, RightButton: 2, MiddleButton: 4 };
+  globalThis.FileDialog = { OpenFile: 0, OpenFiles: 1, SaveFile: 2 };
+  // Browser builds have no writable file system.  The embedded FileDialog
+  // still uses the same QML code; it simply starts in an empty virtual root.
+  globalThis.__qmlFileSystem = {
+    homeDirectory() {
+      return "/";
+    },
+    currentDirectory() {
+      return "/";
+    },
+    list() {
+      return [];
+    },
+    join(base, name) {
+      const prefix = String(base || "/").replace(/\/+$/, "");
+      return prefix.length ? prefix + "/" + name : "/" + name;
+    },
+    parent(path) {
+      const parts = String(path || "/")
+        .split("/")
+        .filter(Boolean);
+      parts.pop();
+      return "/" + parts.join("/");
+    },
+    fileName(path) {
+      const parts = String(path || "")
+        .split("/")
+        .filter(Boolean);
+      return parts.length ? parts[parts.length - 1] : "";
+    },
+    isDirectory() {
+      return false;
+    },
+    exists() {
+      return false;
+    },
+  };
   globalThis.Animation = { Infinite: -1, Once: 1 };
   globalThis.Easing = {
     Linear: 0,
@@ -154,6 +195,8 @@ const QmlRs = (() => {
     "Column",
     "Grid",
     "ListView",
+    "TreeView",
+    "Flickable",
     "TextInput",
     "TextEdit",
     "Window",
@@ -173,6 +216,7 @@ const QmlRs = (() => {
   let defaults = {};
   let wasmExports = null;
   let wasmContext = null;
+  let wasmCall = null;
   let wasmModels = null;
   let rootNode = null;
   let documentRoot = null;
@@ -186,9 +230,11 @@ const QmlRs = (() => {
   let flushScheduled = false;
   let renderRequested = false;
   let frameLoopStarted = false;
+  let keyListenerAttached = false;
   const tweens = new Set();
   const frameAnimations = new Set();
   const animationBindingCaptures = new Map();
+  const customDirty = new Set();
 
   const exprCache = new Map();
   const statementCache = new Map();
@@ -290,6 +336,32 @@ const QmlRs = (() => {
 
   function asNode(value) {
     return value && typeof value === "object" && value.__qmlNode ? value.__qmlNode : null;
+  }
+
+  function anchorEdge(value) {
+    return value && typeof value === "object" ? value.__anchorEdge : undefined;
+  }
+
+  function referenceX(target, edge, fallback) {
+    if (edge === "right") return target.geom.x + target.geom.width;
+    if (edge === "horizontalCenter") return target.geom.x + target.geom.width / 2;
+    if (edge) return target.geom.x;
+    return fallback === "right"
+      ? target.geom.x + target.geom.width
+      : fallback === "horizontalCenter"
+        ? target.geom.x + target.geom.width / 2
+        : target.geom.x;
+  }
+
+  function referenceY(target, edge, fallback) {
+    if (edge === "bottom") return target.geom.y + target.geom.height;
+    if (edge === "verticalCenter") return target.geom.y + target.geom.height / 2;
+    if (edge) return target.geom.y;
+    return fallback === "bottom"
+      ? target.geom.y + target.geom.height
+      : fallback === "verticalCenter"
+        ? target.geom.y + target.geom.height / 2
+        : target.geom.y;
   }
 
   function reportError(error, context) {
@@ -497,7 +569,9 @@ const QmlRs = (() => {
         name === "horizontalCenter" ||
         name === "verticalCenter"
       ) {
-        return this.proxy;
+        // Preserve which edge was referenced so `anchors.left: a.right`
+        // resolves against `a`'s right edge rather than its origin.
+        return { __qmlNode: this, __anchorEdge: name };
       }
       if (name === "implicitWidth") {
         return this.measuredWidth || Number(this.props.implicitWidth) || 0;
@@ -676,15 +750,24 @@ const QmlRs = (() => {
         applyState(this, value);
       } else if (name === "model" && this.type === "Repeater" && this.initialized) {
         buildRepeater(this);
-      } else if (name === "model" && this.type === "ListView" && this.initialized) {
+      } else if (
+        name === "model" &&
+        (this.type === "ListView" || this.type === "TreeView") &&
+        this.initialized
+      ) {
         buildList(this);
       } else if (
         name === "text" &&
         (this.type === "TextInput" || this.type === "TextEdit") &&
-        this.element &&
-        this.element.value !== text(value)
+        this.element
       ) {
-        this.element.value = text(value);
+        const input = this._input || this.element;
+        if (input.value !== text(value)) input.value = text(value);
+      } else if (this.customName && this.initialized) {
+        customDirty.add(this);
+      }
+      if (this.initialized) {
+        this.emit(`${name}Changed`, value);
       }
     }
 
@@ -844,9 +927,29 @@ const QmlRs = (() => {
       if (!doc) return null;
       if (this.type === "Image") {
         this.element = doc.createElement("img");
-      } else if (this.type === "TextInput" || this.type === "TextEdit") {
+      } else if (this.type === "TextInput") {
         this.element = doc.createElement("input");
         this.element.type = "text";
+      } else if (this.type === "TextEdit") {
+        this.element = doc.createElement("div");
+        const input = doc.createElement("textarea");
+        input.spellcheck = false;
+        input.style.position = "absolute";
+        input.style.left = "0";
+        input.style.top = "0";
+        input.style.width = "100%";
+        input.style.height = "100%";
+        input.style.margin = "0";
+        input.style.padding = "0";
+        input.style.boxSizing = "border-box";
+        input.style.background = "transparent";
+        input.style.border = "none";
+        input.style.outline = "none";
+        input.style.resize = "none";
+        input.style.whiteSpace = "pre";
+        input.style.overflow = "auto";
+        this.element.appendChild(input);
+        this._input = input;
       } else {
         this.element = doc.createElement("div");
       }
@@ -877,10 +980,17 @@ const QmlRs = (() => {
     const node = createStructure(component.root, instance, parent);
     prepareNode(node);
     if (overrideDef) {
-      if (overrideDef.id) instance.ids.set(overrideDef.id, node);
+      if (overrideDef.id) {
+        // IDs written at a component's use site belong to the enclosing
+        // component instance, not to the component implementation.
+        (parentInstance || instance).ids.set(overrideDef.id, node);
+      }
       applyOverrides(node, overrideDef);
       for (const childDef of overrideDef.c || []) {
-        const child = createStructure(childDef, instance, node);
+        // IDs and bindings in children declared at a component's use site
+        // belong to the enclosing component instance, not to the component
+        // implementation.
+        const child = createStructure(childDef, parentInstance || instance, node);
         node.children.push(child);
         prepareNode(child);
       }
@@ -889,14 +999,22 @@ const QmlRs = (() => {
   }
 
   function createStructure(def, instance, parent) {
+    if (def.t.startsWith("@custom:")) {
+      const type = def.t.slice("@custom:".length);
+      VISUAL_TYPES.add(type);
+      const node = new QmlNode({ ...def, t: type }, instance, parent);
+      node.customName = type;
+      if (def.id) instance.ids.set(def.id, node);
+      for (const childDef of def.c || []) {
+        node.children.push(createStructure(childDef, instance, node));
+      }
+      return node;
+    }
     if (def.t.startsWith("@")) {
-      return instantiateComponent(
-        def.t.slice(1),
-        parent,
-        parent ? parent.instance : instance,
-        null,
-        def,
-      );
+      // Components inherit the instance where they are declared.  This keeps
+      // delegate scopes (`index`, `modelData`) visible inside custom
+      // components used as delegate roots.
+      return instantiateComponent(def.t.slice(1), parent, instance, null, def);
     }
     const node = new QmlNode(def, instance, parent);
     if (def.id) instance.ids.set(def.id, node);
@@ -990,7 +1108,9 @@ const QmlRs = (() => {
       node.props[name] = value.e;
       return;
     }
-    if (value.e !== undefined) {
+    if (value.v !== undefined) {
+      node.set(name, value.v);
+    } else if (value.e !== undefined) {
       node.addBinding(name, value.e);
     } else if (value.t !== undefined) {
       node.templates[name] = value.t;
@@ -1036,15 +1156,19 @@ const QmlRs = (() => {
     const previous = tracking;
     tracking = new Set();
     let value;
+    let failed = false;
     try {
       const scopeNode = binding.scopeNode || binding.node;
       value = binding.fn.call(scopeNode.proxy, scopeNode.scope());
     } catch (error) {
       value = binding.value;
-      reportError(error, `while evaluating '${binding.source}'`);
+      binding.evaluationError = error;
+      binding.errorSource = binding.source;
+      failed = true;
     }
     const deps = tracking;
     tracking = previous;
+    if (!failed) binding.evaluationError = null;
     for (const dep of binding.deps) removeDependency(dep, binding);
     binding.deps = deps;
     for (const dep of deps) addDependency(dep, binding);
@@ -1070,6 +1194,17 @@ const QmlRs = (() => {
       break;
     }
     if (guard >= 200) console.error("qmlrs: binding loop detected");
+    // Bindings may run before a component override (for example a palette
+    // assignment) has been applied.  Retry failures once the graph settled and
+    // report only the ones that still fail.
+    const failed = [...allBindings].filter((binding) => binding.evaluationError);
+    for (const binding of failed) evaluateBinding(binding);
+    for (const binding of allBindings) {
+      if (!binding.evaluationError) continue;
+      const error = binding.evaluationError;
+      binding.evaluationError = null;
+      reportError(error, `while evaluating '${binding.errorSource}'`);
+    }
   }
 
   function updateWhenStates() {
@@ -1130,7 +1265,7 @@ const QmlRs = (() => {
       buildRepeater(node);
       return;
     }
-    if (node.type === "ListView") {
+    if (node.type === "ListView" || node.type === "TreeView") {
       buildList(node);
       return;
     }
@@ -1146,6 +1281,11 @@ const QmlRs = (() => {
       if (node.props.running) startAnimation(node);
     }
     if (node.type === "Component") return;
+    if (node.customName) {
+      for (const child of node.children) initNode(child);
+      rebuildCustom(node);
+      return;
+    }
     if (node.props.state) applyState(node, node.props.state);
     for (const child of node.children) initNode(child);
     for (const resource of node.resources) initNode(resource);
@@ -1263,6 +1403,59 @@ const QmlRs = (() => {
     flushBindings();
   }
 
+  function plainValue(value) {
+    if (value === null || value === undefined) return null;
+    const type = typeof value;
+    if (type === "number" || type === "string" || type === "boolean") return value;
+    if (Array.isArray(value)) return value.map(plainValue);
+    if (type === "object") {
+      if (value.__qmlNode) return null;
+      const result = {};
+      for (const [key, item] of Object.entries(value)) result[key] = plainValue(item);
+      return result;
+    }
+    return null;
+  }
+
+  function rebuildCustom(node) {
+    if (!wasmCall) {
+      throw new Error(`custom component '${node.customName}' requires a WebAssembly bundle`);
+    }
+    const props = {};
+    for (const [name, value] of Object.entries(node.props)) props[name] = plainValue(value);
+    const definition = wasmCall({ op: "custom", name: node.customName, props });
+    for (const child of node.generated) removeNode(child);
+    node.generated = [];
+    if (definition && definition.t) {
+      const child = createStructure(definition, node.instance, node);
+      prepareNode(child);
+      node.generated.push(child);
+      flushBindings();
+      initNode(child);
+      flushBindings();
+    }
+    requestRender();
+  }
+
+  function flushCustomNodes() {
+    let guard = 0;
+    while (customDirty.size && guard < 50) {
+      guard += 1;
+      const pending = [...customDirty];
+      customDirty.clear();
+      for (const node of pending) {
+        if (!node.customName) continue;
+        try {
+          rebuildCustom(node);
+        } catch (error) {
+          reportError(error, `while building custom component '${node.customName}'`);
+        }
+      }
+      flushBindings();
+    }
+    if (guard >= 50) console.error("qmlrs: custom component rebuild loop detected");
+  }
+
   function removeNode(node) {
     if (node.element && node.element.parentNode) {
       node.element.parentNode.removeChild(node.element);
@@ -1275,7 +1468,7 @@ const QmlRs = (() => {
   function refreshModels() {
     const visit = (node) => {
       if (node.type === "Repeater") buildRepeater(node);
-      else if (node.type === "ListView") buildList(node);
+      else if (node.type === "ListView" || node.type === "TreeView") buildList(node);
       for (const child of node.children) visit(child);
     };
     if (rootNode) visit(rootNode);
@@ -1377,7 +1570,7 @@ const QmlRs = (() => {
           Math.max(0, heights.length - 1) * rowSpacing;
       }
     }
-    if (node.type === "ListView") {
+    if (node.type === "ListView" || node.type === "TreeView") {
       let contentHeight = 0;
       let contentWidth = 0;
       const spacing = Number(node.props.spacing) || 0;
@@ -1388,6 +1581,20 @@ const QmlRs = (() => {
       });
       node.props.contentHeight = contentHeight;
       node.props.contentWidth = contentWidth;
+    }
+    if (node.type === "Flickable") {
+      let contentWidth = 0;
+      let contentHeight = 0;
+      for (const child of visibleChildren(node)) {
+        computeSizes(child);
+        contentWidth = Math.max(contentWidth, (Number(child.props.x) || 0) + effectiveWidth(child));
+        contentHeight = Math.max(
+          contentHeight,
+          (Number(child.props.y) || 0) + effectiveHeight(child),
+        );
+      }
+      node.props.contentWidth = Math.max(Number(node.props.contentWidth) || 0, contentWidth);
+      node.props.contentHeight = Math.max(Number(node.props.contentHeight) || 0, contentHeight);
     }
     for (const child of visibleChildren(node)) computeSizes(child);
   }
@@ -1456,35 +1663,43 @@ const QmlRs = (() => {
       x = center.geom.x + center.geom.width / 2 - width / 2 - parentX;
       y = center.geom.y + center.geom.height / 2 - height / 2 - parentY;
     } else {
-      const left = asNode(node.props["anchors.left"]);
-      const right = asNode(node.props["anchors.right"]);
-      const top = asNode(node.props["anchors.top"]);
-      const bottom = asNode(node.props["anchors.bottom"]);
-      const hcenter = asNode(node.props["anchors.horizontalCenter"]);
-      const vcenter = asNode(node.props["anchors.verticalCenter"]);
+      const leftValue = node.props["anchors.left"];
+      const rightValue = node.props["anchors.right"];
+      const topValue = node.props["anchors.top"];
+      const bottomValue = node.props["anchors.bottom"];
+      const hcenterValue = node.props["anchors.horizontalCenter"];
+      const vcenterValue = node.props["anchors.verticalCenter"];
+      const left = asNode(leftValue);
+      const right = asNode(rightValue);
+      const top = asNode(topValue);
+      const bottom = asNode(bottomValue);
+      const hcenter = asNode(hcenterValue);
+      const vcenter = asNode(vcenterValue);
+      const leftRef = left ? referenceX(left, anchorEdge(leftValue), "left") : 0;
+      const rightRef = right ? referenceX(right, anchorEdge(rightValue), "right") : 0;
       if (left && left !== node) {
-        x = left.geom.x + margin(node, "leftMargin", margins) - parentX;
+        x = leftRef + margin(node, "leftMargin", margins) - parentX;
       }
       if (right && right !== node) {
-        x =
-          right.geom.x + right.geom.width - width - margin(node, "rightMargin", margins) - parentX;
+        x = rightRef - width - margin(node, "rightMargin", margins) - parentX;
       }
       if (left && right && !node.bindings.has("width")) {
         width = Math.max(
           0,
-          right.geom.x +
-            right.geom.width -
+          rightRef -
             margin(node, "rightMargin", margins) -
-            (left.geom.x + margin(node, "leftMargin", margins)),
+            (leftRef + margin(node, "leftMargin", margins)),
         );
       }
       if (top && top !== node) {
-        y = top.geom.y + margin(node, "topMargin", margins) - parentY;
+        y =
+          referenceY(top, anchorEdge(topValue), "top") +
+          margin(node, "topMargin", margins) -
+          parentY;
       }
       if (bottom && bottom !== node) {
         y =
-          bottom.geom.y +
-          bottom.geom.height -
+          referenceY(bottom, anchorEdge(bottomValue), "bottom") -
           height -
           margin(node, "bottomMargin", margins) -
           parentY;
@@ -1492,17 +1707,16 @@ const QmlRs = (() => {
       if (top && bottom && !node.bindings.has("height")) {
         height = Math.max(
           0,
-          bottom.geom.y +
-            bottom.geom.height -
+          referenceY(bottom, anchorEdge(bottomValue), "bottom") -
             margin(node, "bottomMargin", margins) -
-            (top.geom.y + margin(node, "topMargin", margins)),
+            (referenceY(top, anchorEdge(topValue), "top") + margin(node, "topMargin", margins)),
         );
       }
       if (hcenter && hcenter !== node) {
-        x = hcenter.geom.x + hcenter.geom.width / 2 - width / 2 - parentX;
+        x = referenceX(hcenter, anchorEdge(hcenterValue), "horizontalCenter") - width / 2 - parentX;
       }
       if (vcenter && vcenter !== node) {
-        y = vcenter.geom.y + vcenter.geom.height / 2 - height / 2 - parentY;
+        y = referenceY(vcenter, anchorEdge(vcenterValue), "verticalCenter") - height / 2 - parentY;
       }
     }
     updateGeom(node, parentX + x, parentY + y, width, height);
@@ -1510,7 +1724,7 @@ const QmlRs = (() => {
   }
 
   function layoutContents(node) {
-    if (node.type === "ListView") {
+    if (node.type === "ListView" || node.type === "TreeView") {
       const spacing = Number(node.props.spacing) || 0;
       const contentY = Number(node.props.contentY) || 0;
       let offset = 0;
@@ -1523,6 +1737,17 @@ const QmlRs = (() => {
       }
       return;
     }
+    if (node.type === "Flickable") {
+      const maxX = Math.max(0, (Number(node.props.contentWidth) || 0) - node.geom.width);
+      const maxY = Math.max(0, (Number(node.props.contentHeight) || 0) - node.geom.height);
+      const offsetX = Math.max(0, Math.min(maxX, Number(node.props.contentX) || 0));
+      const offsetY = Math.max(0, Math.min(maxY, Number(node.props.contentY) || 0));
+      for (const child of visibleChildren(node)) {
+        layoutNode(child, node.geom.x, node.geom.y, node.geom.width, node.geom.height);
+        shiftGeom(child, -offsetX, -offsetY);
+      }
+      return;
+    }
     if (POSITIONERS.has(node.type)) {
       layoutPositioner(node);
       return;
@@ -1530,6 +1755,13 @@ const QmlRs = (() => {
     for (const child of visibleChildren(node)) {
       layoutNode(child, node.geom.x, node.geom.y, node.geom.width, node.geom.height);
     }
+  }
+
+  function shiftGeom(node, dx, dy) {
+    node.geom.x += dx;
+    node.geom.y += dy;
+    for (const child of node.children) shiftGeom(child, dx, dy);
+    for (const child of node.generated) shiftGeom(child, dx, dy);
   }
 
   function margin(node, name, fallback) {
@@ -1625,6 +1857,7 @@ const QmlRs = (() => {
     style.zIndex = String(Number(node.props.z) || 0);
     style.display = node.props.visible === false ? "none" : "block";
     style.overflow = node.props.clip ? "hidden" : "visible";
+    if (node.customName) style.pointerEvents = "none";
     style.transformOrigin = "0 0";
     style.transform = transformCss(node);
 
@@ -1634,7 +1867,8 @@ const QmlRs = (() => {
     else if (node.type === "MouseArea") renderMouseArea(node, element, style);
     else if (node.type === "TextInput" || node.type === "TextEdit") {
       renderTextInput(node, element, style);
-    } else if (node.type === "ListView") renderListView(node, element, style);
+    } else if (node.type === "ListView" || node.type === "TreeView" || node.type === "Flickable")
+      renderListView(node, element, style);
     else if (node.type === "ShaderEffect") {
       style.background = colorToCss(node.props.color || "#ffffff");
     }
@@ -1696,8 +1930,15 @@ const QmlRs = (() => {
     style.flexDirection = "column";
     style.justifyContent = vertical & 0x40 ? "flex-end" : vertical & 0x80 ? "center" : "flex-start";
     style.overflow = "hidden";
-    if (node.element.textContent !== text(node.props.text)) {
-      node.element.textContent = text(node.props.text);
+    style.pointerEvents = "none";
+    const value = text(node.props.text);
+    if ((Number(node.props.textFormat) || 0) === 1) {
+      if (node.element._qmlrsHtml !== value) {
+        node.element.innerHTML = value;
+        node.element._qmlrsHtml = value;
+      }
+    } else if (node.element.textContent !== value) {
+      node.element.textContent = value;
     }
   }
 
@@ -1718,29 +1959,74 @@ const QmlRs = (() => {
 
   function renderMouseArea(node, element, style) {
     style.background = "transparent";
+    // Qt.NoButton makes a MouseArea hover-only.  The overlay must not block
+    // clicks on the items below it, so it becomes transparent to pointer
+    // events and hover is tracked on the parent (which contains the whole
+    // area the overlay fills).
+    const hoverOnly = Number(node.props.acceptedButtons) === 0;
+    style.pointerEvents = hoverOnly ? "none" : "auto";
     style.cursor = cursorName(Number(node.props.cursorShape) || 0);
     if (node._listeners) return;
     node._listeners = true;
+    if (hoverOnly) {
+      const host = node.parent && node.parent.element;
+      if (host) {
+        const tracked = host._qmlrsHoverOnly || [];
+        if (!host._qmlrsHoverOnly) {
+          host._qmlrsHoverOnly = tracked;
+          host.addEventListener("pointerenter", () => {
+            for (const area of tracked) {
+              area.set("containsMouse", true);
+              if (area.props.hoverEnabled) area.emit("entered");
+            }
+          });
+          host.addEventListener("pointerleave", () => {
+            for (const area of tracked) {
+              area.set("containsMouse", false);
+              if (area.props.hoverEnabled) area.emit("exited");
+            }
+          });
+        }
+        tracked.push(node);
+        return;
+      }
+    }
+    element.addEventListener("pointermove", (event) => {
+      const mouse = mouseEvent(node, element, event);
+      node.store("mouseX", mouse.x);
+      node.store("mouseY", mouse.y);
+      if (node.props.hoverEnabled) node.emit("positionChanged", mouse);
+    });
     element.addEventListener("pointerdown", (event) => {
       node._pointerDown = true;
+      const mouse = mouseEvent(node, element, event);
+      node.store("mouseX", mouse.x);
+      node.store("mouseY", mouse.y);
       node.store("pressed", true);
-      node.emit("pressed", mouseEvent(node, element, event));
+      node.emit("pressed", mouse);
       if (element.setPointerCapture) element.setPointerCapture(event.pointerId);
       event.stopPropagation();
     });
     element.addEventListener("pointerup", (event) => {
       const wasDown = node._pointerDown;
       node._pointerDown = false;
+      const mouse = mouseEvent(node, element, event);
+      node.store("mouseX", mouse.x);
+      node.store("mouseY", mouse.y);
       node.store("pressed", false);
-      node.emit("released", mouseEvent(node, element, event));
-      if (wasDown) node.emit("clicked", mouseEvent(node, element, event));
+      node.emit("released", mouse);
+      if (wasDown) node.emit("clicked", mouse);
       event.stopPropagation();
     });
     element.addEventListener("pointerenter", () => {
-      if (node.props.hoverEnabled) node.set("containsMouse", true);
+      if (!node.props.hoverEnabled) return;
+      node.set("containsMouse", true);
+      node.emit("entered");
     });
     element.addEventListener("pointerleave", () => {
-      if (node.props.hoverEnabled) node.set("containsMouse", false);
+      if (!node.props.hoverEnabled) return;
+      node.set("containsMouse", false);
+      node.emit("exited");
     });
   }
 
@@ -1758,43 +2044,77 @@ const QmlRs = (() => {
   }
 
   function cursorName(shape) {
-    if (shape === 2) return "pointer";
-    if (shape === 3) return "text";
-    if (shape === 13) return "crosshair";
+    if (shape === 2) return "crosshair";
+    if (shape === 3) return "wait";
+    if (shape === 4) return "text";
+    if (shape === 5) return "ns-resize";
+    if (shape === 6) return "ew-resize";
+    if (shape === 9) return "move";
+    if (shape === 13) return "pointer";
+    if (shape === 14) return "grab";
+    if (shape === 15) return "grabbing";
     if (shape === 17) return "move";
     return "default";
   }
 
   function renderTextInput(node, element, style) {
-    style.color = colorToCss(node.props.color || "#000000");
-    style.fontSize = `${Number(node.props["font.pixelSize"]) || 16}px`;
-    style.fontFamily = node.props["font.family"] || "sans-serif";
-    style.fontWeight = node.props["font.bold"] ? "700" : "400";
-    style.fontStyle = node.props["font.italic"] ? "italic" : "normal";
+    const input = node._input || element;
+    const color = colorToCss(node.props.color || "#000000");
+    const fontSize = `${Number(node.props["font.pixelSize"]) || 16}px`;
+    const fontFamily = node.props["font.family"] || "sans-serif";
+    const fontWeight = node.props["font.bold"] ? "700" : "400";
+    const fontStyle = node.props["font.italic"] ? "italic" : "normal";
+    const alignment = Number(node.props.horizontalAlignment) || 0;
+
+    style.color = color;
+    style.fontSize = fontSize;
+    style.fontFamily = fontFamily;
+    style.fontWeight = fontWeight;
+    style.fontStyle = fontStyle;
     style.background = "transparent";
     style.border = "none";
     style.outline = "none";
     style.padding = "0";
-    const alignment = Number(node.props.horizontalAlignment) || 0;
     style.textAlign = alignment & 0x2 ? "right" : alignment & 0x4 ? "center" : "left";
-    element.readOnly = Boolean(node.props.readOnly);
-    element.placeholder = text(node.props.placeholderText);
-    if (element.value !== text(node.props.text)) element.value = text(node.props.text);
+
+    if (node._input) {
+      input.style.fontSize = fontSize;
+      input.style.fontFamily = fontFamily;
+      input.style.fontWeight = fontWeight;
+      input.style.fontStyle = fontStyle;
+      input.style.textAlign = style.textAlign;
+      input.style.lineHeight = "1.25";
+    }
+
+    input.readOnly = Boolean(node.props.readOnly);
+    input.placeholder = text(node.props.placeholderText);
+    const value = text(node.props.text);
+    if (input.value !== value) input.value = value;
+
     if (node._listeners) return;
     node._listeners = true;
-    element.addEventListener("input", () => node.set("text", element.value));
-    element.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
+    input.addEventListener("input", () => node.set("text", input.value));
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && node.type === "TextInput") {
         node.emit("accepted");
         event.stopPropagation();
+      } else if (event.key === "Tab" && node.type === "TextEdit") {
+        event.preventDefault();
+        const start = input.selectionStart || 0;
+        const end = input.selectionEnd || start;
+        const next = input.value.substring(0, start) + "    " + input.value.substring(end);
+        node.set("text", next);
+        input.value = next;
+        input.selectionStart = input.selectionEnd = start + 4;
       }
     });
-    element.addEventListener("focus", () => node.set("activeFocus", true));
-    element.addEventListener("blur", () => node.set("activeFocus", false));
+    input.addEventListener("focus", () => node.set("activeFocus", true));
+    input.addEventListener("blur", () => node.set("activeFocus", false));
   }
 
   function renderListView(node, element, style) {
-    style.overflow = "hidden";
+    const scrollable = node.type === "Flickable";
+    style.overflow = scrollable && node.props.clip === false ? "visible" : "hidden";
     if (node._listeners) return;
     node._listeners = true;
     element.addEventListener(
@@ -1810,6 +2130,32 @@ const QmlRs = (() => {
       },
       { passive: false },
     );
+    if (!scrollable) return;
+    // Mouse/touch dragging scrolls the content, but only when the press targets
+    // the Flickable itself so child MouseAreas keep receiving their clicks.
+    let drag = null;
+    element.addEventListener("pointerdown", (event) => {
+      if (node.props.interactive === false || event.target !== element) return;
+      drag = {
+        x: event.clientX,
+        y: event.clientY,
+        contentX: Number(node.props.contentX) || 0,
+        contentY: Number(node.props.contentY) || 0,
+      };
+      if (element.setPointerCapture) element.setPointerCapture(event.pointerId);
+    });
+    element.addEventListener("pointermove", (event) => {
+      if (!drag) return;
+      const maxX = Math.max(0, (Number(node.props.contentWidth) || 0) - node.geom.width);
+      const maxY = Math.max(0, (Number(node.props.contentHeight) || 0) - node.geom.height);
+      node.set("contentX", Math.max(0, Math.min(maxX, drag.contentX - (event.clientX - drag.x))));
+      node.set("contentY", Math.max(0, Math.min(maxY, drag.contentY - (event.clientY - drag.y))));
+    });
+    const endDrag = () => {
+      drag = null;
+    };
+    element.addEventListener("pointerup", endDrag);
+    element.addEventListener("pointercancel", endDrag);
   }
 
   function transformCss(node) {
@@ -2507,6 +2853,7 @@ const QmlRs = (() => {
       return value;
     };
 
+    wasmCall = call;
     const descriptor = call({ op: "context" });
     const models = new Map();
     wasmModels = models;
@@ -2556,6 +2903,7 @@ const QmlRs = (() => {
     flushing = true;
     try {
       flushBindings();
+      flushCustomNodes();
       layoutWithBindings();
       renderAll();
       renderRequested = false;
@@ -2581,6 +2929,134 @@ const QmlRs = (() => {
     renderRequested = false;
   }
 
+  function normalizeShortcutKey(value) {
+    if (value === undefined || value === null) return "";
+    const key = String(value);
+    if (key === " ") return "Space";
+    const named = {
+      Esc: "Escape",
+      Escape: "Escape",
+      Return: "Enter",
+      Enter: "Enter",
+      Tab: "Tab",
+      Backspace: "Backspace",
+      Bksp: "Backspace",
+      Delete: "Delete",
+      Del: "Delete",
+      ArrowLeft: "Left",
+      ArrowRight: "Right",
+      ArrowUp: "Up",
+      ArrowDown: "Down",
+      Left: "Left",
+      Right: "Right",
+      Up: "Up",
+      Down: "Down",
+      PageUp: "PageUp",
+      PageDown: "PageDown",
+      PgUp: "PageUp",
+      PgDown: "PageDown",
+      Home: "Home",
+      End: "End",
+      Insert: "Insert",
+      Ins: "Insert",
+      Space: "Space",
+    };
+    if (named[key]) return named[key];
+    return key.toUpperCase();
+  }
+
+  function parseShortcutSequence(sequence) {
+    if (typeof sequence !== "string") return null;
+    const parts = sequence
+      .split("+")
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    if (!parts.length) return null;
+    const key = normalizeShortcutKey(parts.pop());
+    if (!key) return null;
+    let primary = false;
+    let shift = false;
+    let alt = false;
+    for (const modifier of parts) {
+      switch (modifier.toLowerCase()) {
+        case "ctrl":
+        case "control":
+        case "cmd":
+        case "command":
+        case "meta":
+        case "super":
+        case "win":
+          primary = true;
+          break;
+        case "shift":
+          shift = true;
+          break;
+        case "alt":
+        case "option":
+        case "opt":
+          alt = true;
+          break;
+        default:
+          return null;
+      }
+    }
+    return { key, primary, shift, alt };
+  }
+
+  function shortcutMatches(sequence, key, primary, shift, alt) {
+    const parsed = parseShortcutSequence(sequence);
+    return Boolean(
+      parsed &&
+      parsed.key === key &&
+      parsed.primary === primary &&
+      parsed.shift === shift &&
+      parsed.alt === alt,
+    );
+  }
+
+  function collectShortcuts(node, out) {
+    if (!node) return;
+    if (node.type === "Shortcut") out.push(node);
+    for (const child of node.children || []) collectShortcuts(child, out);
+    for (const child of node.generated || []) collectShortcuts(child, out);
+    for (const resource of node.resources || []) collectShortcuts(resource, out);
+  }
+
+  function handleGlobalKeydown(event) {
+    if (!rootNode) return;
+    const key = normalizeShortcutKey(event.key);
+    if (!key) return;
+    const primary = Boolean(event.ctrlKey || event.metaKey);
+    const shift = Boolean(event.shiftKey);
+    const alt = Boolean(event.altKey);
+    const repeat = Boolean(event.repeat);
+    const nodes = [];
+    collectShortcuts(rootNode, nodes);
+    const matches = [];
+    for (const node of nodes) {
+      if (node.props.enabled === false) continue;
+      if (repeat && node.props.autoRepeat === false) continue;
+      const sequences = [];
+      if (typeof node.props.sequence === "string" && node.props.sequence.trim()) {
+        sequences.push(node.props.sequence);
+      }
+      if (Array.isArray(node.props.sequences)) {
+        for (const sequence of node.props.sequences) {
+          if (typeof sequence === "string") sequences.push(sequence);
+        }
+      }
+      if (sequences.some((sequence) => shortcutMatches(sequence, key, primary, shift, alt))) {
+        matches.push(node);
+      }
+    }
+    if (!matches.length) return;
+    if (event.preventDefault) event.preventDefault();
+    if (event.stopPropagation) event.stopPropagation();
+    const signal = matches.length === 1 ? "activated" : "activatedAmbiguously";
+    for (const node of matches) node.emit(signal);
+    requestFlush();
+  }
+
   function run(options) {
     components = options.components || {};
     defaults = options.defaults || {};
@@ -2588,6 +3064,10 @@ const QmlRs = (() => {
     wasmContext = wasmExports ? installWasmBackend(wasmExports) : null;
     documentRoot = globalThis.document ? globalThis.document.getElementById("qmlrs-root") : null;
     if (options.title && globalThis.document) globalThis.document.title = options.title;
+    if (!keyListenerAttached && globalThis.document && globalThis.document.addEventListener) {
+      globalThis.document.addEventListener("keydown", handleGlobalKeydown, true);
+      keyListenerAttached = true;
+    }
     rootNode = instantiateComponent(options.root, null, null, null, null);
     prepareNode(rootNode);
     flushBindings();
@@ -2600,6 +3080,8 @@ const QmlRs = (() => {
   function findById(id) {
     const search = (node) => {
       if (!node) return null;
+      const registered = node.instance && node.instance.ids.get(id);
+      if (registered) return registered;
       if (node.def && node.def.id === id) return node;
       for (const child of node.children) {
         const found = search(child);
