@@ -376,6 +376,20 @@ so `qmlproject run` is interactive without paying the release LTO build cost.
 The first build after changing the profile is slower; subsequent runs are
 cached. Pass `--release` when the smallest possible binary is preferred.
 
+### Precompiled native builds
+
+`cargo run -- native-precompiled <project> [--release]` builds the same
+generated native host as `native`, but parses every reachable QML file at build
+time. All QML components reachable from the entry document, the reachable JavaScript modules bundled into a single module, and, when reachable, the embedded `FileDialog` are written into a compact `precompiled.qmlrs` blob and included in the executable. This blob is loaded at runtime without need for any QML parsing.
+
+The generated host also enables only the optional runtime features it needs:
+the runtime QML parser is omitted unless a Rust backend can load source at
+runtime, and the embedded `FileDialog`/XDG portal bridge and image codecs are
+only linked when reachable QML uses `FileDialog` or `Image` (or when the project
+provides custom Rust components, which may construct those scene nodes
+directly). For example, a precompiled counter executable does not contain the
+QML parser, dialog bridge, image decoders or portal client.
+
 ### Custom Rust QML components
 
 `components.rs` registers application-defined QML types. A component is an
@@ -414,7 +428,8 @@ rebuilt whenever one of the component's properties changes. See
 [`docs/CUSTOM_COMPONENTS.md`](docs/CUSTOM_COMPONENTS.md) for the API rules.
 
 When compiling for the web target, the compiler parses every QML file at build
-time, resolves file-based components, and emits static files. The web runtime
+time, resolves file-based components, bundles JavaScript modules into
+`project.js`, and emits static files. The web runtime
 covers everything except `ShaderEffect`, which falls back to its `color` because
 WGSL is not executed by the DOM backend.
 
@@ -512,6 +527,7 @@ The Rust layers are:
 - `renderer.rs`: wgpu pipelines, glyph atlas, images and headless readback.
 - `window.rs`: winit event loop and surface management.
 - `project.rs`: `qml-project.toml` loading plus native/wasm host generation.
+- `precompile.rs`: native build-time QML precompiler and embedded-data decoder.
 - `web.rs`: build-time QML-to-web compiler and bundle emission.
 - `src/web/runtime.js`: the shared browser runtime used by generated bundles.
 - `crates/qmlrs-wasm`: generic JSON bridge used by generated wasm backends and

@@ -11,18 +11,15 @@ keywords = ["qml", "qt", "wgpu", "gui", "ui"]
 categories = ["gui", "rendering"]
 
 [features]
-default = ["engine", "compiler", "renderer", "window"]
-native-dialogs = ["dep:ashpd", "dep:pollster"]
+default = ["engine", "compiler", "renderer", "window", "images"]
+native-dialogs = ["dep:ashpd", "dep:pollster", "file-dialog"]
 engine = ["dep:boa_engine", "dep:boa_gc"]
-compiler = ["engine"]
-renderer = [
-    "dep:wgpu",
-    "dep:pollster",
-    "dep:bytemuck",
-    "dep:cosmic-text",
-    "dep:image",
-]
+compiler = ["engine", "qml-parser", "file-dialog"]
+renderer = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:cosmic-text"]
 window = ["dep:winit"]
+qml-parser = []
+file-dialog = []
+images = ["dep:image"]
 wasm = []
 
 [dependencies]

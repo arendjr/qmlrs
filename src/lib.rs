@@ -25,15 +25,19 @@ mod components;
 #[cfg(feature = "engine")]
 mod engine;
 mod error;
-#[cfg(feature = "engine")]
+#[cfg(all(feature = "engine", feature = "file-dialog"))]
 mod fs;
 #[cfg(feature = "engine")]
 mod js;
+#[cfg(feature = "compiler")]
+mod js_bundle;
 mod model;
-#[cfg(feature = "engine")]
+#[cfg(all(feature = "engine", feature = "file-dialog"))]
 mod native_dialog;
 mod object;
 mod parser;
+#[cfg(feature = "engine")]
+mod precompile;
 mod richtext;
 mod value;
 
@@ -61,9 +65,11 @@ pub use error::{Error, Result};
 pub use js::JsImportMode;
 pub use model::{ListModel, ModelHandle, QmlListModel};
 pub use object::{BackendHost, ExternalObject, QObject, QmlObject, RustObject};
+#[cfg(feature = "qml-parser")]
+pub use parser::{parse_document, parse_object};
 pub use parser::{
-    parse_document, parse_object, Assignment, Document, FunctionDeclaration, Import, ObjectDecl,
-    PropertyDeclaration, PropertyKind, SignalDeclaration, ValueExpr,
+    Assignment, Document, FunctionDeclaration, Import, ObjectDecl, PropertyDeclaration,
+    PropertyKind, SignalDeclaration, ValueExpr,
 };
 pub use value::{Color, Value};
 

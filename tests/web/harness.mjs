@@ -593,6 +593,37 @@ if (mode === "esm" || mode === "qt") {
   process.exit(0);
 }
 
+if (mode === "jsbundle") {
+  const root = Qml.findById("root");
+  assert(root, "root id was not registered");
+  assert(root.direct === 12, `default import value was ${root.direct}`);
+  assert(root.twice === 48, `nested import value was ${root.twice}`);
+  assert(root.nsValue === 11, `namespace import value was ${root.nsValue}`);
+  assert(root.extra === 32, `extra bundled module value was ${root.extra}`);
+  assert(root.namespaceDefault === 104, `namespace default re-export was ${root.namespaceDefault}`);
+  assert(root.shorthand === 3, `shorthand object literal was ${root.shorthand}`);
+  assert(root.counterInitial === 0, `counter initial value was ${root.counterInitial}`);
+  assert(root.readCounter() === 0, `initial imported counter was ${root.readCounter()}`);
+  assert(root.readLive() === 0, `initial live re-export was ${root.readLive()}`);
+  assert(root.readImported() === 0, `initial imported binding was ${root.readImported()}`);
+  assert(
+    root.readExportedImported() === 0,
+    `initial exported import was ${root.readExportedImported()}`,
+  );
+  const bumped = root.bump();
+  Qml.flush();
+  assert(bumped === 1, `bump returned ${bumped}`);
+  assert(root.readCounter() === 1, `counter after bump was ${root.readCounter()}`);
+  assert(root.readLive() === 1, `live re-export after bump was ${root.readLive()}`);
+  assert(root.readImported() === 1, `imported binding after bump was ${root.readImported()}`);
+  assert(
+    root.readExportedImported() === 1,
+    `exported import after bump was ${root.readExportedImported()}`,
+  );
+  console.log(JSON.stringify({ value: root.twice, counter: root.readImported() }));
+  process.exit(0);
+}
+
 if (mode === "states") {
   const windowNode = Qml.findById("window");
   const whenStage = Qml.findById("whenStage");

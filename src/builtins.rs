@@ -74,6 +74,7 @@ pub(crate) fn is_transform_type(type_name: &str) -> bool {
     matches!(type_name, "Rotation" | "Scale" | "Translate")
 }
 
+#[cfg(feature = "qml-parser")]
 pub(crate) fn accepts_module(module: &str) -> bool {
     module.starts_with("QtQuick")
         || module.starts_with("QtQml")

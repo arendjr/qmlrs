@@ -568,6 +568,13 @@ struct ComponentFile {
     imports: Vec<parser::Import>,
 }
 
+struct PrecompiledRuntime {
+    components: HashMap<PathBuf, Rc<ComponentFile>>,
+    embedded: HashMap<String, Rc<ComponentFile>>,
+    resolutions_by_source: HashMap<(PathBuf, String), PathBuf>,
+    resolutions_by_dir: HashMap<(PathBuf, String), PathBuf>,
+}
+
 /// The QML engine.  It owns a Boa JavaScript context and the QML object tree.
 ///
 /// A `QmlEngine` is intentionally single-threaded.  Load a component, bind
@@ -582,9 +589,11 @@ pub struct QmlEngine {
     search_paths: Vec<PathBuf>,
     component_cache: HashMap<PathBuf, Rc<ComponentFile>>,
     embedded_components: HashMap<&'static str, Rc<ComponentFile>>,
+    precompiled: Option<Rc<PrecompiledRuntime>>,
     custom_components: HashMap<String, CustomComponent>,
     js_module_cache: HashMap<PathBuf, JsObject>,
     js_module_loader: Rc<js::QmlModuleLoader>,
+    js_bundle_loaded: bool,
     js_import_mode: js::JsImportMode,
     unknown_type_placeholders: bool,
     timer_elapsed: HashMap<u64, f64>,
@@ -682,6 +691,7 @@ impl QmlEngine {
         js::install_prelude(&mut context).expect("QML JavaScript prelude is valid");
         let state = Rc::new(RefCell::new(EngineState::default()));
         js::install_globals(&mut context, state.clone());
+        #[allow(unused_mut)]
         let mut engine = Self {
             context,
             state,
@@ -691,9 +701,11 @@ impl QmlEngine {
             search_paths: Vec::new(),
             component_cache: HashMap::new(),
             embedded_components: HashMap::new(),
+            precompiled: None,
             custom_components: HashMap::new(),
             js_module_cache: HashMap::new(),
             js_module_loader: loader,
+            js_bundle_loaded: false,
             js_import_mode: js::JsImportMode::default(),
             unknown_type_placeholders: false,
             timer_elapsed: HashMap::new(),
@@ -727,6 +739,7 @@ impl QmlEngine {
             scene_cache: None,
         };
         // Internal bridge used by the embedded `FileDialog` component.
+        #[cfg(feature = "file-dialog")]
         engine.set_context_object("__qmlFileSystem", crate::fs::FileSystemApi);
         engine
     }
@@ -1025,6 +1038,26 @@ impl QmlEngine {
         base_dir: PathBuf,
         source_file: Option<PathBuf>,
     ) -> Result<QmlObject> {
+        #[cfg(feature = "qml-parser")]
+        {
+            self.load_source_with_parser(source, base_dir, source_file)
+        }
+        #[cfg(not(feature = "qml-parser"))]
+        {
+            let _ = (source, base_dir, source_file);
+            Err(Error::runtime(
+                "QML source parsing is disabled in this build; use load_precompiled()",
+            ))
+        }
+    }
+
+    #[cfg(feature = "qml-parser")]
+    fn load_source_with_parser(
+        &mut self,
+        source: &str,
+        base_dir: PathBuf,
+        source_file: Option<PathBuf>,
+    ) -> Result<QmlObject> {
         let document = parser::parse_document(source)?;
         for import in &document.imports {
             if import.is_file {
@@ -1039,7 +1072,18 @@ impl QmlEngine {
             }
         }
         self.add_import_path(base_dir.clone());
+        self.reset_for_load(base_dir.clone(), source_file);
 
+        let component = ComponentInstance::new(base_dir.clone(), self.source_file.clone(), None);
+        self.install_js_imports(&document.imports, &base_dir, &component)?;
+        let extra = ExtraScope::new(IndexMap::new());
+        let root = self.create_object(&document.root, &component, extra, None)?;
+        self.root = Some(root.clone());
+        self.initialize_tree(&root)?;
+        Ok(root)
+    }
+
+    fn reset_for_load(&mut self, base_dir: PathBuf, source_file: Option<PathBuf>) {
         if let Some(root) = self.root.take() {
             self.state.borrow_mut().remove_subtree(&root);
         }
@@ -1077,10 +1121,13 @@ impl QmlEngine {
         }
 
         self.base_dir = base_dir.clone();
-        self.source_file = source_file.clone();
+        self.source_file = source_file;
         self.component_cache.clear();
+        self.embedded_components.clear();
+        self.precompiled = None;
         self.js_module_cache.clear();
-        self.js_module_loader.set_root(base_dir.clone());
+        self.js_bundle_loaded = false;
+        self.js_module_loader.set_root(base_dir);
         self.js_module_loader.clear();
         self.timer_elapsed.clear();
         self.timer_started.clear();
@@ -1102,11 +1149,63 @@ impl QmlEngine {
             self.flick_drag = None;
         }
         self.frame_counters.clear();
+    }
 
-        let component = ComponentInstance::new(base_dir.clone(), source_file.clone(), None);
-        self.install_js_imports(&document.imports, &base_dir, &component)?;
+    /// Loads a QML project precompiled by `qmlproject native-precompiled`.
+    ///
+    /// The embedded data already contains the parsed QML declarations and
+    /// JavaScript module sources, so no QML files are read or parsed at
+    /// runtime.  Components that were unreachable from the entry document at
+    /// build time are absent from the data entirely.
+    pub fn load_precompiled(&mut self, data: &[u8]) -> Result<QmlObject> {
+        let project = crate::precompile::decode_precompiled(data)?;
+        let entry_path = crate::precompile::normalize_path(&project.entry);
+        let base_dir = entry_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.reset_for_load(base_dir.clone(), Some(entry_path.clone()));
+        let mut components = HashMap::new();
+        let mut embedded = HashMap::new();
+        let mut resolutions_by_source = HashMap::new();
+        let mut resolutions_by_dir = HashMap::new();
+        for component in project.components {
+            let path = crate::precompile::normalize_path(&component.path);
+            let file = Rc::new(ComponentFile {
+                decl: Rc::new(component.document.root),
+                imports: component.document.imports,
+            });
+            let directory = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            for (type_name, target) in component.resolved {
+                let target = crate::precompile::normalize_path(&target);
+                resolutions_by_source.insert((path.clone(), type_name.clone()), target.clone());
+                resolutions_by_dir.insert((directory.clone(), type_name), target);
+            }
+            if let Some(name) = component.embedded_name {
+                embedded.insert(name, file.clone());
+            }
+            components.insert(path, file);
+        }
+        let runtime = Rc::new(PrecompiledRuntime {
+            components,
+            embedded,
+            resolutions_by_source,
+            resolutions_by_dir,
+        });
+        let root_file = runtime
+            .components
+            .get(&entry_path)
+            .cloned()
+            .ok_or_else(|| Error::runtime("precompiled project is missing its entry component"))?;
+        self.precompiled = Some(runtime);
+        if let Some(bundle) = project.js_bundle {
+            self.js_module_loader
+                .set_bundle(bundle.source, bundle.modules);
+        }
+        let component = ComponentInstance::new(base_dir.clone(), Some(entry_path), None);
+        self.install_js_imports(&root_file.imports, &base_dir, &component)?;
         let extra = ExtraScope::new(IndexMap::new());
-        let root = self.create_object(&document.root, &component, extra, None)?;
+        let root = self.create_object(&root_file.decl, &component, extra, None)?;
         self.root = Some(root.clone());
         self.initialize_tree(&root)?;
         Ok(root)
@@ -1140,9 +1239,7 @@ impl QmlEngine {
                 .map(|component| component.defaults().clone())
         };
         if !builtins::is_builtin(&type_name) && custom_defaults.is_none() {
-            if let Some((file_decl, path)) =
-                self.resolve_component_type(&type_name, &component.base_dir)?
-            {
+            if let Some((file_decl, path)) = self.resolve_component_type(&type_name, component)? {
                 let file_component = ComponentInstance::new(
                     path.parent().unwrap_or(Path::new(".")).to_path_buf(),
                     Some(path.clone()),
@@ -1579,18 +1676,52 @@ impl QmlEngine {
         Ok(())
     }
 
+    fn load_bundled_js_modules(&mut self) -> Result<()> {
+        if self.js_bundle_loaded {
+            return Ok(());
+        }
+        let Some(bundle) = self.js_module_loader.bundle() else {
+            return Ok(());
+        };
+        let modules = js::eval_bundled_modules(&mut self.context, &bundle.source)?;
+        if modules.len() != bundle.modules.len() {
+            return Err(Error::JavaScript(format!(
+                "bundled JavaScript module count mismatch: expected {}, got {}",
+                bundle.modules.len(),
+                modules.len()
+            )));
+        }
+        for (path, module) in bundle.modules.iter().zip(modules) {
+            self.js_module_cache
+                .insert(crate::precompile::normalize_path(path), module);
+        }
+        self.js_bundle_loaded = true;
+        Ok(())
+    }
+
     fn load_js_module(&mut self, path: &Path) -> Result<JsObject> {
-        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let key = crate::precompile::normalize_path(
+            &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        );
         if let Some(module) = self.js_module_cache.get(&key) {
             return Ok(module.clone());
         }
+        if self.js_module_loader.bundle().is_some() {
+            self.load_bundled_js_modules()?;
+            return self.js_module_cache.get(&key).cloned().ok_or_else(|| {
+                Error::JavaScript(format!(
+                    "precompiled JavaScript module `{}` is unavailable",
+                    key.display()
+                ))
+            });
+        }
         let module = match self.js_import_mode {
             js::JsImportMode::Esm => {
-                js::eval_esm_module(&mut self.context, &self.js_module_loader, path)?
+                js::eval_esm_module(&mut self.context, &self.js_module_loader, &key)?
             }
             js::JsImportMode::QtStyle => {
                 let source = fs::read_to_string(path).map_err(|error| Error::io(path, error))?;
-                js::eval_script_module(&mut self.context, &source, path)?
+                js::eval_script_module(&mut self.context, &source, &key)?
             }
         };
         self.js_module_cache.insert(key, module.clone());
@@ -1602,50 +1733,94 @@ impl QmlEngine {
     /// These are compiled into the qmlrs binary so applications can use the
     /// type without shipping (or importing) an extra QML file.
     fn resolve_embedded_type(&mut self, type_name: &str) -> Result<Option<Rc<ComponentFile>>> {
-        let (key, source) = match type_name {
-            "FileDialog" => ("FileDialog", include_str!("qml/FileDialog.qml")),
-            _ => return Ok(None),
-        };
-        if let Some(file) = self.embedded_components.get(key) {
-            return Ok(Some(file.clone()));
+        if let Some(precompiled) = &self.precompiled {
+            return Ok(precompiled.embedded.get(type_name).cloned());
         }
-        let document = parser::parse_document(source)?;
-        let file = Rc::new(ComponentFile {
-            decl: Rc::new(document.root),
-            imports: document.imports,
-        });
-        self.embedded_components.insert(key, file.clone());
-        Ok(Some(file))
+        #[cfg(feature = "file-dialog")]
+        {
+            let (key, source) = match type_name {
+                "FileDialog" => ("FileDialog", include_str!("qml/FileDialog.qml")),
+                _ => return Ok(None),
+            };
+            if let Some(file) = self.embedded_components.get(key) {
+                return Ok(Some(file.clone()));
+            }
+            let document = parser::parse_document(source)?;
+            let file = Rc::new(ComponentFile {
+                decl: Rc::new(document.root),
+                imports: document.imports,
+            });
+            self.embedded_components.insert(key, file.clone());
+            Ok(Some(file))
+        }
+        #[cfg(not(feature = "file-dialog"))]
+        {
+            let _ = type_name;
+            Ok(None)
+        }
     }
 
     fn resolve_component_type(
         &mut self,
         type_name: &str,
-        base_dir: &Path,
+        component: &Rc<ComponentInstance>,
     ) -> Result<Option<(Rc<ComponentFile>, PathBuf)>> {
-        let relative = type_name.replace('.', "/") + ".qml";
-        let mut candidates = Vec::new();
-        candidates.push(base_dir.join(&relative));
-        for path in &self.search_paths {
-            candidates.push(path.join(&relative));
-        }
-        for candidate in candidates {
-            if !candidate.is_file() {
-                continue;
-            }
-            if let Some(file) = self.component_cache.get(&candidate) {
-                return Ok(Some((file.clone(), candidate)));
-            }
-            let source = fs::read_to_string(&candidate).map_err(|e| Error::io(&candidate, e))?;
-            let document = parser::parse_document(&source)?;
-            let file = Rc::new(ComponentFile {
-                decl: Rc::new(document.root),
-                imports: document.imports,
+        if let Some(precompiled) = self.precompiled.clone() {
+            let mut target = component.source_file.as_ref().and_then(|source| {
+                let source = crate::precompile::normalize_path(source);
+                precompiled
+                    .resolutions_by_source
+                    .get(&(source, type_name.to_string()))
+                    .cloned()
             });
-            self.component_cache.insert(candidate.clone(), file.clone());
-            return Ok(Some((file, candidate)));
+            if target.is_none() {
+                let base_dir = crate::precompile::normalize_path(&component.base_dir);
+                target = precompiled
+                    .resolutions_by_dir
+                    .get(&(base_dir, type_name.to_string()))
+                    .cloned();
+            }
+            return Ok(target.and_then(|path| {
+                precompiled
+                    .components
+                    .get(&path)
+                    .cloned()
+                    .map(|file| (file, path))
+            }));
         }
-        Ok(None)
+        #[cfg(feature = "qml-parser")]
+        {
+            let base_dir = &component.base_dir;
+            let relative = type_name.replace('.', "/") + ".qml";
+            let mut candidates = Vec::new();
+            candidates.push(base_dir.join(&relative));
+            for path in &self.search_paths {
+                candidates.push(path.join(&relative));
+            }
+            for candidate in candidates {
+                if !candidate.is_file() {
+                    continue;
+                }
+                if let Some(file) = self.component_cache.get(&candidate) {
+                    return Ok(Some((file.clone(), candidate)));
+                }
+                let source =
+                    fs::read_to_string(&candidate).map_err(|e| Error::io(&candidate, e))?;
+                let document = parser::parse_document(&source)?;
+                let file = Rc::new(ComponentFile {
+                    decl: Rc::new(document.root),
+                    imports: document.imports,
+                });
+                self.component_cache.insert(candidate.clone(), file.clone());
+                return Ok(Some((file, candidate)));
+            }
+            Ok(None)
+        }
+        #[cfg(not(feature = "qml-parser"))]
+        {
+            let _ = (type_name, component);
+            Ok(None)
+        }
     }
 
     fn initialize_tree(&mut self, root: &QmlObject) -> Result<()> {

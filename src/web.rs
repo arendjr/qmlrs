@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::builtins;
 use crate::error::{Error, Result};
-use crate::js;
 use crate::parser::{self, ObjectDecl, PropertyKind, ValueExpr};
 use crate::value::Value;
 
@@ -107,17 +106,13 @@ pub fn build_web_project(options: &WebBuildOptions) -> Result<WebBuildReport> {
         project_dir.join(&options.output_dir)
     };
     fs::create_dir_all(&output_dir).map_err(|error| Error::io(&output_dir, error))?;
-    let modules_dir = output_dir.join("modules");
-    fs::create_dir_all(&modules_dir).map_err(|error| Error::io(&modules_dir, error))?;
 
     let mut compiler = Compiler {
         project_dir: project_dir.clone(),
-        output_dir: output_dir.clone(),
         import_mode: options.import_mode,
         components: Vec::new(),
         component_by_path: HashMap::new(),
-        js_import_statements: Vec::new(),
-        js_vars: HashMap::new(),
+        js_entries: Vec::new(),
         used_types: BTreeSet::new(),
         assets: BTreeSet::new(),
         css_rules: Vec::new(),
@@ -143,7 +138,15 @@ pub fn build_web_project(options: &WebBuildOptions) -> Result<WebBuildReport> {
         .clone()
         .or_else(|| compiler.title.clone())
         .unwrap_or_else(|| "qmlrs".to_string());
-    let project_js = compiler.assemble_project(root_id, Some(&title));
+    let js_bundle = if compiler.js_entries.is_empty() {
+        None
+    } else {
+        Some(crate::js_bundle::bundle_js_modules(
+            &compiler.js_entries,
+            compiler.import_mode,
+        )?)
+    };
+    let project_js = compiler.assemble_project(root_id, Some(&title), js_bundle.as_ref())?;
 
     let mut files = Vec::new();
     let runtime_source = if options.minify {
@@ -176,9 +179,6 @@ pub fn build_web_project(options: &WebBuildOptions) -> Result<WebBuildReport> {
     )
     .map_err(|error| Error::io(output_dir.join("package.json"), error))?;
 
-    // JavaScript modules are copied preserving their project-relative layout so
-    // relative imports between user modules keep working.
-    copy_javascript_modules(&project_dir, &output_dir, &mut files)?;
     copy_assets(&project_dir, &output_dir, &compiler.assets, &mut files)?;
 
     let wasm = if let Some(crate_dir) = &options.wasm_crate {
@@ -246,12 +246,10 @@ fn html_escape(value: &str) -> String {
 
 struct Compiler {
     project_dir: PathBuf,
-    output_dir: PathBuf,
     import_mode: WebImportMode,
     components: Vec<CompiledComponent>,
     component_by_path: HashMap<PathBuf, usize>,
-    js_import_statements: Vec<String>,
-    js_vars: HashMap<PathBuf, String>,
+    js_entries: Vec<PathBuf>,
     used_types: BTreeSet<String>,
     assets: BTreeSet<PathBuf>,
     css_rules: Vec<String>,
@@ -271,7 +269,7 @@ struct CompiledComponent {
 
 struct JsBinding {
     alias: Option<String>,
-    module_var: String,
+    module_path: PathBuf,
 }
 
 struct NodeContext {
@@ -340,10 +338,10 @@ impl Compiler {
             }
             if is_javascript_import(import) {
                 let module_path = base_dir.join(&import.uri);
-                let module_var = self.register_js_module(&module_path)?;
+                let module_path = self.register_js_module(&module_path)?;
                 imports.push(JsBinding {
                     alias: import.qualifier.clone(),
-                    module_var,
+                    module_path,
                 });
             } else {
                 search_paths.push(base_dir.join(&import.uri));
@@ -370,50 +368,15 @@ impl Compiler {
         Ok(id)
     }
 
-    fn register_js_module(&mut self, path: &Path) -> Result<String> {
-        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if let Some(var) = self.js_vars.get(&canonical) {
-            return Ok(var.clone());
-        }
-        if !canonical.exists() {
+    fn register_js_module(&mut self, path: &Path) -> Result<PathBuf> {
+        let canonical = crate::js_bundle::canonical_module_path(path);
+        if !canonical.is_file() {
             return Err(Error::io(&canonical, "JavaScript module does not exist"));
         }
-        let relative = canonical.strip_prefix(&self.project_dir).map_err(|_| {
-            Error::runtime(format!(
-                "JavaScript module '{}' is outside the project directory '{}'",
-                canonical.display(),
-                self.project_dir.display()
-            ))
-        })?;
-        let relative = path_to_url(relative);
-        let var = format!("__qmljs_{}", self.js_vars.len());
-        let import_path = match self.import_mode {
-            WebImportMode::Esm => format!("./modules/{relative}"),
-            WebImportMode::QtStyle => {
-                let source =
-                    fs::read_to_string(&canonical).map_err(|error| Error::io(&canonical, error))?;
-                let names = js::top_level_declarations(&source);
-                let mut wrapper = source;
-                wrapper.push('\n');
-                if !names.is_empty() {
-                    wrapper.push_str("export { ");
-                    wrapper.push_str(&names.join(", "));
-                    wrapper.push_str(" };\n");
-                }
-                let wrapper_rel = format!("{relative}.qt.mjs");
-                let wrapper_path = self.output_dir.join("modules").join(&wrapper_rel);
-                if let Some(parent) = wrapper_path.parent() {
-                    fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
-                }
-                fs::write(&wrapper_path, wrapper)
-                    .map_err(|error| Error::io(&wrapper_path, error))?;
-                format!("./modules/{wrapper_rel}")
-            }
-        };
-        self.js_import_statements
-            .push(format!("import * as {var} from \"{import_path}\";"));
-        self.js_vars.insert(canonical, var.clone());
-        Ok(var)
+        if !self.js_entries.contains(&canonical) {
+            self.js_entries.push(canonical.clone());
+        }
+        Ok(canonical)
     }
 
     fn compile_node(&mut self, decl: &ObjectDecl, context: &NodeContext) -> Result<String> {
@@ -734,17 +697,25 @@ impl Compiler {
         Some(class)
     }
 
-    fn assemble_project(&self, root_id: usize, title: Option<&str>) -> String {
+    fn assemble_project(
+        &self,
+        root_id: usize,
+        title: Option<&str>,
+        js_bundle: Option<&crate::js_bundle::BundledJavaScript>,
+    ) -> Result<String> {
         let mut output = String::new();
         output.push_str("import \"./qmlrs-runtime.js\";\n");
         if self.wasm.is_some() {
-            output.push_str(
-                "import { loadWasm } from \"./qmlrs-wasm.js\";\nconst __qmlrs_wasm = await loadWasm();\n",
-            );
+            output.push_str("import { loadWasm } from \"./qmlrs-wasm.js\";\n");
         }
-        for import in &self.js_import_statements {
-            output.push_str(import);
-            output.push('\n');
+        if let Some(bundle) = js_bundle {
+            output.push_str(&bundle.code);
+            if !bundle.code.ends_with('\n') {
+                output.push('\n');
+            }
+        }
+        if self.wasm.is_some() {
+            output.push_str("const __qmlrs_wasm = await loadWasm();\n");
         }
         output.push_str("\nconst __qmlrs_defaults = {\n");
         for type_name in &self.used_types {
@@ -768,18 +739,26 @@ impl Compiler {
             let imports = component
                 .imports
                 .iter()
-                .map(|import| {
-                    format!(
+                .map(|import| -> Result<String> {
+                    let module_var = js_bundle
+                        .and_then(|bundle| bundle.namespace_for(&import.module_path))
+                        .ok_or_else(|| {
+                            Error::runtime(format!(
+                                "JavaScript module '{}' was not bundled",
+                                import.module_path.display()
+                            ))
+                        })?;
+                    Ok(format!(
                         "{{alias: {}, module: {}}}",
                         import
                             .alias
                             .as_ref()
                             .map(|alias| js_string(alias))
                             .unwrap_or_else(|| "null".into()),
-                        import.module_var
-                    )
+                        module_var
+                    ))
                 })
-                .collect::<Vec<_>>()
+                .collect::<Result<Vec<_>>>()?
                 .join(", ");
             output.push_str(&format!(
                 "  \"{id}\": {{name: {}, path: {}, imports: [{}], root: {}}},\n",
@@ -808,7 +787,7 @@ impl Compiler {
                 .map(js_string)
                 .unwrap_or_else(|| "null".into())
         ));
-        output
+        Ok(output)
     }
 }
 
@@ -1137,61 +1116,6 @@ pub fn minify_css(source: &str) -> String {
         output.push(ch);
     }
     output.trim().to_string()
-}
-
-// ---------------------------------------------------------------------------
-// JavaScript module copying
-// ---------------------------------------------------------------------------
-
-fn copy_javascript_modules(
-    project_dir: &Path,
-    output_dir: &Path,
-    files: &mut Vec<PathBuf>,
-) -> Result<()> {
-    let modules_dir = output_dir.join("modules");
-    let mut stack = vec![project_dir.to_path_buf()];
-    while let Some(directory) = stack.pop() {
-        if directory == output_dir || directory.starts_with(output_dir) {
-            continue;
-        }
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name == "target" || name == "node_modules" || name.starts_with('.') {
-                continue;
-            }
-            if path.is_dir() {
-                // A previous web bundle inside the project must not be treated
-                // as source JavaScript for the next bundle.
-                if path.join("qmlrs-runtime.js").exists() {
-                    continue;
-                }
-                stack.push(path);
-                continue;
-            }
-            let is_module = path
-                .extension()
-                .is_some_and(|extension| extension == "js" || extension == "mjs");
-            if !is_module {
-                continue;
-            }
-            let Ok(relative) = path.strip_prefix(project_dir) else {
-                continue;
-            };
-            let destination = modules_dir.join(relative);
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
-            }
-            fs::copy(&path, &destination).map_err(|error| Error::io(&path, error))?;
-            files.push(destination);
-        }
-    }
-    Ok(())
 }
 
 fn copy_assets(

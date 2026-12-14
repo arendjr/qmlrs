@@ -13,6 +13,7 @@ use cosmic_text::{
     Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache,
     SwashContent, Weight,
 };
+#[cfg(feature = "images")]
 use image::ImageEncoder;
 use wgpu::util::DeviceExt;
 
@@ -2559,12 +2560,14 @@ impl HeadlessRenderer {
     }
 
     /// Renders a frame and encodes it as PNG.
+    #[cfg(feature = "images")]
     pub fn render_png(&mut self, scene: &Scene) -> Result<Vec<u8>> {
         self.render_png_scaled(scene, 1.0)
     }
 
     /// Renders a logical-coordinate scene at `scale_factor` and encodes it as
     /// PNG.
+    #[cfg(feature = "images")]
     pub fn render_png_scaled(&mut self, scene: &Scene, scale_factor: f32) -> Result<Vec<u8>> {
         let pixels = self.render_scaled(scene, scale_factor)?;
         let mut output = Vec::new();

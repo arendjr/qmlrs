@@ -1,3 +1,5 @@
+#![cfg(feature = "qml-parser")]
+
 use qmlrs::{parse_document, ValueExpr};
 
 #[test]

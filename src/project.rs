@@ -8,6 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 use crate::web::{build_web_project, WebBuildOptions, WebBuildReport, WebImportMode};
@@ -170,11 +171,19 @@ pub fn generate_native_host(project_dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(&src).map_err(|error| Error::io(&src, error))?;
 
     let package = format!("qmlrs-project-{}", sanitize(&manifest.name));
-    let mut features = vec!["engine", "renderer", "window"];
-    if uses_type(&project_dir, &manifest, "FileDialog") {
+    let uses_file_dialog = uses_type(&project_dir, &manifest, "FileDialog");
+    let mut features = vec!["engine", "renderer", "window", "qml-parser"];
+    if uses_file_dialog {
         // Only projects that actually use FileDialog pay for the XDG portal
-        // client (and its D-Bus dependencies).
+        // client (and its D-Bus dependencies) and the embedded QML dialog.
         features.push("native-dialogs");
+        features.push("file-dialog");
+    }
+    if manifest.backend.is_some()
+        || manifest.components.is_some()
+        || uses_type(&project_dir, &manifest, "Image")
+    {
+        features.push("images");
     }
     let features = features
         .into_iter()
@@ -185,8 +194,7 @@ pub fn generate_native_host(project_dir: &Path) -> Result<PathBuf> {
         "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dependencies]\nqmlrs = {{ path = \"{}\", default-features = false, features = [{features}] }}\n\n[profile.release]\nlto = \"fat\"\ncodegen-units = 1\nopt-level = \"s\"\npanic = \"abort\"\nstrip = \"symbols\"\n\n[profile.dev]\nopt-level = 2\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n",
         toml_path(root)
     );
-    fs::write(generated.join("Cargo.toml"), cargo)
-        .map_err(|error| Error::io(generated.join("Cargo.toml"), error))?;
+    write_generated(&generated.join("Cargo.toml"), cargo.as_bytes())?;
 
     let entry = project_dir.join(&manifest.entry);
     let mut source = String::from("use qmlrs::{QmlEngine, Result};\n\n");
@@ -220,7 +228,7 @@ pub fn generate_native_host(project_dir: &Path) -> Result<PathBuf> {
         rust_path(&entry)
     ));
     let main = src.join("main.rs");
-    fs::write(&main, source).map_err(|error| Error::io(&main, error))?;
+    write_generated(&main, source.as_bytes())?;
     Ok(generated)
 }
 
@@ -244,6 +252,140 @@ pub fn build_native(project_dir: &Path, release: bool, run: bool) -> Result<()> 
     Ok(())
 }
 
+/// Result of generating/building a precompiled native host.
+#[derive(Debug, Clone)]
+pub struct NativePrecompiledReport {
+    pub generated_dir: PathBuf,
+    pub component_count: usize,
+    pub js_module_count: usize,
+    pub precompiled_bytes: usize,
+}
+
+/// Generates a native host whose reachable QML files are precompiled at build
+/// time and embedded into the executable.
+pub fn generate_native_precompiled_host(project_dir: &Path) -> Result<PathBuf> {
+    Ok(generate_native_precompiled_host_with_report(project_dir)?.0)
+}
+
+fn generate_native_precompiled_host_with_report(
+    project_dir: &Path,
+) -> Result<(PathBuf, NativePrecompiledReport)> {
+    let project_dir = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let manifest = load_project(&project_dir)?;
+    let entry = project_dir.join(&manifest.entry);
+    let import_paths: Vec<PathBuf> = manifest
+        .import_paths
+        .iter()
+        .map(|path| project_dir.join(path))
+        .collect();
+    let compiled = crate::precompile::compile_project(
+        &project_dir,
+        &entry,
+        &import_paths,
+        manifest.components.is_some(),
+        manifest.import_mode,
+    )?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let generated = root
+        .join("target")
+        .join("qmlrs-generated")
+        .join(sanitize(&manifest.name))
+        .join("native-precompiled");
+    let src = generated.join("src");
+    fs::create_dir_all(&src).map_err(|error| Error::io(&src, error))?;
+    let package = format!("qmlrs-project-{}-precompiled", sanitize(&manifest.name));
+    let uses_file_dialog = compiled.used_types.contains("FileDialog");
+    let has_runtime_extensions = manifest.backend.is_some() || manifest.components.is_some();
+    let mut features = vec!["engine", "renderer", "window"];
+    if manifest.backend.is_some() {
+        // Backends may load additional QML source at runtime (for example the
+        // editor's live preview), so keep the source parser available.
+        features.push("qml-parser");
+    }
+    if uses_file_dialog || manifest.backend.is_some() {
+        features.push("file-dialog");
+    }
+    if uses_file_dialog {
+        features.push("native-dialogs");
+    }
+    if has_runtime_extensions || compiled.used_types.contains("Image") {
+        features.push("images");
+    }
+    let features = features
+        .into_iter()
+        .map(|feature| format!("\"{feature}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cargo = format!(
+        "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dependencies]\nqmlrs = {{ path = \"{}\", default-features = false, features = [{features}] }}\n\n[profile.release]\nlto = \"fat\"\ncodegen-units = 1\nopt-level = \"s\"\npanic = \"abort\"\nstrip = \"symbols\"\n\n[profile.dev]\nopt-level = 2\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n",
+        toml_path(root)
+    );
+    write_generated(&generated.join("Cargo.toml"), cargo.as_bytes())?;
+    let blob_path = generated.join("precompiled.qmlrs");
+    let precompiled_bytes = compiled.bytes.len();
+    write_generated(&blob_path, &compiled.bytes)?;
+
+    let mut source = String::from("use qmlrs::{JsImportMode, QmlEngine, Result};\n\n");
+    if let Some(backend) = &manifest.backend {
+        source.push_str(&format!(
+            "#[path = \"{}\"]\nmod backend;\n\n",
+            rust_path(&project_dir.join(backend))
+        ));
+    }
+    if let Some(components) = &manifest.components {
+        source.push_str(&format!(
+            "#[path = \"{}\"]\nmod components;\n\n",
+            rust_path(&project_dir.join(components))
+        ));
+    }
+    source.push_str("const PRECOMPILED: &[u8] = include_bytes!(\"../precompiled.qmlrs\");\n\n");
+    source.push_str("fn main() -> Result<()> {\n    let mut engine = QmlEngine::new();\n");
+    source.push_str(match manifest.import_mode {
+        WebImportMode::Esm => "    engine.set_js_import_mode(JsImportMode::Esm);\n",
+        WebImportMode::QtStyle => "    engine.set_js_import_mode(JsImportMode::QtStyle);\n",
+    });
+    if manifest.backend.is_some() {
+        source.push_str("    backend::install(&mut engine);\n");
+    }
+    if manifest.components.is_some() {
+        source.push_str("    components::install(&mut engine);\n");
+    }
+    source.push_str("    engine.load_precompiled(PRECOMPILED)?;\n    engine.run()\n}\n");
+    let main = src.join("main.rs");
+    write_generated(&main, source.as_bytes())?;
+    let report = NativePrecompiledReport {
+        generated_dir: generated.clone(),
+        component_count: compiled.component_count,
+        js_module_count: compiled.js_module_count,
+        precompiled_bytes,
+    };
+    Ok((generated, report))
+}
+
+/// Builds (and optionally runs) a native host with precompiled embedded QML.
+pub fn build_native_precompiled(
+    project_dir: &Path,
+    release: bool,
+    run: bool,
+) -> Result<NativePrecompiledReport> {
+    let (generated, report) = generate_native_precompiled_host_with_report(project_dir)?;
+    let mut command = Command::new("cargo");
+    command.arg(if run { "run" } else { "build" });
+    command
+        .arg("--manifest-path")
+        .arg(generated.join("Cargo.toml"));
+    if release {
+        command.arg("--release");
+    }
+    let status = command
+        .status()
+        .map_err(|error| Error::runtime(format!("failed to run cargo: {error}")))?;
+    if !status.success() {
+        return Err(Error::runtime("native precompiled project build failed"));
+    }
+    Ok(report)
+}
+
 fn generate_wasm_crate(
     manifest: &QmlProject,
     backend: Option<&Path>,
@@ -263,8 +405,7 @@ fn generate_wasm_crate(
         toml_path(root),
         toml_path(&root.join("crates/qmlrs-wasm"))
     );
-    fs::write(generated.join("Cargo.toml"), cargo)
-        .map_err(|error| Error::io(generated.join("Cargo.toml"), error))?;
+    write_generated(&generated.join("Cargo.toml"), cargo.as_bytes())?;
     let mut lib = String::new();
     if let Some(backend) = backend {
         lib.push_str(&format!(
@@ -292,8 +433,26 @@ fn generate_wasm_crate(
         }
     }
     let lib_path = src.join("lib.rs");
-    fs::write(&lib_path, lib).map_err(|error| Error::io(&lib_path, error))?;
+    write_generated(&lib_path, lib.as_bytes())?;
     Ok(generated)
+}
+
+fn write_generated(path: &Path, contents: &[u8]) -> Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "generated".into());
+    let temporary = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&temporary, contents).map_err(|error| Error::io(&temporary, error))?;
+    fs::rename(&temporary, path).map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        Error::io(path, error)
+    })
 }
 
 fn uses_type(project_dir: &Path, manifest: &QmlProject, type_name: &str) -> bool {

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use qmlrs::project::{build_native, build_web};
+use qmlrs::project::{build_native, build_native_precompiled, build_web};
 
 fn main() {
     if let Err(error) = run() {
@@ -70,9 +70,19 @@ fn run() -> qmlrs::Result<()> {
         "native" | "run" => {
             build_native(&project_dir, release, run_native)?;
         }
+        "native-precompiled" => {
+            let report = build_native_precompiled(&project_dir, release, run_native)?;
+            println!(
+                "qmlproject: precompiled {} component(s) and {} JavaScript module(s) ({} bytes) to {}",
+                report.component_count,
+                report.js_module_count,
+                report.precompiled_bytes,
+                report.generated_dir.display()
+            );
+        }
         other => {
             return Err(qmlrs::Error::runtime(format!(
-                "unknown command '{other}' (expected web, native or run)"
+                "unknown command '{other}' (expected web, native, native-precompiled or run)"
             )))
         }
     }
@@ -86,11 +96,12 @@ fn next(args: &mut impl Iterator<Item = String>, flag: &str) -> qmlrs::Result<St
 
 fn print_help() {
     println!(
-        "qmlproject — build a qml-project.toml for native or web\n\
+        "qmlproject — build a qml-project.toml for native, precompiled native or web\n\
          \n\
          Usage:\n\
            qmlproject web [PROJECT_DIR] [--output DIR] [--minify|--no-minify]\n\
            qmlproject native [PROJECT_DIR] [--release]\n\
+           qmlproject native-precompiled [PROJECT_DIR] [--release] [--run]\n\
            qmlproject run [PROJECT_DIR] [--release]\n\
          \n\
          Each project directory contains qml-project.toml, QML files and\n\

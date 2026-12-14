@@ -596,9 +596,15 @@ pub enum JsImportMode {
 /// fall back to the engine's current base directory.  Parsed modules are
 /// cached by canonical path so a dependency is evaluated only once per QML
 /// load.
+pub(crate) struct BundledModuleSet {
+    pub source: String,
+    pub modules: Vec<PathBuf>,
+}
+
 pub(crate) struct QmlModuleLoader {
     root: RefCell<PathBuf>,
     modules: RefCell<HashMap<PathBuf, Module>>,
+    bundle: RefCell<Option<Rc<BundledModuleSet>>>,
 }
 
 impl Default for QmlModuleLoader {
@@ -606,6 +612,7 @@ impl Default for QmlModuleLoader {
         Self {
             root: RefCell::new(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
             modules: RefCell::new(HashMap::new()),
+            bundle: RefCell::new(None),
         }
     }
 }
@@ -617,6 +624,15 @@ impl QmlModuleLoader {
 
     pub fn clear(&self) {
         self.modules.borrow_mut().clear();
+        *self.bundle.borrow_mut() = None;
+    }
+
+    pub fn set_bundle(&self, source: String, modules: Vec<PathBuf>) {
+        *self.bundle.borrow_mut() = Some(Rc::new(BundledModuleSet { source, modules }));
+    }
+
+    pub fn bundle(&self) -> Option<Rc<BundledModuleSet>> {
+        self.bundle.borrow().clone()
     }
 
     pub fn get(&self, path: &Path) -> Option<Module> {
@@ -638,7 +654,9 @@ impl ModuleLoader for QmlModuleLoader {
         let result = (|| {
             let specifier = request.specifier().to_std_string_escaped();
             let requested = resolve_module_path(referrer.path(), &self.root.borrow(), &specifier);
-            let key = std::fs::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+            let key = crate::precompile::normalize_path(
+                &std::fs::canonicalize(&requested).unwrap_or_else(|_| requested.clone()),
+            );
             if let Some(module) = self.modules.borrow().get(&key) {
                 return Ok(module.clone());
             }
@@ -685,7 +703,9 @@ pub(crate) fn eval_esm_module(
     loader: &Rc<QmlModuleLoader>,
     path: &Path,
 ) -> Result<JsObject> {
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = crate::precompile::normalize_path(
+        &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+    );
     if let Some(module) = loader.get(&key) {
         return Ok(module.namespace(context));
     }
@@ -712,6 +732,58 @@ pub(crate) fn eval_esm_module(
             path.display()
         ))),
     }
+}
+
+pub(crate) fn eval_bundled_modules(context: &mut Context, source: &str) -> Result<Vec<JsObject>> {
+    let module = Module::parse(Source::from_bytes(source), None, context).map_err(|error| {
+        Error::JavaScript(format!("could not parse bundled JavaScript: {error}"))
+    })?;
+    let promise = module.load_link_evaluate(context);
+    context.run_jobs().map_err(|error| {
+        Error::JavaScript(format!("could not evaluate bundled JavaScript: {error}"))
+    })?;
+    match promise.state() {
+        PromiseState::Fulfilled(_) => {}
+        PromiseState::Rejected(value) => {
+            let message = value
+                .to_string(context)
+                .map(|message| message.to_std_string_escaped())
+                .unwrap_or_else(|_| "module evaluation failed".to_string());
+            return Err(Error::JavaScript(format!(
+                "bundled JavaScript failed: {message}"
+            )));
+        }
+        PromiseState::Pending => {
+            return Err(Error::JavaScript(
+                "bundled JavaScript evaluation did not finish".into(),
+            ));
+        }
+    }
+    let namespace = module.namespace(context);
+    let exports = namespace
+        .get(js_string!("__qmlrs_bundle_modules"), context)
+        .map_err(|error| Error::JavaScript(format!("bundled JavaScript export: {error}")))?;
+    let Some(array) = exports.as_object() else {
+        return Err(Error::JavaScript(
+            "bundled JavaScript is missing its module registry".into(),
+        ));
+    };
+    let length = array
+        .get(js_string!("length"), context)
+        .map_err(|error| Error::JavaScript(format!("bundled JavaScript registry: {error}")))?
+        .as_number()
+        .unwrap_or(0.0) as usize;
+    let mut modules = Vec::with_capacity(length);
+    for index in 0..length {
+        let value = array
+            .get(index as u32, context)
+            .map_err(|error| Error::JavaScript(format!("bundled JavaScript registry: {error}")))?;
+        let object = value.as_object().ok_or_else(|| {
+            Error::JavaScript("bundled JavaScript module namespace is not an object".into())
+        })?;
+        modules.push(object);
+    }
+    Ok(modules)
 }
 
 /// Evaluate a `.js` file imported by a QML document and return its namespace.

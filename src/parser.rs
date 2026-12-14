@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+#[cfg(feature = "qml-parser")]
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,10 +124,12 @@ pub struct FunctionDeclaration {
     pub line: usize,
 }
 
+#[cfg(feature = "qml-parser")]
 pub fn parse_document(source: &str) -> Result<Document> {
     Parser::new(source).parse_document()
 }
 
+#[cfg(feature = "qml-parser")]
 pub fn parse_object(source: &str) -> Result<ObjectDecl> {
     let mut parser = Parser::new(source);
     parser.skip_trivia()?;
@@ -138,12 +141,14 @@ pub fn parse_object(source: &str) -> Result<ObjectDecl> {
     Ok(object)
 }
 
+#[cfg(feature = "qml-parser")]
 struct Parser<'a> {
     source: &'a str,
     pos: usize,
     line: usize,
 }
 
+#[cfg(feature = "qml-parser")]
 impl<'a> Parser<'a> {
     fn new(source: &'a str) -> Self {
         Self {
@@ -1058,6 +1063,7 @@ impl<'a> Parser<'a> {
     }
 }
 
+#[cfg(feature = "qml-parser")]
 #[derive(Debug, Clone, Copy)]
 enum ScanState {
     Normal,
@@ -1068,6 +1074,7 @@ enum ScanState {
     Regex,
 }
 
+#[cfg(feature = "qml-parser")]
 fn split_parameters(raw: &str) -> Vec<&str> {
     let mut result = Vec::new();
     let mut start = 0usize;
@@ -1106,6 +1113,7 @@ fn split_parameters(raw: &str) -> Vec<&str> {
     result
 }
 
+#[cfg(feature = "qml-parser")]
 fn last_identifier(segment: &str) -> Option<String> {
     let mut result = None;
     let mut current = String::new();
@@ -1135,6 +1143,7 @@ fn last_identifier(segment: &str) -> Option<String> {
     result
 }
 
+#[cfg(feature = "qml-parser")]
 fn is_handler_name(name: &str) -> bool {
     if let Some(rest) = name.strip_prefix("Component.") {
         return rest.starts_with("on");
@@ -1142,6 +1151,7 @@ fn is_handler_name(name: &str) -> bool {
     name.starts_with("on") && name.chars().nth(2).is_some_and(|c| c.is_ascii_uppercase())
 }
 
+#[cfg(feature = "qml-parser")]
 fn slash_starts_regex(prev: Option<char>) -> bool {
     match prev {
         None => true,

@@ -4,8 +4,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use qmlrs::project::{build_web, generate_native_host, load_project};
+use qmlrs::project::{
+    build_web, generate_native_host, generate_native_precompiled_host, load_project,
+};
 use qmlrs::web::{build_web_project, WebBuildOptions, WebBuildReport, WebImportMode};
+use qmlrs::{JsImportMode, QmlEngine, QmlObject, Value};
+
+#[path = "fixtures/components-project/components.rs"]
+mod fixture_components;
+
+#[path = "../examples/todo/backend.rs"]
+mod todo_backend;
 
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -73,6 +82,116 @@ fn write(path: &Path, contents: &str) {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(path, contents).unwrap();
+}
+
+fn write_js_bundle_fixture(project: &Path) {
+    write(
+        &project.join("qml-project.toml"),
+        "[project]\nname = \"js-bundle-fixture\"\nentry = \"Main.qml\"\n",
+    );
+    write(
+        &project.join("Main.qml"),
+        r##"import QtQuick 2.15
+import "helpers.js" as Helpers
+import "counter.js" as Counter
+
+Item {
+    id: root
+    property int direct: Helpers.exportedScale(3)
+    property int twice: Helpers.scaledTwice(3)
+    property int nsValue: Helpers.namespaceValue()
+    property int extra: Helpers.extras()
+    property int namespaceDefault: Helpers.StarNamespace.default + Helpers.StarNamespace.starA
+    property int shorthand: Helpers.objectLiteral().importedValue + Helpers.objectLiteral().factor
+    property int counterInitial: Counter.value
+    function bump() { return Helpers.helperBump(); }
+    function readCounter() { return Counter.value; }
+    function readLive() { return Helpers.liveValue; }
+    function readImported() { return Helpers.readImported(); }
+    function readExportedImported() { return Helpers.exportedImported; }
+}
+"##,
+    );
+    write(
+        &project.join("lib/scale.js"),
+        r#"export default function scale(value) {
+    return value * 4;
+}
+export const factor = 3;
+"#,
+    );
+    write(
+        &project.join("counter.js"),
+        r#"export let value = 0;
+export function bump() {
+    value += 1;
+    return value;
+}
+"#,
+    );
+    write(
+        &project.join("anon.js"),
+        "export default function () { return 7; }\n",
+    );
+    write(&project.join("expr.js"), "export default { answer: 9 };\n");
+    write(
+        &project.join("klass.js"),
+        "export default class { static value() { return 4; } }\n",
+    );
+    write(
+        &project.join("side.js"),
+        "export let initialized = false;\ninitialized = true;\n",
+    );
+    write(
+        &project.join("star.js"),
+        "export const starA = 5;\nexport const starB = 6;\nexport default 99;\n",
+    );
+    write(
+        &project.join("star-reexport.js"),
+        "export * from \"./star.js\";\n",
+    );
+    write(
+        &project.join("helpers.js"),
+        r#"import scale, { factor } from "./lib/scale.js";
+import * as ScaleNS from "./lib/scale.js";
+import { bump as bumpCounter, value as importedValue } from "./counter.js";
+import anon from "./anon.js";
+import expr from "./expr.js";
+import Klass from "./klass.js";
+import "./side.js";
+import { initialized as sideInitialized } from "./side.js";
+import * as StarAll from "./star-reexport.js";
+
+export { default as exportedScale } from "./lib/scale.js";
+export { value as liveValue, bump } from "./counter.js";
+export * as StarNamespace from "./star.js";
+export { importedValue as exportedImported };
+
+export function scaledTwice(value) {
+    return scale(scale(value));
+}
+
+export function helperBump() {
+    return bumpCounter();
+}
+
+export function namespaceValue() {
+    return factor + ScaleNS.default(2);
+}
+
+export function readImported() {
+    return importedValue;
+}
+
+export function extras() {
+    return anon() + expr.answer + Klass.value() + (sideInitialized ? 1 : 0) + StarAll.starA + StarAll.starB;
+}
+
+export function objectLiteral() {
+    return { importedValue, factor };
+}
+"#,
+    );
 }
 
 fn wasm_target_installed() -> bool {
@@ -244,22 +363,28 @@ fn counter_web_bundle_updates_dependent_text_bindings() {
 }
 
 #[test]
-fn js_import_bundle_copies_ecmascript_modules() {
+fn js_import_bundle_combines_ecmascript_modules() {
     let (_output, report) = build_example("jsimport", false);
-    for file in ["modules/js/toolbox.js", "modules/js/curve.js"] {
-        assert!(
-            report.output_dir.join(file).exists(),
-            "jsimport bundle is missing {file}"
-        );
-    }
+    assert!(
+        !report.output_dir.join("modules").exists(),
+        "web bundle should inline JavaScript modules instead of copying them"
+    );
     let project_js = fs::read_to_string(report.output_dir.join("project.js")).unwrap();
     assert!(
         project_js.contains("Toolbox"),
         "generated project lost the JS import alias"
     );
     assert!(
-        project_js.contains("__qmljs_0"),
-        "generated project has no JS module binding"
+        project_js.contains("__qmlrs_js_") && project_js.contains("Object.defineProperty"),
+        "generated project has no bundled JS module namespaces"
+    );
+    assert!(
+        !project_js.contains("import * as __qmljs_"),
+        "generated project still imports separate JS module files"
+    );
+    assert!(
+        project_js.contains("accent") && project_js.contains("palette"),
+        "bundled module sources are missing from project.js"
     );
     let _ = run_harness(&report.output_dir, "smoke");
 }
@@ -460,18 +585,13 @@ fn esm_and_qt_style_imports_are_selectable() {
 
     let (_qt_output, qt) = build(project.path(), "QtMain.qml", WebImportMode::QtStyle, false);
     assert!(
-        qt.output_dir.join("modules/qt.js.qt.mjs").exists(),
-        "Qt-style wrapper was not generated"
-    );
-    let wrapper = fs::read_to_string(qt.output_dir.join("modules/qt.js.qt.mjs")).unwrap();
-    assert!(
-        wrapper.contains("export {"),
-        "Qt-style wrapper has no exports"
+        !qt.output_dir.join("modules").exists(),
+        "Qt-style imports should also be bundled into project.js"
     );
     let project_js = fs::read_to_string(qt.output_dir.join("project.js")).unwrap();
     assert!(
-        project_js.contains("qt.js.qt.mjs"),
-        "generated project does not import the Qt-style wrapper"
+        project_js.contains("function double") && project_js.contains("\"offset\""),
+        "Qt-style module source/getters are missing from the bundled module"
     );
     let Some(output) = run_harness(&qt.output_dir, "qt") else {
         return;
@@ -639,6 +759,470 @@ fn web_models_states_and_behavior_run() {
         return;
     };
     assert!(output.contains("\"total\":3"), "model result was {output}");
+}
+
+fn find_qml_by_id(node: &QmlObject, id: &str) -> Option<QmlObject> {
+    if node.id().as_deref() == Some(id) {
+        return Some(node.clone());
+    }
+    for child in node.children() {
+        if let Some(found) = find_qml_by_id(&child, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[test]
+fn native_precompiled_loads_custom_components_and_rust_backends() {
+    let generated =
+        generate_native_precompiled_host(&manifest_dir().join("tests/fixtures/components-project"))
+            .expect("components precompiled host generates");
+    let blob = fs::read(generated.join("precompiled.qmlrs")).unwrap();
+    let mut engine = QmlEngine::new();
+    fixture_components::install(&mut engine);
+    let root = engine
+        .load_precompiled(&blob)
+        .expect("precompiled custom component project loads");
+    let badge = find_qml_by_id(&root, "badge").expect("custom component instance exists");
+    assert_eq!(engine.get_property(&badge, "count"), Value::Number(2.0));
+
+    let generated = generate_native_precompiled_host(&manifest_dir().join("examples/todo"))
+        .expect("todo precompiled host generates");
+    let blob = fs::read(generated.join("precompiled.qmlrs")).unwrap();
+    let mut engine = QmlEngine::new();
+    todo_backend::install(&mut engine);
+    let root = engine
+        .load_precompiled(&blob)
+        .expect("precompiled todo project loads");
+    let list = find_qml_by_id(&root, "list").expect("todo ListView exists");
+    assert_eq!(engine.get_property(&list, "count"), Value::Number(3.0));
+}
+
+#[test]
+fn web_bundles_esm_modules_into_a_single_javascript_module() {
+    let project = tempfile::tempdir().unwrap();
+    write_js_bundle_fixture(project.path());
+    for minify in [false, true] {
+        let (_output, report) = build(project.path(), "Main.qml", WebImportMode::Esm, minify);
+        assert!(
+            !report.output_dir.join("modules").exists(),
+            "bundled project should not emit a modules directory"
+        );
+        let project_js = fs::read_to_string(report.output_dir.join("project.js")).unwrap();
+        assert!(
+            !project_js.contains("./modules/"),
+            "project.js still contains separate module imports"
+        );
+        let Some(output) = run_harness(&report.output_dir, "jsbundle") else {
+            return;
+        };
+        assert!(
+            output.contains("\"value\":48") && output.contains("\"counter\":1"),
+            "bundled ESM semantics failed: {output}"
+        );
+    }
+}
+
+#[test]
+fn generated_native_precompiled_host_matches_native_feature_selection() {
+    let editor = generate_native_precompiled_host(&manifest_dir().join("apps/editor"))
+        .expect("editor precompiled native host generates");
+    let cargo = fs::read_to_string(editor.join("Cargo.toml")).unwrap();
+    assert!(
+        cargo.contains("native-dialogs"),
+        "precompiled editor host must enable the XDG file dialog support"
+    );
+    assert!(
+        cargo.contains("qml-parser") && cargo.contains("file-dialog") && cargo.contains("images"),
+        "precompiled editor host needs live-preview parsing, embedded dialogs and image loading"
+    );
+    assert!(
+        cargo.contains("[profile.dev]") && cargo.contains("opt-level = 2"),
+        "precompiled native hosts must use the optimized development profile"
+    );
+    let main = fs::read_to_string(editor.join("src/main.rs")).unwrap();
+    assert!(main.contains("include_bytes!(\"../precompiled.qmlrs\")"));
+    assert!(main.contains("engine.load_precompiled(PRECOMPILED)?;"));
+    assert!(
+        !main.contains("load_file"),
+        "precompiled host still loads QML files"
+    );
+    assert!(!main.contains("add_import_path"));
+    assert!(
+        fs::metadata(editor.join("precompiled.qmlrs"))
+            .unwrap()
+            .len()
+            > 0
+    );
+
+    let counter = generate_native_precompiled_host(&manifest_dir().join("examples/counter"))
+        .expect("counter precompiled native host generates");
+    let cargo = fs::read_to_string(counter.join("Cargo.toml")).unwrap();
+    assert!(
+        !cargo.contains("native-dialogs"),
+        "projects without FileDialog should not link the portal client"
+    );
+    for feature in ["qml-parser", "file-dialog", "native-dialogs", "images"] {
+        assert!(
+            !cargo.contains(feature),
+            "plain precompiled counter host should not enable {feature}:\n{cargo}"
+        );
+    }
+    assert!(
+        fs::metadata(counter.join("precompiled.qmlrs"))
+            .unwrap()
+            .len()
+            > 0
+    );
+
+    let gallery = generate_native_precompiled_host(&manifest_dir().join("examples/gallery"))
+        .expect("gallery precompiled native host generates");
+    let cargo = fs::read_to_string(gallery.join("Cargo.toml")).unwrap();
+    assert!(
+        cargo.contains("images"),
+        "projects using Image must retain image decoding"
+    );
+    assert!(
+        !cargo.contains("qml-parser") && !cargo.contains("file-dialog"),
+        "gallery does not need runtime QML parsing or embedded dialogs"
+    );
+
+    let todo = generate_native_precompiled_host(&manifest_dir().join("examples/todo"))
+        .expect("todo precompiled native host generates");
+    let cargo = fs::read_to_string(todo.join("Cargo.toml")).unwrap();
+    assert!(
+        cargo.contains("qml-parser")
+            && cargo.contains("file-dialog")
+            && cargo.contains("images")
+            && !cargo.contains("native-dialogs"),
+        "projects with a Rust backend keep source parsing and dialogs but not the portal client"
+    );
+}
+
+#[test]
+fn generated_native_precompiled_host_wires_components_backend_and_imports() {
+    let generated =
+        generate_native_precompiled_host(&manifest_dir().join("tests/fixtures/components-project"))
+            .expect("components precompiled host generates");
+    let main = fs::read_to_string(generated.join("src/main.rs")).unwrap();
+    assert!(main.contains("mod components;"));
+    assert!(main.contains("components::install(&mut engine);"));
+    assert!(main.contains("engine.load_precompiled(PRECOMPILED)?;"));
+    let cargo = fs::read_to_string(generated.join("Cargo.toml")).unwrap();
+    assert!(
+        cargo.contains("images") && !cargo.contains("qml-parser") && !cargo.contains("file-dialog"),
+        "custom Rust components keep images but do not force the QML parser or dialogs"
+    );
+
+    let generated = generate_native_precompiled_host(&manifest_dir().join("examples/todo"))
+        .expect("todo precompiled host generates");
+    let main = fs::read_to_string(generated.join("src/main.rs")).unwrap();
+    assert!(main.contains("mod backend;"));
+    assert!(main.contains("backend::install(&mut engine);"));
+    let blob = fs::read(generated.join("precompiled.qmlrs")).unwrap();
+    assert!(
+        String::from_utf8_lossy(&blob).contains("Main.qml"),
+        "precompiled data does not reference the entry component"
+    );
+
+    let generated = generate_native_precompiled_host(&manifest_dir().join("examples/animations"))
+        .expect("animations precompiled host generates");
+    let main = fs::read_to_string(generated.join("src/main.rs")).unwrap();
+    assert!(main.contains("engine.set_js_import_mode(JsImportMode::Esm);"));
+    assert!(
+        !main.contains("add_import_path"),
+        "precompiled host should resolve components from embedded metadata"
+    );
+    let blob = fs::read(generated.join("precompiled.qmlrs")).unwrap();
+    assert!(
+        String::from_utf8_lossy(&blob).contains("FpsCounter.qml"),
+        "import-path component was not precompiled"
+    );
+
+    let generated = generate_native_precompiled_host(&manifest_dir().join("examples/jsimport"))
+        .expect("jsimport precompiled host generates");
+    let blob = fs::read(generated.join("precompiled.qmlrs")).unwrap();
+    let blob = String::from_utf8_lossy(&blob);
+    assert!(blob.contains("toolbox.js") && blob.contains("curve.js"));
+}
+
+#[test]
+fn native_precompiled_runtime_runs_without_source_files() {
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("qml-project.toml"),
+        "[project]\nname = \"precompiled-runtime\"\nentry = \"Main.qml\"\n",
+    );
+    write(
+        &project.path().join("Main.qml"),
+        r##"import QtQuick 2.15
+import "js/toolbox.js" as Toolbox
+
+Rectangle {
+    id: root
+    width: 200
+    height: 100
+
+    property string computed: Toolbox.describe(2) + " / " + card.labelText
+
+    function setCard(value) {
+        card.labelText = value;
+    }
+
+    Reachable {
+        id: card
+        x: 10
+        y: 12
+        width: 90
+        height: 30
+    }
+}
+"##,
+    );
+    write(
+        &project.path().join("Reachable.qml"),
+        r##"import QtQuick 2.15
+
+Rectangle {
+    id: self
+    property string labelText: "liveMarker"
+    color: "#336699"
+}
+"##,
+    );
+    write(
+        &project.path().join("Dead.qml"),
+        "this is intentionally invalid dead QML deadMarker {\n",
+    );
+    write(
+        &project.path().join("js/toolbox.js"),
+        r#"import { suffix } from "./curve.js";
+export function describe(count) {
+    return count + suffix;
+}
+"#,
+    );
+    write(
+        &project.path().join("js/curve.js"),
+        "export const suffix = \" interactions\";\n",
+    );
+
+    let generated = generate_native_precompiled_host(project.path())
+        .expect("precompiled host generates with dead component present");
+    let blob = fs::read(generated.join("precompiled.qmlrs")).unwrap();
+    let text = String::from_utf8_lossy(&blob);
+    assert!(
+        text.contains("liveMarker"),
+        "reachable component missing from blob"
+    );
+    assert!(
+        text.contains("interactions"),
+        "imported JS module missing from blob"
+    );
+    assert!(
+        !text.contains("import { suffix } from"),
+        "precompiled JS modules are still stored as separate source files"
+    );
+    assert!(
+        text.contains("toolbox.js") && text.contains("curve.js"),
+        "precompiled JS module metadata is missing"
+    );
+    assert!(
+        !text.contains("deadMarker"),
+        "unreachable QML component was included in the precompiled data"
+    );
+
+    // The compiled runtime must not touch the original QML or JS files.
+    fs::remove_file(project.path().join("Main.qml")).unwrap();
+    fs::remove_file(project.path().join("Reachable.qml")).unwrap();
+    fs::remove_file(project.path().join("Dead.qml")).unwrap();
+    fs::remove_dir_all(project.path().join("js")).unwrap();
+
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_precompiled(&blob)
+        .expect("precompiled project loads without source files");
+    assert_eq!(
+        engine.get_property(&root, "computed"),
+        Value::String("2 interactions / liveMarker".into())
+    );
+    engine
+        .invoke(&root, "setCard", &[Value::String("updated".into())])
+        .unwrap();
+    assert_eq!(
+        engine.get_property(&root, "computed"),
+        Value::String("2 interactions / updated".into())
+    );
+    let card = find_qml_by_id(&root, "card").expect("precompiled component exists");
+    assert_eq!(card.type_name(), "Rectangle");
+    assert_eq!(
+        engine.get_property(&card, "labelText"),
+        Value::String("updated".into())
+    );
+}
+
+#[test]
+fn native_precompiled_bundles_esm_modules_into_a_single_module() {
+    let project = tempfile::tempdir().unwrap();
+    write_js_bundle_fixture(project.path());
+    let generated = generate_native_precompiled_host(project.path())
+        .expect("precompiled host with bundled JS modules generates");
+    let blob = fs::read(generated.join("precompiled.qmlrs")).unwrap();
+    let text = String::from_utf8_lossy(&blob);
+    assert!(
+        text.contains("helpers.js") && text.contains("counter.js") && text.contains("lib/scale.js"),
+        "precompiled JS module metadata is missing"
+    );
+    assert!(
+        !text.contains("from \"./lib/scale.js\"") && !text.contains("from \"./counter.js\""),
+        "precompiled JavaScript modules were not combined into a single module"
+    );
+
+    fs::remove_file(project.path().join("Main.qml")).unwrap();
+    for name in [
+        "helpers.js",
+        "counter.js",
+        "anon.js",
+        "expr.js",
+        "klass.js",
+        "side.js",
+        "star.js",
+        "star-reexport.js",
+    ] {
+        fs::remove_file(project.path().join(name)).unwrap();
+    }
+    fs::remove_dir_all(project.path().join("lib")).unwrap();
+
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_precompiled(&blob)
+        .expect("precompiled bundled project loads without source files");
+    assert_eq!(engine.get_property(&root, "direct"), Value::Number(12.0));
+    assert_eq!(engine.get_property(&root, "twice"), Value::Number(48.0));
+    assert_eq!(engine.get_property(&root, "nsValue"), Value::Number(11.0));
+    assert_eq!(engine.get_property(&root, "extra"), Value::Number(32.0));
+    assert_eq!(
+        engine.get_property(&root, "namespaceDefault"),
+        Value::Number(104.0)
+    );
+    assert_eq!(engine.get_property(&root, "shorthand"), Value::Number(3.0));
+    assert_eq!(
+        engine.get_property(&root, "counterInitial"),
+        Value::Number(0.0)
+    );
+    assert_eq!(
+        engine.invoke(&root, "readCounter", &[]).unwrap(),
+        Value::Number(0.0)
+    );
+    assert_eq!(
+        engine.invoke(&root, "readLive", &[]).unwrap(),
+        Value::Number(0.0)
+    );
+    assert_eq!(
+        engine.invoke(&root, "readImported", &[]).unwrap(),
+        Value::Number(0.0)
+    );
+    assert_eq!(
+        engine.invoke(&root, "readExportedImported", &[]).unwrap(),
+        Value::Number(0.0)
+    );
+    assert_eq!(
+        engine.invoke(&root, "bump", &[]).unwrap(),
+        Value::Number(1.0)
+    );
+    assert_eq!(
+        engine.invoke(&root, "readCounter", &[]).unwrap(),
+        Value::Number(1.0)
+    );
+    assert_eq!(
+        engine.invoke(&root, "readLive", &[]).unwrap(),
+        Value::Number(1.0)
+    );
+    assert_eq!(
+        engine.invoke(&root, "readImported", &[]).unwrap(),
+        Value::Number(1.0),
+        "import bindings should stay live in the combined precompiled module"
+    );
+    assert_eq!(
+        engine.invoke(&root, "readExportedImported", &[]).unwrap(),
+        Value::Number(1.0),
+        "exported import bindings should stay live in the combined precompiled module"
+    );
+}
+
+#[test]
+fn native_precompiled_embeds_filedialog_and_qt_style_scripts() {
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("qml-project.toml"),
+        "[project]\nname = \"precompiled-dialog\"\nentry = \"Main.qml\"\n\n[web]\njs-imports = \"qt\"\n",
+    );
+    write(
+        &project.path().join("Main.qml"),
+        r##"import QtQuick 2.15
+import "helpers.js" as Helpers
+
+Rectangle {
+    id: root
+    width: 120
+    height: 80
+    property string value: Helpers.greet()
+    property int start: Helpers.counter
+    function bumpHelper() { return Helpers.bump(); }
+    function readHelper() { return Helpers.current(); }
+    FileDialog {
+        id: dialog
+        title: "Precompiled Dialog"
+    }
+}
+"##,
+    );
+    write(
+        &project.path().join("helpers.js"),
+        "var counter = 0;\nfunction greet() { return \"qt-style\"; }\nfunction bump() { counter += 1; return counter; }\nfunction current() { return counter; }\n",
+    );
+
+    let generated = generate_native_precompiled_host(project.path())
+        .expect("precompiled host with FileDialog generates");
+    let main = fs::read_to_string(generated.join("src/main.rs")).unwrap();
+    assert!(main.contains("JsImportMode::QtStyle"));
+    let blob = fs::read(generated.join("precompiled.qmlrs")).unwrap();
+    let text = String::from_utf8_lossy(&blob);
+    assert!(text.contains("FileDialog.qml"));
+    assert!(text.contains("helpers.js"));
+
+    fs::remove_file(project.path().join("Main.qml")).unwrap();
+    fs::remove_file(project.path().join("helpers.js")).unwrap();
+
+    let mut engine = QmlEngine::new();
+    engine.set_js_import_mode(JsImportMode::QtStyle);
+    let root = engine
+        .load_precompiled(&blob)
+        .expect("precompiled project with FileDialog loads");
+    assert_eq!(
+        engine.get_property(&root, "value"),
+        Value::String("qt-style".into())
+    );
+    assert_eq!(engine.get_property(&root, "start"), Value::Number(0.0));
+    assert_eq!(
+        engine.invoke(&root, "bumpHelper", &[]).unwrap(),
+        Value::Number(1.0)
+    );
+    assert_eq!(
+        engine.invoke(&root, "bumpHelper", &[]).unwrap(),
+        Value::Number(2.0)
+    );
+    assert_eq!(
+        engine.invoke(&root, "readHelper", &[]).unwrap(),
+        Value::Number(2.0),
+        "Qt-style bundled variables should expose live bindings"
+    );
+    let dialog = find_qml_by_id(&root, "dialog").expect("embedded FileDialog exists");
+    assert_eq!(
+        engine.get_property(&dialog, "title"),
+        Value::String("Precompiled Dialog".into())
+    );
 }
 
 #[test]

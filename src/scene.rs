@@ -1271,41 +1271,49 @@ fn load_image_shared(
     source: &str,
     base_dir: &Path,
 ) -> Option<Rc<ImageData>> {
-    if source.is_empty() || source.contains(":/") {
-        return None;
+    #[cfg(not(feature = "images"))]
+    {
+        let _ = (image_cache, source, base_dir);
+        None
     }
-    let source = source.strip_prefix("file://").unwrap_or(source);
-    let path = Path::new(source);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base_dir.join(path)
-    };
-    let metadata = std::fs::metadata(&path).ok();
-    let key = (
-        path.clone(),
-        metadata
-            .as_ref()
-            .map(|metadata| metadata.len())
-            .unwrap_or(0),
-        metadata.and_then(|metadata| metadata.modified().ok()),
-    );
-    if let Some(cached) = image_cache.get(&key) {
-        return cached.clone();
+    #[cfg(feature = "images")]
+    {
+        if source.is_empty() || source.contains(":/") {
+            return None;
+        }
+        let source = source.strip_prefix("file://").unwrap_or(source);
+        let path = Path::new(source);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base_dir.join(path)
+        };
+        let metadata = std::fs::metadata(&path).ok();
+        let key = (
+            path.clone(),
+            metadata
+                .as_ref()
+                .map(|metadata| metadata.len())
+                .unwrap_or(0),
+            metadata.and_then(|metadata| metadata.modified().ok()),
+        );
+        if let Some(cached) = image_cache.get(&key) {
+            return cached.clone();
+        }
+        let loaded = image::open(&path).ok().map(|image| {
+            let image = image.to_rgba8();
+            Rc::new(ImageData {
+                width: image.width(),
+                height: image.height(),
+                pixels: image.into_raw(),
+            })
+        });
+        if image_cache.len() >= 8 {
+            image_cache.clear();
+        }
+        image_cache.insert(key, loaded.clone());
+        loaded
     }
-    let loaded = image::open(&path).ok().map(|image| {
-        let image = image.to_rgba8();
-        Rc::new(ImageData {
-            width: image.width(),
-            height: image.height(),
-            pixels: image.into_raw(),
-        })
-    });
-    if image_cache.len() >= 8 {
-        image_cache.clear();
-    }
-    image_cache.insert(key, loaded.clone());
-    loaded
 }
 
 struct Painter<'a> {
