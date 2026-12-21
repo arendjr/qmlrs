@@ -50,6 +50,7 @@ pub(crate) fn is_builtin(type_name: &str) -> bool {
             | "PropertyChanges"
             | "Transition"
             | "Behavior"
+            | "WebView"
     )
 }
 
@@ -83,6 +84,46 @@ pub(crate) fn accepts_module(module: &str) -> bool {
         || module == "QtQuick.Window"
         || module == "QtQuick.Layouts"
         || module == "QtQuick.Controls"
+        || module.starts_with("QtWebView")
+        || module.starts_with("QtWebEngine")
+}
+
+/// Parameter names of signals exposed by built-in QML types.
+pub(crate) fn builtin_signal_parameters(
+    type_name: &str,
+    signal: &str,
+) -> Option<&'static [&'static str]> {
+    if type_name != "WebView" {
+        return None;
+    }
+    match signal {
+        "loadingChanged" => Some(&["loadRequest"]),
+        "titleChanged" => Some(&["title"]),
+        "urlChanged" => Some(&["url"]),
+        "loadProgressChanged" => Some(&["loadProgress"]),
+        "httpUserAgentChanged" => Some(&["userAgent"]),
+        "cookieAdded" | "cookieRemoved" => Some(&["domain", "name"]),
+        _ => None,
+    }
+}
+
+/// Signals declared by built-in QML types, for the JavaScript object bridge.
+pub(crate) fn builtin_signals(
+    type_name: &str,
+) -> &'static [(&'static str, &'static [&'static str])] {
+    if type_name == "WebView" {
+        &[
+            ("loadingChanged", &["loadRequest"]),
+            ("titleChanged", &["title"]),
+            ("urlChanged", &["url"]),
+            ("loadProgressChanged", &["loadProgress"]),
+            ("httpUserAgentChanged", &["userAgent"]),
+            ("cookieAdded", &["domain", "name"]),
+            ("cookieRemoved", &["domain", "name"]),
+        ]
+    } else {
+        &[]
+    }
 }
 
 pub(crate) fn default_properties(type_name: &str) -> PropertyMap {
@@ -203,6 +244,27 @@ pub(crate) fn default_properties(type_name: &str) -> PropertyMap {
             props.insert("fragmentShader".into(), string(""));
             props.insert("color".into(), color(Color::WHITE));
             props.insert("live".into(), boolean(true));
+        }
+        "WebView" => {
+            add_item_defaults(&mut props);
+            props.insert("url".into(), string(""));
+            props.insert("loading".into(), boolean(false));
+            props.insert("loadProgress".into(), number(0.0));
+            props.insert("title".into(), string(""));
+            props.insert("canGoBack".into(), boolean(false));
+            props.insert("canGoForward".into(), boolean(false));
+            props.insert("httpUserAgent".into(), string(""));
+            props.insert("backgroundColor".into(), color(Color::WHITE));
+            props.insert("zoomFactor".into(), number(1.0));
+            props.insert("activeFocus".into(), boolean(false));
+            props.insert("activeFocusOnPress".into(), boolean(true));
+            props.insert("settings.allowFileAccess".into(), boolean(true));
+            props.insert("settings.javaScriptEnabled".into(), boolean(true));
+            props.insert(
+                "settings.localContentCanAccessFileUrls".into(),
+                boolean(true),
+            );
+            props.insert("settings.localStorageEnabled".into(), boolean(true));
         }
         _ => {
             add_item_defaults(&mut props);

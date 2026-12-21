@@ -1249,6 +1249,80 @@ fn generated_native_host_enables_native_dialogs_only_when_needed() {
 }
 
 #[test]
+fn webview_builds_for_web_and_enables_native_servo_only_when_used() {
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("qml-project.toml"),
+        "[project]\nname = \"webview-fixture\"\nentry = \"Main.qml\"\n",
+    );
+    write(
+        &project.path().join("Main.qml"),
+        r##"import QtQuick 2.15
+import QtWebView 1.15
+Item {
+    id: root
+    width: 400
+    height: 300
+    property int lastStatus: -1
+    property string lastUrl: ""
+    property string lastTitle: ""
+    property var jsResult: 0
+    property bool initialized: false
+    Component.onCompleted: root.initialized = true
+    function runJs() {
+        web.runJavaScript("21 * 2", function(result) { root.jsResult = result; });
+    }
+
+    WebView {
+        id: web
+        x: 10
+        y: 20
+        width: 320
+        height: 200
+        url: "https://example.test/page"
+        onLoadingChanged: {
+            root.lastStatus = loadRequest.status;
+            root.lastUrl = loadRequest.url;
+        }
+        onTitleChanged: root.lastTitle = title
+    }
+}
+"##,
+    );
+    let (_output, report) = build(project.path(), "Main.qml", WebImportMode::Esm, false);
+    let Some(output) = run_harness(&report.output_dir, "webview") else {
+        return;
+    };
+    assert!(
+        output.contains("\"title\":\"Example Title\""),
+        "web WebView harness result was {output}"
+    );
+
+    let generated = generate_native_host(project.path()).expect("WebView native host generates");
+    let cargo = fs::read_to_string(generated.join("Cargo.toml")).unwrap();
+    assert!(
+        cargo.contains("\"webview\""),
+        "native host for a WebView project must enable the webview feature"
+    );
+
+    let generated = generate_native_precompiled_host(project.path())
+        .expect("WebView precompiled native host generates");
+    let cargo = fs::read_to_string(generated.join("Cargo.toml")).unwrap();
+    assert!(
+        cargo.contains("\"webview\""),
+        "precompiled native host for a WebView project must enable the webview feature"
+    );
+
+    let counter = generate_native_host(&manifest_dir().join("examples/counter"))
+        .expect("counter native host generates");
+    let cargo = fs::read_to_string(counter.join("Cargo.toml")).unwrap();
+    assert!(
+        !cargo.contains("\"webview\""),
+        "projects without WebView must not link Servo"
+    );
+}
+
+#[test]
 fn generated_native_host_installs_application_components() {
     let generated = generate_native_host(&manifest_dir().join("tests/fixtures/components-project"))
         .expect("components native host generates");

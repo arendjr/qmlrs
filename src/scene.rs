@@ -312,6 +312,7 @@ pub enum InputKind {
     TextInput,
     ListView,
     Flickable,
+    WebView,
 }
 
 #[derive(Debug, Clone)]
@@ -564,6 +565,7 @@ pub(crate) fn build(
     root: Option<&QmlObject>,
     text_measurer: &mut TextMeasurer,
     image_cache: &mut ImageCache,
+    webview_images: &HashMap<u64, Rc<ImageData>>,
     width: f32,
     height: f32,
 ) -> Scene {
@@ -604,6 +606,7 @@ pub(crate) fn build(
         map: layout.map,
         text: layout.text,
         image_cache: layout.image_cache,
+        webview_images,
         content_sizes,
     };
     let clip = if bool_prop(root, "clip") {
@@ -1321,6 +1324,7 @@ struct Painter<'a> {
     map: FastMap<u64, Rect>,
     text: &'a mut TextMeasurer,
     image_cache: &'a mut ImageCache,
+    webview_images: &'a HashMap<u64, Rc<ImageData>>,
     content_sizes: FastMap<u64, (f32, f32)>,
 }
 
@@ -1728,6 +1732,48 @@ impl<'a> Painter<'a> {
                         transform,
                     });
                 }
+            }
+            "WebView" => {
+                let background = data
+                    .property("backgroundColor")
+                    .and_then(color_value)
+                    .unwrap_or(Color::WHITE);
+                if background.a > 0.0 {
+                    self.scene.items.push(SceneItem::Rect {
+                        node_id,
+                        bounds: rect,
+                        color: background,
+                        gradient: None,
+                        radius: 0.0,
+                        border_width: 0.0,
+                        clip: inherited_clip,
+                        opacity,
+                        transform,
+                    });
+                }
+                if let Some(image) = self.webview_images.get(&node_id) {
+                    self.scene.items.push(SceneItem::Image {
+                        node_id,
+                        bounds: rect,
+                        image: image.clone(),
+                        fill_mode: 0,
+                        clip: inherited_clip,
+                        opacity,
+                        transform,
+                    });
+                }
+                self.scene.input_areas.push(InputArea {
+                    node_id,
+                    bounds: rect,
+                    clip: Some(match inherited_clip {
+                        Some(clip) => clip.intersect(transformed_rect),
+                        None => transformed_rect,
+                    }),
+                    kind: InputKind::WebView,
+                    transform,
+                    content_width: 0.0,
+                    content_height: 0.0,
+                });
             }
             "MouseArea" => {
                 self.scene.input_areas.push(InputArea {

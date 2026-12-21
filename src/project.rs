@@ -185,6 +185,11 @@ pub fn generate_native_host(project_dir: &Path) -> Result<PathBuf> {
     {
         features.push("images");
     }
+    if uses_type(&project_dir, &manifest, "WebView") {
+        // WebView pulls in the Servo web engine; only link it for projects
+        // that actually declare a WebView.
+        features.push("webview");
+    }
     let features = features
         .into_iter()
         .map(|feature| format!("\"{feature}\""))
@@ -310,6 +315,9 @@ fn generate_native_precompiled_host_with_report(
     }
     if has_runtime_extensions || compiled.used_types.contains("Image") {
         features.push("images");
+    }
+    if compiled.used_types.contains("WebView") {
+        features.push("webview");
     }
     let features = features
         .into_iter()

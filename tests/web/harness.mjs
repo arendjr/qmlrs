@@ -46,6 +46,20 @@ class Element {
     this.type = "";
     this.naturalWidth = 0;
     this.naturalHeight = 0;
+    this.contentWindow = null;
+    this.contentDocument = null;
+  }
+  get src() {
+    return this.attributes.get("src") ?? "";
+  }
+  set src(value) {
+    this.attributes.set("src", String(value));
+  }
+  get srcdoc() {
+    return this.attributes.get("srcdoc") ?? "";
+  }
+  set srcdoc(value) {
+    this.attributes.set("srcdoc", String(value));
   }
   appendChild(child) {
     child.parentNode = this;
@@ -93,10 +107,12 @@ class Element {
   }
   setAttribute(name, value) {
     this.attributes.set(name, String(value));
-    if (name === "src") this.src = value;
   }
   getAttribute(name) {
     return this.attributes.get(name) ?? null;
+  }
+  removeAttribute(name) {
+    this.attributes.delete(name);
   }
   setPointerCapture() {}
   getBoundingClientRect() {
@@ -816,6 +832,107 @@ if (mode === "models") {
   Qml.flush();
   assert(box.width === 150, `state restore width was ${box.width}`);
   console.log(JSON.stringify({ total: root.total, behavior: 150, state: 200 }));
+  process.exit(0);
+}
+
+if (mode === "webview") {
+  Qml.flush();
+  if (runtimeErrors.length) {
+    throw new Error(`runtime errors:\n${runtimeErrors.join("\n")}`);
+  }
+  const root = Qml.findById("root");
+  const webProxy = Qml.findById("web");
+  const web = webProxy.__qmlNode;
+  assert(root, "root id was not registered");
+  assert(web, "web id was not registered");
+  assert(root.initialized === true, "Component.onCompleted did not run");
+  const iframe = web.element;
+  assert(iframe && iframe.tagName === "IFRAME", "WebView did not create an iframe");
+  assert(iframe.dataset.qmlrsType === "WebView", "iframe type marker is missing");
+  assert(
+    iframe.style.width === "320px" && iframe.style.height === "200px",
+    `unexpected WebView geometry ${iframe.style.width}x${iframe.style.height}`,
+  );
+  assert(
+    iframe.getAttribute("src") === "https://example.test/page",
+    `unexpected iframe src ${iframe.getAttribute("src")}`,
+  );
+  assert(root.lastStatus === 0, `initial load status was ${root.lastStatus}`);
+  assert(root.lastUrl === "https://example.test/page", `initial load url was ${root.lastUrl}`);
+  assert(web.props.loading === true, "WebView did not report loading");
+
+  let stopped = false;
+  iframe.contentDocument = { title: "Example Title" };
+  iframe.contentWindow = {
+    location: { href: "https://example.test/page", reload() {} },
+    history: {},
+    eval: (source) => (String(source).includes("21") ? 42 : source),
+    stop: () => {
+      stopped = true;
+    },
+  };
+  iframe.dispatch("load");
+  Qml.flush();
+  assert(web.props.loading === false, "WebView remained loading after load");
+  assert(web.props.loadProgress === 100, `WebView progress was ${web.props.loadProgress}`);
+  assert(web.props.title === "Example Title", `WebView title was ${web.props.title}`);
+  assert(root.lastStatus === 2, `success load status was ${root.lastStatus}`);
+  assert(root.lastTitle === "Example Title", `titleChanged arg was ${root.lastTitle}`);
+
+  root.runJs();
+  Qml.flush();
+  assert(root.jsResult === 42, `runJavaScript callback result was ${root.jsResult}`);
+
+  webProxy.loadHtml("<h1>Hello</h1>", "https://example.test/base/");
+  Qml.flush();
+  assert(
+    iframe.srcdoc.includes("<h1>Hello</h1>") &&
+      iframe.srcdoc.includes('<base href="https://example.test/base/">'),
+    `loadHtml content was ${iframe.srcdoc}`,
+  );
+  assert(root.lastStatus === 0, `loadHtml start status was ${root.lastStatus}`);
+  iframe.dispatch("load");
+  Qml.flush();
+  assert(web.props.loading === false && root.lastStatus === 2, "loadHtml did not complete");
+  assert(root.lastUrl === "https://example.test/base/", `loadHtml success URL was ${root.lastUrl}`);
+
+  webProxy.stop();
+  Qml.flush();
+  assert(stopped, "WebView.stop did not call iframe window.stop");
+  assert(root.lastStatus === 1, `stop load status was ${root.lastStatus}`);
+
+  web.set("url", "https://example.test/next");
+  Qml.flush();
+  assert(web.props.canGoBack === true, "URL change did not record history");
+  assert(
+    iframe.getAttribute("src") === "https://example.test/next",
+    `navigated iframe src ${iframe.getAttribute("src")}`,
+  );
+  assert(
+    iframe.getAttribute("srcdoc") === null,
+    `navigation left srcdoc in place: ${iframe.srcdoc}`,
+  );
+  iframe.contentWindow.location.href = "https://example.test/next";
+  iframe.dispatch("load");
+  Qml.flush();
+  webProxy.goBack();
+  Qml.flush();
+  assert(
+    iframe.getAttribute("src") === "https://example.test/page",
+    `goBack restored ${iframe.getAttribute("src")}`,
+  );
+  assert(web.props.url === "https://example.test/page", `goBack url was ${web.props.url}`);
+  assert(web.props.canGoForward === true, "goBack did not enable canGoForward");
+  webProxy.goForward();
+  Qml.flush();
+  assert(
+    iframe.getAttribute("src") === "https://example.test/next",
+    `goForward restored ${iframe.getAttribute("src")}`,
+  );
+  if (runtimeErrors.length) {
+    throw new Error(`runtime errors:\n${runtimeErrors.join("\n")}`);
+  }
+  console.log(JSON.stringify({ title: web.props.title, src: iframe.getAttribute("src") }));
   process.exit(0);
 }
 

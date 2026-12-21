@@ -123,6 +123,16 @@ const QmlRs = (() => {
   globalThis.ListView = { Vertical: 0, Horizontal: 1 };
   globalThis.MouseArea = { LeftButton: 1, RightButton: 2, MiddleButton: 4 };
   globalThis.FileDialog = { OpenFile: 0, OpenFiles: 1, SaveFile: 2 };
+  const WEBVIEW_STARTED = 0;
+  const WEBVIEW_STOPPED = 1;
+  const WEBVIEW_SUCCEEDED = 2;
+  const WEBVIEW_FAILED = 3;
+  globalThis.WebView = {
+    LoadStartedStatus: WEBVIEW_STARTED,
+    LoadStoppedStatus: WEBVIEW_STOPPED,
+    LoadSucceededStatus: WEBVIEW_SUCCEEDED,
+    LoadFailedStatus: WEBVIEW_FAILED,
+  };
   // Browser builds have no writable file system.  The embedded FileDialog
   // still uses the same QML code; it simply starts in an empty virtual root.
   globalThis.__qmlFileSystem = {
@@ -202,6 +212,7 @@ const QmlRs = (() => {
     "Window",
     "ApplicationWindow",
     "ShaderEffect",
+    "WebView",
   ]);
   const POSITIONERS = new Set(["Row", "Column", "Grid"]);
   const ANIMATIONS = new Set([
@@ -602,6 +613,18 @@ const QmlRs = (() => {
       if (this.type === "Timer" && ["start", "stop", "restart"].includes(name)) {
         return () => this.timerMethod(name);
       }
+      if (this.type === "WebView") {
+        if (name === "loadHtml") {
+          return (html, baseUrl) => loadWebViewHtml(this, text(html), text(baseUrl || ""));
+        }
+        if (name === "reload") return () => reloadWebView(this);
+        if (name === "stop") return () => stopWebView(this);
+        if (name === "goBack") return () => webViewGo(this, -1);
+        if (name === "goForward") return () => webViewGo(this, 1);
+        if (name === "runJavaScript") {
+          return (script, callback) => runWebViewJavaScript(this, script, callback);
+        }
+      }
       if (this.type === "ListModel") {
         if (name === "get") return (index) => this.rows && this.rows[index];
         if (name === "setProperty") {
@@ -927,6 +950,17 @@ const QmlRs = (() => {
       if (!doc) return null;
       if (this.type === "Image") {
         this.element = doc.createElement("img");
+      } else if (this.type === "WebView") {
+        this.element = doc.createElement("iframe");
+        this.element.setAttribute("frameborder", "0");
+        this.element.style.border = "0";
+        this._webviewHistory = text(this.props.url) ? [text(this.props.url)] : [];
+        this._webviewHistoryIndex = this._webviewHistory.length ? 0 : -1;
+        this._webviewBound = false;
+        this._webviewHtmlActive = false;
+        this._webviewSrc = undefined;
+        this._webviewLastHtml = "";
+        this._webviewLastBase = "";
       } else if (this.type === "TextInput") {
         this.element = doc.createElement("input");
         this.element.type = "text";
@@ -1249,6 +1283,11 @@ const QmlRs = (() => {
   function initNode(node) {
     if (node.initialized) return;
     node.initialized = true;
+    initNodeBody(node);
+    if (node.type !== "Component") node.emit("completed");
+  }
+
+  function initNodeBody(node) {
     if (node.type === "ListModel") {
       initListModel(node);
       return;
@@ -1865,6 +1904,7 @@ const QmlRs = (() => {
     else if (node.type === "Text") renderText(node, style);
     else if (node.type === "Image") renderImage(node, element, style);
     else if (node.type === "MouseArea") renderMouseArea(node, element, style);
+    else if (node.type === "WebView") renderWebView(node, element, style);
     else if (node.type === "TextInput" || node.type === "TextEdit") {
       renderTextInput(node, element, style);
     } else if (node.type === "ListView" || node.type === "TreeView" || node.type === "Flickable")
@@ -1954,6 +1994,217 @@ const QmlRs = (() => {
         node.naturalHeight = element.naturalHeight || 0;
         requestRender();
       };
+    }
+  }
+
+  function webViewLoadRequest(node, status, errorString, urlOverride) {
+    return {
+      url: urlOverride !== undefined ? urlOverride : text(node.props.url),
+      status,
+      errorString: errorString || "",
+    };
+  }
+
+  function webViewStartLoad(node, url, pushHistory) {
+    if (pushHistory) {
+      let history = node._webviewHistory;
+      if (!history) history = node._webviewHistory = [];
+      const index = typeof node._webviewHistoryIndex === "number" ? node._webviewHistoryIndex : -1;
+      history.splice(index + 1);
+      if (!history.length || history[history.length - 1] !== url) history.push(url);
+      node._webviewHistoryIndex = history.length - 1;
+    }
+    node.store("loading", true, { silent: true });
+    node.store("loadProgress", 0);
+    node.store("canGoBack", Boolean(node._webviewHistoryIndex > 0));
+    node.store(
+      "canGoForward",
+      Boolean(node._webviewHistoryIndex < (node._webviewHistory || []).length - 1),
+    );
+    node.emit("loadingChanged", webViewLoadRequest(node, WEBVIEW_STARTED, "", url));
+    requestRender();
+  }
+
+  function webViewLoaded(node, element) {
+    let title = text(node.props.title);
+    let hasTitle = false;
+    let href = "";
+    try {
+      const win = element.contentWindow;
+      const doc = element.contentDocument || (win && win.document);
+      if (doc && typeof doc.title === "string") {
+        title = doc.title;
+        hasTitle = true;
+      }
+      if (win && win.location && typeof win.location.href === "string") {
+        href = win.location.href;
+      }
+    } catch (_) {
+      // Cross-origin documents cannot be inspected; rely on our own history
+      // bookkeeping and the load event itself.
+    }
+    if (href && href !== "about:blank" && href !== "about:srcdoc" && !node._webviewHtmlActive) {
+      if (text(node.props.url) !== href) {
+        node._webviewSrc = href;
+        node.store("url", href);
+      }
+    }
+    node.store("loading", false, { silent: true });
+    node.store("loadProgress", 100);
+    node.store("canGoBack", Boolean(node._webviewHistoryIndex > 0));
+    node.store(
+      "canGoForward",
+      Boolean(node._webviewHistoryIndex < (node._webviewHistory || []).length - 1),
+    );
+    if (hasTitle) node.store("title", title);
+    const loadedUrl = node._webviewHtmlActive
+      ? node._webviewLastBase || text(node.props.url) || "about:blank"
+      : href || text(node.props.url);
+    node.emit("loadingChanged", webViewLoadRequest(node, WEBVIEW_SUCCEEDED, "", loadedUrl));
+    requestRender();
+  }
+
+  function clearWebViewSrcdoc(element) {
+    if (!element) return;
+    // `srcdoc` overrides `src` while the attribute is present, so it must be
+    // removed before navigating to a URL.
+    if (typeof element.removeAttribute === "function") {
+      element.removeAttribute("srcdoc");
+    } else {
+      element.srcdoc = "";
+    }
+  }
+
+  function renderWebView(node, element, style) {
+    style.background = colorToCss(node.props.backgroundColor || "#ffffff");
+    style.border = "0";
+    style.overflow = "hidden";
+    style.pointerEvents = "auto";
+    if (!node._webviewBound) {
+      node._webviewBound = true;
+      element.addEventListener("load", () => webViewLoaded(node, element));
+      element.addEventListener("error", () => {
+        node.store("loading", false, { silent: true });
+        node.emit("loadingChanged", webViewLoadRequest(node, WEBVIEW_FAILED, "Failed to load"));
+        requestRender();
+      });
+    }
+    const url = text(node.props.url);
+    if (node._webviewSrc !== url) {
+      node._webviewSrc = url;
+      node._webviewHtmlActive = false;
+      clearWebViewSrcdoc(element);
+      if (url) {
+        if (element.getAttribute("src") !== url) element.setAttribute("src", url);
+        webViewStartLoad(node, url, true);
+      }
+    }
+  }
+
+  function loadWebViewHtml(node, html, baseUrl) {
+    const element = node.ensureElement();
+    node._webviewHtmlActive = true;
+    node._webviewSrc = text(node.props.url);
+    node._webviewLastHtml = html;
+    node._webviewLastBase = baseUrl;
+    let documentHtml = html;
+    if (baseUrl) {
+      const escaped = baseUrl
+        .replace(/&/g, "&amp;")
+        .replace(/"/g, "&quot;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+      documentHtml = `<base href="${escaped}">${html}`;
+    }
+    if (element) {
+      if (typeof element.removeAttribute === "function") element.removeAttribute("src");
+      element.srcdoc = documentHtml;
+    }
+    webViewStartLoad(node, baseUrl || text(node.props.url) || "about:blank", false);
+    requestRender();
+  }
+
+  function reloadWebView(node) {
+    if (node._webviewHtmlActive) {
+      loadWebViewHtml(node, node._webviewLastHtml || "", node._webviewLastBase || "");
+      return;
+    }
+    const element = node.ensureElement();
+    try {
+      const win = element && element.contentWindow;
+      if (win && win.location && typeof win.location.reload === "function") {
+        win.location.reload();
+        webViewStartLoad(node, text(node.props.url), false);
+        return;
+      }
+    } catch (_) {
+      // Fall back to re-navigating the iframe.
+    }
+    const src = element && element.getAttribute("src");
+    if (src) {
+      node._webviewSrc = src;
+      node._webviewHtmlActive = false;
+      clearWebViewSrcdoc(element);
+      element.setAttribute("src", src);
+      webViewStartLoad(node, src, false);
+    }
+  }
+
+  function stopWebView(node) {
+    const element = node.ensureElement();
+    try {
+      const win = element && element.contentWindow;
+      if (win && typeof win.stop === "function") win.stop();
+    } catch (_) {
+      // Cross-origin windows cannot be controlled.
+    }
+    node.store("loading", false, { silent: true });
+    node.emit("loadingChanged", webViewLoadRequest(node, WEBVIEW_STOPPED, ""));
+    requestRender();
+  }
+
+  function webViewGo(node, delta) {
+    const history = node._webviewHistory || [];
+    const index = node._webviewHistoryIndex;
+    if (typeof index === "number" && index + delta >= 0 && index + delta < history.length) {
+      node._webviewHistoryIndex = index + delta;
+      const url = history[node._webviewHistoryIndex];
+      const element = node.ensureElement();
+      node._webviewHtmlActive = false;
+      node._webviewSrc = url;
+      clearWebViewSrcdoc(element);
+      if (element) element.setAttribute("src", url);
+      node.store("url", url);
+      webViewStartLoad(node, url, false);
+      return;
+    }
+    try {
+      const win = node.ensureElement()?.contentWindow;
+      if (win && win.history) {
+        if (delta < 0) win.history.back();
+        else win.history.forward();
+      }
+    } catch (_) {
+      // Cross-origin history is not accessible.
+    }
+  }
+
+  function runWebViewJavaScript(node, script, callback) {
+    let result;
+    try {
+      const element = node.ensureElement();
+      const win = element && element.contentWindow;
+      result = win ? win.eval(String(script)) : undefined;
+    } catch (error) {
+      result = undefined;
+      console.warn("qmlrs: WebView.runJavaScript failed (cross-origin or unavailable):", error);
+    }
+    if (typeof callback === "function") {
+      try {
+        callback(result);
+      } catch (error) {
+        reportError(error, "in WebView.runJavaScript callback");
+      }
     }
   }
 
@@ -2256,7 +2507,14 @@ const QmlRs = (() => {
   }
 
   function signalParams(signal) {
-    return ["clicked", "pressed", "released", "positionChanged"].includes(signal) ? ["mouse"] : [];
+    if (["clicked", "pressed", "released", "positionChanged"].includes(signal)) return ["mouse"];
+    if (signal === "loadingChanged") return ["loadRequest"];
+    if (signal === "titleChanged") return ["title"];
+    if (signal === "urlChanged") return ["url"];
+    if (signal === "loadProgressChanged") return ["loadProgress"];
+    if (signal === "httpUserAgentChanged") return ["userAgent"];
+    if (signal === "cookieAdded" || signal === "cookieRemoved") return ["domain", "name"];
+    return [];
   }
 
   // -------------------------------------------------------------------------

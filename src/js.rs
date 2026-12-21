@@ -7,19 +7,18 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::future::{self, Future};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use boa_engine::builtins::promise::PromiseState;
-use boa_engine::module::{ModuleLoader, ModuleRequest, Referrer};
+use boa_engine::gc::{empty_trace, Finalize, Trace};
+use boa_engine::module::{ModuleLoader, Referrer};
 use boa_engine::object::builtins::{JsArray, JsFunction};
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
 use boa_engine::{
     js_string, Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Module,
     NativeFunction, Source,
 };
-use boa_gc::{empty_trace, Finalize, Trace};
 use indexmap::IndexMap;
 
 use crate::engine::{EngineState, TimerCommand};
@@ -57,6 +56,18 @@ struct TimerMethodCapture {
 
 impl Finalize for TimerMethodCapture {}
 unsafe impl Trace for TimerMethodCapture {
+    empty_trace!();
+}
+
+#[derive(Clone)]
+struct WebViewMethodCapture {
+    state: StateCapture,
+    node: u64,
+    method: String,
+}
+
+impl Finalize for WebViewMethodCapture {}
+unsafe impl Trace for WebViewMethodCapture {
     empty_trace!();
 }
 
@@ -283,6 +294,12 @@ pub(crate) fn install_prelude(context: &mut Context) -> Result<()> {
     globalThis.ListView = { Vertical: 0, Horizontal: 1 };
     globalThis.MouseArea = { LeftButton: 1, RightButton: 2, MiddleButton: 4 };
     globalThis.FileDialog = { OpenFile: 0, OpenFiles: 1, SaveFile: 2 };
+    globalThis.WebView = {
+        LoadStartedStatus: 0,
+        LoadStoppedStatus: 1,
+        LoadSucceededStatus: 2,
+        LoadFailedStatus: 3
+    };
     globalThis.Animation = { Infinite: -1, Once: 1 };
     globalThis.Easing = {
         Linear: 0, InQuad: 1, OutQuad: 2, InOutQuad: 3,
@@ -293,6 +310,11 @@ pub(crate) fn install_prelude(context: &mut Context) -> Result<()> {
     };
     globalThis.Gradient = { Vertical: 0, Horizontal: 1 };
 
+    // Compile QML wrappers through indirect eval.  Calling `Context::eval`
+    // while another QML script is executing triggers a Boa 0.21 bug when the
+    // active scope uses `with`; indirect eval keeps compilation lazy without
+    // hitting that path.
+    globalThis.__qmlrs_compile = function (source) { return (0, eval)(source); };
     globalThis.qsTr = function (text) { return text; };
     globalThis.qsTranslate = function (context, text) { return text; };
     globalThis.qsTrId = function (id) { return id; };
@@ -405,9 +427,59 @@ pub(crate) fn eval_handler_scoped(
     js_to_value(context, state, &js).map_err(|error| Error::JavaScript(format!("{error}")))
 }
 
+#[derive(Clone, Copy)]
 enum EvalMode {
     Expression,
     Statements,
+}
+
+fn compile_wrapper(
+    context: &mut Context,
+    state: &Rc<RefCell<EngineState>>,
+    source: &str,
+    mode: EvalMode,
+) -> JsResult<JsObject> {
+    let key = match mode {
+        EvalMode::Expression => format!("e:{source}"),
+        EvalMode::Statements => format!("s:{source}"),
+    };
+    if let Some(function) = state.borrow().compiled_js.get(&key).cloned() {
+        return Ok(function);
+    }
+    let wrapped = match mode {
+        EvalMode::Expression => format!(
+            // Newlines keep a trailing `// comment` from swallowing the
+            // closing parenthesis.
+            "(function(__qmlScope) {{ with (__qmlScope) {{ return (\n{}\n); }} }})",
+            source
+        ),
+        EvalMode::Statements => {
+            format!(
+                "(function(__qmlScope) {{ with (__qmlScope) {{\n{}\n}} }})",
+                source
+            )
+        }
+    };
+    let compile = context
+        .global_object()
+        .get(js_string!("__qmlrs_compile"), context)?;
+    let Some(compile) = compile.as_object() else {
+        return Err(JsNativeError::typ()
+            .with_message("QML compiler helper is unavailable")
+            .into());
+    };
+    let value = compile.call(
+        &JsValue::undefined(),
+        &[JsValue::from(JsString::from(wrapped))],
+        context,
+    )?;
+    let Some(function) = value.as_object() else {
+        return Err(JsNativeError::typ()
+            .with_message("QML expression did not compile to a function")
+            .into());
+    };
+    state.borrow_mut().compiled_js.insert(key, function.clone());
+    Ok(function)
 }
 
 fn eval_code(
@@ -419,37 +491,7 @@ fn eval_code(
     extra_args: &[(String, Value)],
     mode: EvalMode,
 ) -> JsResult<JsValue> {
-    let key = match mode {
-        EvalMode::Expression => format!("e:{source}"),
-        EvalMode::Statements => format!("s:{source}"),
-    };
-    let cached = state.borrow().compiled_js.get(&key).cloned();
-    let function = if let Some(function) = cached {
-        function
-    } else {
-        let wrapped = match mode {
-            EvalMode::Expression => format!(
-                // Newlines keep a trailing `// comment` from swallowing the
-                // closing parenthesis.
-                "(function(__qmlScope) {{ with (__qmlScope) {{ return (\n{}\n); }} }})",
-                source
-            ),
-            EvalMode::Statements => {
-                format!(
-                    "(function(__qmlScope) {{ with (__qmlScope) {{\n{}\n}} }})",
-                    source
-                )
-            }
-        };
-        let value = context.eval(Source::from_bytes(&wrapped))?;
-        let Some(function) = value.as_object() else {
-            return Err(JsNativeError::typ()
-                .with_message("QML expression did not compile to a function")
-                .into());
-        };
-        state.borrow_mut().compiled_js.insert(key, function.clone());
-        function
-    };
+    let function = compile_wrapper(context, state, source, mode)?;
 
     let scope_id = scope_node.node_id();
     let base_scope = {
@@ -645,38 +687,35 @@ impl QmlModuleLoader {
 }
 
 impl ModuleLoader for QmlModuleLoader {
-    fn load_imported_module(
+    async fn load_imported_module(
         self: Rc<Self>,
         referrer: Referrer,
-        request: ModuleRequest,
+        specifier: JsString,
         context: &RefCell<&mut Context>,
-    ) -> impl Future<Output = JsResult<Module>> {
-        let result = (|| {
-            let specifier = request.specifier().to_std_string_escaped();
-            let requested = resolve_module_path(referrer.path(), &self.root.borrow(), &specifier);
-            let key = crate::precompile::normalize_path(
-                &std::fs::canonicalize(&requested).unwrap_or_else(|_| requested.clone()),
-            );
-            if let Some(module) = self.modules.borrow().get(&key) {
-                return Ok(module.clone());
-            }
-            let source = Source::from_filepath(&key).map_err(|error| {
-                JsError::from(JsNativeError::typ().with_message(format!(
-                    "could not load JavaScript module `{}`: {error}",
-                    requested.display()
-                )))
-            })?;
-            let module =
-                Module::parse(source, None, &mut context.borrow_mut()).map_err(|error| {
-                    JsError::from(JsNativeError::syntax().with_message(format!(
-                        "could not parse JavaScript module `{}`: {error}",
-                        requested.display()
-                    )))
-                })?;
-            self.modules.borrow_mut().insert(key, module.clone());
-            Ok(module)
-        })();
-        future::ready(result)
+    ) -> JsResult<Module> {
+        let specifier = specifier.to_std_string_escaped();
+        let requested = resolve_module_path(referrer.path(), &self.root.borrow(), &specifier);
+        let key = crate::precompile::normalize_path(
+            &std::fs::canonicalize(&requested).unwrap_or_else(|_| requested.clone()),
+        );
+        if let Some(module) = self.modules.borrow().get(&key) {
+            return Ok(module.clone());
+        }
+        let source = Source::from_filepath(&key).map_err(|error| {
+            JsError::from(JsNativeError::typ().with_message(format!(
+                "could not load JavaScript module `{}`: {error}",
+                requested.display()
+            )))
+        })?;
+        let context = &mut *context.borrow_mut();
+        let module = Module::parse(source, None, context).map_err(|error| {
+            JsError::from(JsNativeError::syntax().with_message(format!(
+                "could not parse JavaScript module `{}`: {error}",
+                requested.display()
+            )))
+        })?;
+        self.modules.borrow_mut().insert(key, module.clone());
+        Ok(module)
     }
 }
 
@@ -1156,6 +1195,19 @@ fn build_object_bridge(
             names.insert(name.to_string());
         }
     }
+    let is_webview = type_name == "WebView";
+    if is_webview {
+        for name in [
+            "goBack",
+            "goForward",
+            "loadHtml",
+            "reload",
+            "runJavaScript",
+            "stop",
+        ] {
+            names.insert(name.to_string());
+        }
+    }
 
     for name in names {
         let is_function = functions.iter().any(|n| n == &name);
@@ -1166,6 +1218,11 @@ fn build_object_bridge(
                 "append" | "insert" | "remove" | "clear" | "get" | "set" | "setProperty"
             );
         let is_timer_method = is_timer && matches!(name.as_str(), "start" | "stop" | "restart");
+        let is_webview_method = is_webview
+            && matches!(
+                name.as_str(),
+                "goBack" | "goForward" | "loadHtml" | "reload" | "runJavaScript" | "stop"
+            );
         let capture = PropertyCapture {
             state: StateCapture(state.clone()),
             node: node_id,
@@ -1182,6 +1239,7 @@ fn build_object_bridge(
             && !is_signal
             && !is_model_method
             && !is_timer_method
+            && !is_webview_method
             && !matches!(name.as_str(), "parent" | "children" | "id" | "type")
             && node.inner.borrow().properties.contains_key(&name);
         let setter = if writable {
@@ -1251,6 +1309,16 @@ fn object_bridge_get(context: &mut Context, capture: &PropertyCapture) -> JsResu
         let function = make_timer_method(context, &capture.state.0, &object, name)?;
         return Ok(function.into());
     }
+    if data.type_name == "WebView"
+        && matches!(
+            name,
+            "goBack" | "goForward" | "loadHtml" | "reload" | "runJavaScript" | "stop"
+        )
+    {
+        drop(data);
+        let function = make_webview_method(context, &capture.state.0, &object, name)?;
+        return Ok(function.into());
+    }
     drop(data);
     capture
         .state
@@ -1301,7 +1369,7 @@ fn object_property_to_js(
         }
         "children" => {
             let children = object.children();
-            let array = JsArray::new(context)?;
+            let array = JsArray::new(context);
             for child in children {
                 let bridge = cached_object_bridge(context, state, &child)?;
                 array.push(bridge, context)?;
@@ -1330,7 +1398,7 @@ fn object_property_to_js(
             let count = model.borrow().rows.len();
             Ok(JsValue::from(count as f64))
         }
-        "anchors" | "font" | "border" | "sourceSize" => {
+        "anchors" | "font" | "border" | "sourceSize" | "settings" => {
             let bridge = cached_group_bridge(context, state, object, name)?;
             Ok(bridge.into())
         }
@@ -1746,6 +1814,86 @@ fn timer_method(capture: &TimerMethodCapture) -> JsResult<JsValue> {
     Ok(JsValue::undefined())
 }
 
+fn make_webview_method(
+    context: &mut Context,
+    state: &Rc<RefCell<EngineState>>,
+    node: &QmlObject,
+    method: &str,
+) -> JsResult<JsFunction> {
+    let capture = WebViewMethodCapture {
+        state: StateCapture(state.clone()),
+        node: node.node_id(),
+        method: method.to_string(),
+    };
+    Ok(NativeFunction::from_copy_closure_with_captures(
+        |_this, args, capture: &WebViewMethodCapture, context| {
+            webview_method(context, capture, args)
+        },
+        capture,
+    )
+    .to_js_function(context.realm()))
+}
+
+fn webview_method(
+    context: &mut Context,
+    capture: &WebViewMethodCapture,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let string_arg = |context: &mut Context, index: usize| -> JsResult<String> {
+        match args.get(index) {
+            Some(value) if !value.is_undefined() && !value.is_null() => {
+                Ok(value.to_string(context)?.to_std_string_lossy())
+            }
+            _ => Ok(String::new()),
+        }
+    };
+    let command = match capture.method.as_str() {
+        "goBack" => crate::engine::WebViewCommand::GoBack { node: capture.node },
+        "goForward" => crate::engine::WebViewCommand::GoForward { node: capture.node },
+        "reload" => crate::engine::WebViewCommand::Reload { node: capture.node },
+        "stop" => crate::engine::WebViewCommand::Stop { node: capture.node },
+        "loadHtml" => crate::engine::WebViewCommand::LoadHtml {
+            node: capture.node,
+            html: string_arg(context, 0)?,
+            base_url: string_arg(context, 1)?,
+        },
+        "runJavaScript" => {
+            let script = string_arg(context, 0)?;
+            let callback = args
+                .get(1)
+                .and_then(|value| value.as_object())
+                .filter(|object| object.is_callable())
+                .map(|callback| capture.state.0.borrow_mut().store_js_callback(callback));
+            crate::engine::WebViewCommand::RunJavaScript {
+                node: capture.node,
+                script,
+                callback,
+            }
+        }
+        _ => return Ok(JsValue::undefined()),
+    };
+    capture.state.0.borrow_mut().webview_commands.push(command);
+    Ok(JsValue::undefined())
+}
+
+#[allow(dead_code)]
+pub(crate) fn invoke_js_callback(
+    context: &mut Context,
+    state: &Rc<RefCell<EngineState>>,
+    callback: u64,
+    value: Value,
+) -> Result<()> {
+    let Some(function) = state.borrow_mut().take_js_callback(callback) else {
+        return Ok(());
+    };
+    let value = value_to_js(context, state, &value)
+        .map_err(|error| Error::JavaScript(error.to_string()))?;
+    function
+        .call(&JsValue::undefined(), &[value], context)
+        .map_err(|error| Error::JavaScript(error.to_string()))?;
+    Ok(())
+}
+
 fn make_model_method(
     context: &mut Context,
     state: &Rc<RefCell<EngineState>>,
@@ -1930,7 +2078,7 @@ pub(crate) fn value_to_js(
         Value::String(value) => JsValue::from(JsString::from(value.clone())),
         Value::Color(value) => JsValue::from(JsString::from(value.to_css())),
         Value::List(values) => {
-            let array = JsArray::new(context)?;
+            let array = JsArray::new(context);
             for value in values {
                 array.push(value_to_js(context, state, value)?, context)?;
             }

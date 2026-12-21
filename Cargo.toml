@@ -13,20 +13,31 @@ categories = ["gui", "rendering"]
 [features]
 default = ["engine", "compiler", "renderer", "window", "images"]
 native-dialogs = ["dep:ashpd", "dep:pollster", "file-dialog"]
-engine = ["dep:boa_engine", "dep:boa_gc"]
+engine = ["dep:boa_engine"]
 compiler = ["engine", "qml-parser", "file-dialog"]
 renderer = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:cosmic-text"]
 window = ["dep:winit"]
 qml-parser = []
 file-dialog = []
 images = ["dep:image"]
+webview = [
+    "engine",
+    "renderer",
+    "dep:servo",
+    "dep:rustls",
+    "dep:dpi",
+    "dep:euclid",
+    "dep:url",
+]
 wasm = []
 
 [dependencies]
-boa_engine = { version = "0.22", optional = true, default-features = false, features = [
+# Servo's SpiderMonkey dependency pins ICU 2.1.x, while boa_engine 0.22
+# requires icu_normalizer 2.3.x. This fork of Boa 0.21.1 relaxes the pin so
+# both engines can coexist when the `webview` feature is enabled.
+boa_engine = { package = "superui_boa_engine", version = "0.3.3", optional = true, default-features = false, features = [
     "annex-b",
 ] }
-boa_gc = { version = "0.22", optional = true }
 bytemuck = { version = "1.21", features = ["derive"], optional = true }
 cosmic-text = { version = "0.14", optional = true }
 image = { version = "0.25", default-features = false, features = [
@@ -51,6 +62,22 @@ winit = { version = "0.30", optional = true, default-features = false, features 
     "wayland-dlopen",
     "wayland-csd-adwaita",
 ] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dpi = { version = "0.1", optional = true }
+euclid = { version = "0.22", optional = true }
+rustls = { version = "0.23", optional = true, default-features = false, features = [
+    "aws-lc-rs",
+    "logging",
+    "std",
+    "tls12",
+] }
+servo = { version = "0.9", optional = true, default-features = false, features = [
+    "aws-lc-rs",
+    "bundled",
+    "harfrust",
+] }
+url = { version = "2.5", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
 ashpd = { version = "0.11", optional = true, default-features = false, features = [

@@ -56,6 +56,9 @@ mod renderer;
 #[cfg(feature = "window")]
 mod window;
 
+#[cfg(all(feature = "webview", not(target_arch = "wasm32")))]
+mod webview;
+
 pub use component::Component;
 pub use components::{ComponentHost, CustomComponent, CustomComponentContext, CustomNode};
 #[cfg(feature = "engine")]

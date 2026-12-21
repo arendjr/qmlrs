@@ -3,6 +3,29 @@
 use qmlrs::{QmlEngine, Value};
 
 #[test]
+fn qml_functions_with_lexical_declarations_run_from_handlers() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r#"
+            import QtQuick 2.15
+            Item {
+                id: root
+                property int value: 0
+                function combine() {
+                    const base = 20;
+                    let extra = 22;
+                    return base + extra;
+                }
+                Component.onCompleted: root.value = combine()
+            }
+            "#,
+        )
+        .expect("QML loads");
+    assert_eq!(engine.get_property(&root, "value"), Value::Number(42.0));
+}
+
+#[test]
 fn simple_bindings_and_tree() {
     let mut engine = QmlEngine::new();
     let root = engine

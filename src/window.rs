@@ -83,8 +83,21 @@ fn xft_scale_factor() -> Option<f64> {
 }
 
 pub(crate) fn run(engine: QmlEngine, options: RunOptions) -> Result<()> {
-    let event_loop = EventLoop::new().map_err(|error| Error::Window(error.to_string()))?;
+    #[cfg(feature = "webview")]
+    let mut engine = engine;
+    let event_loop = EventLoop::with_user_event()
+        .build()
+        .map_err(|error| Error::Window(error.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Wait);
+    #[cfg(feature = "webview")]
+    {
+        let proxy = Arc::new(std::sync::Mutex::new(event_loop.create_proxy()));
+        engine.set_webview_wake_callback(move || {
+            if let Ok(proxy) = proxy.lock() {
+                let _ = proxy.send_event(());
+            }
+        });
+    }
     let target_fps = options
         .target_fps
         .unwrap_or(DEFAULT_TARGET_FPS)
@@ -195,6 +208,10 @@ impl ApplicationHandler for App {
                 return;
             }
         };
+        #[cfg(feature = "webview")]
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_scale_factor(gpu.scale_factor);
+        }
         self.gpu = Some(gpu);
         self.sync_root_size();
         window.request_redraw();
@@ -223,6 +240,13 @@ impl ApplicationHandler for App {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.scale_factor = effective_scale_factor(scale_factor);
+                }
+                #[cfg(feature = "webview")]
+                {
+                    let scale = self.gpu.as_ref().map(|gpu| gpu.scale_factor);
+                    if let (Some(scale), Some(engine)) = (scale, self.engine.as_mut()) {
+                        engine.set_scale_factor(scale);
+                    }
                 }
                 self.sync_root_size();
                 window.request_redraw();
@@ -304,16 +328,51 @@ impl ApplicationHandler for App {
                 window.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let delta = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(position) => position.y as f32 / 32.0,
+                let (delta_x, delta_y, pixel) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x, y, false),
+                    MouseScrollDelta::PixelDelta(position) => {
+                        (position.x as f32, position.y as f32, true)
+                    }
                 };
                 if let Some(engine) = self.engine.as_mut() {
-                    if let Err(error) = engine.pointer_wheel(self.cursor.0, self.cursor.1, delta) {
+                    if let Err(error) = engine.pointer_wheel_xy(
+                        self.cursor.0,
+                        self.cursor.1,
+                        delta_x,
+                        delta_y,
+                        pixel,
+                    ) {
                         self.fail(event_loop, error);
                     }
                 }
                 window.request_redraw();
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Released => {
+                #[cfg(feature = "webview")]
+                {
+                    let focused = self
+                        .engine
+                        .as_ref()
+                        .map(QmlEngine::webview_has_focus)
+                        .unwrap_or(false);
+                    if focused {
+                        if let Some(engine) = self.engine.as_mut() {
+                            let key = webview_key_name(&event.logical_key);
+                            if let Err(error) = engine.handle_webview_key(
+                                &key,
+                                false,
+                                self.modifiers.shift_key(),
+                                self.modifiers.control_key(),
+                                self.modifiers.alt_key(),
+                                self.modifiers.super_key(),
+                                event.repeat,
+                            ) {
+                                self.fail(event_loop, error);
+                            }
+                        }
+                        window.request_redraw();
+                    }
+                }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let control = self.modifiers.control_key();
@@ -372,6 +431,32 @@ impl ApplicationHandler for App {
                     }
                 };
                 if !shortcut_handled {
+                    #[cfg(feature = "webview")]
+                    {
+                        let focused = self
+                            .engine
+                            .as_ref()
+                            .map(QmlEngine::webview_has_focus)
+                            .unwrap_or(false);
+                        if focused {
+                            if let Some(engine) = self.engine.as_mut() {
+                                let key = webview_key_name(&event.logical_key);
+                                if let Err(error) = engine.handle_webview_key(
+                                    &key,
+                                    true,
+                                    shift,
+                                    control,
+                                    alt,
+                                    meta,
+                                    event.repeat,
+                                ) {
+                                    self.fail(event_loop, error);
+                                }
+                            }
+                            window.request_redraw();
+                            return;
+                        }
+                    }
                     let key = match &event.logical_key {
                         Key::Named(NamedKey::Backspace) => Some("Backspace"),
                         Key::Named(NamedKey::Delete) => Some("Delete"),
@@ -417,6 +502,19 @@ impl ApplicationHandler for App {
                 window.request_redraw();
             }
             _ => {}
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        #[cfg(feature = "webview")]
+        if let Some(engine) = self.engine.as_mut() {
+            engine.pump_webviews();
+            if let Some(message) = engine.take_status_message() {
+                eprintln!("{message}");
+            }
+        }
+        if let Some(gpu) = self.gpu.as_ref() {
+            gpu.window.request_redraw();
         }
     }
 
@@ -566,6 +664,31 @@ impl GpuState {
 
     fn reconfigure(&self) {
         self.surface.configure(&self.device, &self.config);
+    }
+}
+
+/// Map a winit logical key to the string form accepted by the WebView runtime.
+#[cfg(feature = "webview")]
+fn webview_key_name(key: &Key) -> String {
+    match key {
+        Key::Character(text) => text.to_string(),
+        Key::Named(NamedKey::Space) => " ".to_string(),
+        Key::Named(NamedKey::ArrowLeft) => "ArrowLeft".to_string(),
+        Key::Named(NamedKey::ArrowRight) => "ArrowRight".to_string(),
+        Key::Named(NamedKey::ArrowUp) => "ArrowUp".to_string(),
+        Key::Named(NamedKey::ArrowDown) => "ArrowDown".to_string(),
+        Key::Named(NamedKey::Super) => "Meta".to_string(),
+        Key::Named(NamedKey::Enter) => "Enter".to_string(),
+        Key::Named(NamedKey::Tab) => "Tab".to_string(),
+        Key::Named(NamedKey::Escape) => "Escape".to_string(),
+        Key::Named(NamedKey::Backspace) => "Backspace".to_string(),
+        Key::Named(NamedKey::Delete) => "Delete".to_string(),
+        Key::Named(NamedKey::Home) => "Home".to_string(),
+        Key::Named(NamedKey::End) => "End".to_string(),
+        Key::Named(NamedKey::PageUp) => "PageUp".to_string(),
+        Key::Named(NamedKey::PageDown) => "PageDown".to_string(),
+        Key::Named(named) => format!("{named:?}"),
+        Key::Unidentified(_) | Key::Dead(_) => String::new(),
     }
 }
 

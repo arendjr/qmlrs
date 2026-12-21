@@ -109,6 +109,42 @@ pub(crate) struct Tracking {
     pub dependencies: Vec<Dependency>,
 }
 
+/// A command sent from QML to a native `WebView`.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) enum WebViewCommand {
+    Navigate {
+        node: u64,
+        url: String,
+    },
+    LoadHtml {
+        node: u64,
+        html: String,
+        base_url: String,
+    },
+    Reload {
+        node: u64,
+    },
+    Stop {
+        node: u64,
+    },
+    GoBack {
+        node: u64,
+    },
+    GoForward {
+        node: u64,
+    },
+    RunJavaScript {
+        node: u64,
+        script: String,
+        callback: Option<u64>,
+    },
+    SetZoom {
+        node: u64,
+        zoom: f32,
+    },
+}
+
 /// A `Timer.start()`/`Timer.restart()` call made from JavaScript.
 ///
 /// The timer's timing state lives on [`QmlEngine`], so the JS bridge records
@@ -133,6 +169,10 @@ pub(crate) struct EngineState {
     pub models: HashMap<u64, ModelHandle>,
     pub components: HashMap<u64, Component>,
     pub timer_commands: Vec<TimerCommand>,
+    pub webview_commands: Vec<WebViewCommand>,
+    pub js_callbacks: HashMap<u64, JsObject>,
+    next_callback_id: u64,
+    pub suppress_webview_commands: bool,
     pub compiled_js: HashMap<String, JsObject>,
     next_node_id: u64,
     next_external_id: u64,
@@ -168,6 +208,10 @@ impl Default for EngineState {
             models: HashMap::new(),
             components: HashMap::new(),
             timer_commands: Vec::new(),
+            webview_commands: Vec::new(),
+            js_callbacks: HashMap::new(),
+            next_callback_id: 1,
+            suppress_webview_commands: false,
             compiled_js: HashMap::new(),
             next_node_id: 1,
             next_external_id: EXTERNAL_ID_BASE,
@@ -221,6 +265,18 @@ impl EngineState {
         let id = self.next_model_id;
         self.next_model_id += 1;
         id
+    }
+
+    pub fn store_js_callback(&mut self, callback: JsObject) -> u64 {
+        let id = self.next_callback_id;
+        self.next_callback_id += 1;
+        self.js_callbacks.insert(id, callback);
+        id
+    }
+
+    #[allow(dead_code)]
+    pub fn take_js_callback(&mut self, id: u64) -> Option<JsObject> {
+        self.js_callbacks.remove(&id)
     }
 
     pub fn node(&self, id: u64) -> Option<QmlObject> {
@@ -377,7 +433,7 @@ impl EngineState {
         notify: bool,
         bypass_behavior: bool,
     ) -> Result<()> {
-        let (node_id, readonly, old_value, had_binding, old_deps, is_custom) = {
+        let (node_id, readonly, old_value, had_binding, old_deps, is_custom, type_name) = {
             let data = object.inner.borrow();
             let Some(slot) = data.properties.get(name) else {
                 return Err(Error::runtime(format!(
@@ -395,6 +451,7 @@ impl EngineState {
                     .map(|binding| binding.dependencies.clone())
                     .unwrap_or_default(),
                 data.custom_component.is_some(),
+                data.type_name.clone(),
             )
         };
         if readonly && !from_binding {
@@ -440,6 +497,27 @@ impl EngineState {
         }
         if name == "states" {
             self.when_cache_dirty = true;
+        }
+        if !self.suppress_webview_commands && type_name == "WebView" {
+            match name {
+                "url" => {
+                    if let Some(url) = value.as_str() {
+                        self.webview_commands.push(WebViewCommand::Navigate {
+                            node: node_id,
+                            url: url.to_string(),
+                        });
+                    }
+                }
+                "zoomFactor" => {
+                    if let Some(zoom) = value.as_f64() {
+                        self.webview_commands.push(WebViewCommand::SetZoom {
+                            node: node_id,
+                            zoom: zoom as f32,
+                        });
+                    }
+                }
+                _ => {}
+            }
         }
 
         if had_binding && !from_binding {
@@ -625,6 +703,18 @@ pub struct QmlEngine {
     pub(crate) image_cache: crate::scene::ImageCache,
     #[cfg(feature = "renderer")]
     scene_cache: Option<SceneCache>,
+    #[cfg(feature = "webview")]
+    webview_runtime: Option<crate::webview::WebViewRuntime>,
+    #[cfg(feature = "webview")]
+    webview_images: HashMap<u64, Rc<crate::scene::ImageData>>,
+    #[cfg(feature = "webview")]
+    webview_waker: crate::webview::SharedWaker,
+    #[cfg(feature = "webview")]
+    webview_failed: bool,
+    #[cfg(feature = "webview")]
+    webview_pointer: Option<u64>,
+    #[cfg(feature = "webview")]
+    webview_scale_factor: f64,
     // Dropped last: JS module namespaces and component instances can hold Boa
     // GC handles, so the context must outlive them.
     pub(crate) context: Context,
@@ -665,6 +755,11 @@ impl Drop for QmlEngine {
         // thread-local state has been destroyed, which panics.  Release every
         // engine-owned value deterministically while the engine is still
         // alive.  JS closures only hold weak references to host objects.
+        #[cfg(feature = "webview")]
+        {
+            self.webview_runtime = None;
+            self.webview_images.clear();
+        }
         if let Ok(mut state) = self.state.try_borrow_mut() {
             state.context_values.clear();
             state.externals.clear();
@@ -674,6 +769,8 @@ impl Drop for QmlEngine {
             state.nodes.clear();
             state.components.clear();
             state.timer_commands.clear();
+            state.webview_commands.clear();
+            state.js_callbacks.clear();
             state.compiled_js.clear();
             state.external_bridge_cache.clear();
             state.property_js_cache.clear();
@@ -737,6 +834,18 @@ impl QmlEngine {
             image_cache: HashMap::new(),
             #[cfg(feature = "renderer")]
             scene_cache: None,
+            #[cfg(feature = "webview")]
+            webview_runtime: None,
+            #[cfg(feature = "webview")]
+            webview_images: HashMap::new(),
+            #[cfg(feature = "webview")]
+            webview_waker: crate::webview::SharedWaker::default(),
+            #[cfg(feature = "webview")]
+            webview_failed: false,
+            #[cfg(feature = "webview")]
+            webview_pointer: None,
+            #[cfg(feature = "webview")]
+            webview_scale_factor: 1.0,
         };
         // Internal bridge used by the embedded `FileDialog` component.
         #[cfg(feature = "file-dialog")]
@@ -788,6 +897,8 @@ impl QmlEngine {
     /// structural change.
     #[cfg(feature = "renderer")]
     pub fn scene_shared(&mut self) -> Rc<crate::scene::Scene> {
+        #[cfg(feature = "webview")]
+        self.pump_webviews();
         let _ = self.flush();
         let (width, height) = self.root_visual_size();
         let width = width as f32;
@@ -798,13 +909,7 @@ impl QmlEngine {
                 return cache.scene.clone();
             }
         }
-        let mut scene = Rc::new(crate::scene::build(
-            self.root.as_ref(),
-            &mut self.text_measurer,
-            &mut self.image_cache,
-            width,
-            height,
-        ));
+        let mut scene = Rc::new(self.build_scene(width, height));
 
         // Anchors are geometry constraints in QtQuick, not purely visual
         // offsets.  Resolve them back into the QML width/height properties so
@@ -870,14 +975,11 @@ impl QmlEngine {
             if !changed || self.flush().is_err() {
                 break;
             }
-            scene = Rc::new(crate::scene::build(
-                self.root.as_ref(),
-                &mut self.text_measurer,
-                &mut self.image_cache,
-                width,
-                height,
-            ));
+            scene = Rc::new(self.build_scene(width, height));
         }
+
+        #[cfg(feature = "webview")]
+        self.sync_webview_geometry(&scene);
 
         let revision = self.state.borrow().revision();
         self.scene_cache = Some(SceneCache {
@@ -887,6 +989,24 @@ impl QmlEngine {
             scene: scene.clone(),
         });
         scene
+    }
+
+    #[cfg(feature = "renderer")]
+    fn build_scene(&mut self, width: f32, height: f32) -> crate::scene::Scene {
+        #[cfg(feature = "webview")]
+        let webview_images = &self.webview_images;
+        #[cfg(not(feature = "webview"))]
+        let empty = HashMap::new();
+        #[cfg(not(feature = "webview"))]
+        let webview_images = &empty;
+        crate::scene::build(
+            self.root.as_ref(),
+            &mut self.text_measurer,
+            &mut self.image_cache,
+            webview_images,
+            width,
+            height,
+        )
     }
 
     pub fn root(&self) -> Option<QmlObject> {
@@ -1100,6 +1220,9 @@ impl QmlEngine {
             state.pending_dynamic.clear();
             state.custom_dirty.clear();
             state.timer_commands.clear();
+            state.webview_commands.clear();
+            state.js_callbacks.clear();
+            state.suppress_webview_commands = false;
             state.compiled_js.clear();
             state.dirty_views.clear();
             state.all_views_dirty = false;
@@ -1149,6 +1272,13 @@ impl QmlEngine {
             self.flick_drag = None;
         }
         self.frame_counters.clear();
+        #[cfg(feature = "webview")]
+        {
+            self.webview_runtime = None;
+            self.webview_images.clear();
+            self.webview_failed = false;
+            self.webview_pointer = None;
+        }
     }
 
     /// Loads a QML project precompiled by `qmlproject native-precompiled`.
@@ -1317,6 +1447,13 @@ impl QmlEngine {
             custom_component: is_custom.then(|| type_name.clone()),
             placeholder: is_placeholder,
         };
+
+        for (name, parameters) in builtins::builtin_signals(&type_name) {
+            data.declared_signals.insert(
+                (*name).to_string(),
+                parameters.iter().map(|name| (*name).to_string()).collect(),
+            );
+        }
 
         // Property declarations before assignments, matching QML's shadowing
         // rules for custom properties.
@@ -2756,7 +2893,13 @@ impl QmlEngine {
                 .get(&signal_decl_name(&call.signal))
                 .cloned()
                 .or_else(|| data.declared_signals.get(&call.signal).cloned())
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    builtins::builtin_signal_parameters(&data.type_name, &call.signal)
+                        .map(|parameters| {
+                            parameters.iter().map(|name| (*name).to_string()).collect()
+                        })
+                        .unwrap_or_default()
+                });
             (handlers, params)
         };
         for handler in handlers {
@@ -3495,6 +3638,17 @@ impl QmlEngine {
         if fired {
             self.flush()?;
         }
+        #[cfg(feature = "webview")]
+        {
+            self.pump_webviews();
+            if self
+                .webview_runtime
+                .as_ref()
+                .is_some_and(crate::webview::WebViewRuntime::has_active)
+            {
+                fired = true;
+            }
+        }
         Ok(fired)
     }
 
@@ -3569,11 +3723,60 @@ impl QmlEngine {
                 });
                 Ok(true)
             }
+            InputKind::WebView => {
+                let Some(node) = self.state.borrow().node(area.node_id) else {
+                    return Ok(false);
+                };
+                if node
+                    .property("activeFocusOnPress")
+                    .as_bool()
+                    .unwrap_or(true)
+                {
+                    self.focus_node(area.node_id)?;
+                }
+                let (local_x, local_y) = area.transform.inverse().apply(x, y);
+                let local_x = local_x - area.bounds.x;
+                let local_y = local_y - area.bounds.y;
+                #[cfg(feature = "webview")]
+                {
+                    if let Some(runtime) = self.webview_runtime.as_ref() {
+                        runtime.pointer_button(area.node_id, true, local_x, local_y);
+                    }
+                    self.webview_pointer = Some(area.node_id);
+                    self.pump_webviews();
+                }
+                let _ = (local_x, local_y);
+                self.flush()?;
+                Ok(true)
+            }
         }
     }
 
     #[cfg(feature = "renderer")]
     pub fn pointer_released(&mut self, x: f32, y: f32) -> Result<bool> {
+        #[cfg(feature = "webview")]
+        if let Some(node_id) = self.webview_pointer.take() {
+            let area = self
+                .scene()
+                .input_areas
+                .iter()
+                .find(|area| {
+                    area.node_id == node_id && area.kind == crate::scene::InputKind::WebView
+                })
+                .cloned();
+            let (local_x, local_y) = match area {
+                Some(area) => {
+                    let (local_x, local_y) = area.transform.inverse().apply(x, y);
+                    (local_x - area.bounds.x, local_y - area.bounds.y)
+                }
+                None => (0.0, 0.0),
+            };
+            if let Some(runtime) = self.webview_runtime.as_ref() {
+                runtime.pointer_button(node_id, false, local_x, local_y);
+            }
+            self.pump_webviews();
+            return Ok(true);
+        }
         if self.flick_drag.take().is_some() {
             return Ok(true);
         }
@@ -3650,6 +3853,31 @@ impl QmlEngine {
     pub fn pointer_moved(&mut self, x: f32, y: f32) -> Result<bool> {
         use crate::scene::InputKind;
         let scene = self.scene();
+        #[cfg(feature = "webview")]
+        {
+            let area = if let Some(node_id) = self.webview_pointer {
+                scene
+                    .input_areas
+                    .iter()
+                    .find(|area| area.node_id == node_id && area.kind == InputKind::WebView)
+                    .cloned()
+            } else {
+                scene
+                    .hit_test(x, y)
+                    .filter(|area| area.kind == InputKind::WebView)
+                    .cloned()
+            };
+            if let Some(area) = area {
+                let (local_x, local_y) = area.transform.inverse().apply(x, y);
+                if let Some(runtime) = self.webview_runtime.as_ref() {
+                    runtime.pointer_move(
+                        area.node_id,
+                        local_x - area.bounds.x,
+                        local_y - area.bounds.y,
+                    );
+                }
+            }
+        }
         let mut text_update = None;
         if let Some(drag_id) = self.text_drag {
             if let Some(area) = scene
@@ -3833,8 +4061,46 @@ impl QmlEngine {
 
     #[cfg(feature = "renderer")]
     pub fn pointer_wheel(&mut self, x: f32, y: f32, delta: f32) -> Result<bool> {
+        self.pointer_wheel_xy(x, y, 0.0, delta, false)
+    }
+
+    /// Routes a wheel event with full horizontal/vertical deltas.  `pixel`
+    /// selects pixel-based deltas (`MouseScrollDelta::PixelDelta`) instead of
+    /// line-based deltas (`MouseScrollDelta::LineDelta`).
+    #[cfg(feature = "renderer")]
+    pub fn pointer_wheel_xy(
+        &mut self,
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+        pixel: bool,
+    ) -> Result<bool> {
         use crate::scene::InputKind;
         let scene = self.scene();
+        if let Some(area) = scene.hit_test(x, y).cloned() {
+            if area.kind == InputKind::WebView {
+                #[cfg(feature = "webview")]
+                {
+                    let (local_x, local_y) = area.transform.inverse().apply(x, y);
+                    if let Some(runtime) = self.webview_runtime.as_ref() {
+                        runtime.wheel(
+                            area.node_id,
+                            local_x - area.bounds.x,
+                            local_y - area.bounds.y,
+                            delta_x,
+                            delta_y,
+                            pixel,
+                        );
+                    }
+                    self.pump_webviews();
+                }
+                return Ok(true);
+            }
+        }
+        #[cfg(not(feature = "webview"))]
+        let _ = delta_x;
+        let delta = if pixel { delta_y / 32.0 } else { delta_y };
         let candidates: Vec<_> = scene
             .input_areas
             .iter()
@@ -3895,6 +4161,18 @@ impl QmlEngine {
                 (shape != 0).then_some(shape as u32)
             }
             InputKind::TextInput => Some(4),
+            InputKind::WebView => {
+                #[cfg(feature = "webview")]
+                {
+                    self.webview_runtime
+                        .as_ref()
+                        .and_then(|runtime| runtime.cursor_shape(area.node_id))
+                }
+                #[cfg(not(feature = "webview"))]
+                {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -3914,8 +4192,12 @@ impl QmlEngine {
                     )?;
                 }
             }
+            #[cfg(feature = "webview")]
+            self.set_webview_focus(previous, false);
         }
         self.keyboard_focus = Some(node_id);
+        #[cfg(feature = "webview")]
+        self.set_webview_focus(node_id, true);
         let focused_node = self.state.borrow().node(node_id);
         if let Some(node) = focused_node {
             if node.data().properties.contains_key("activeFocus") {
@@ -3936,6 +4218,8 @@ impl QmlEngine {
         let Some(node_id) = self.keyboard_focus.take() else {
             return Ok(());
         };
+        #[cfg(feature = "webview")]
+        self.set_webview_focus(node_id, false);
         let focused_node = self.state.borrow().node(node_id);
         if let Some(node) = focused_node {
             if node.data().properties.contains_key("activeFocus") {
@@ -4267,6 +4551,14 @@ impl QmlEngine {
         if !self.property_tweens.is_empty() {
             return true;
         }
+        #[cfg(feature = "webview")]
+        if self
+            .webview_runtime
+            .as_ref()
+            .is_some_and(crate::webview::WebViewRuntime::has_active)
+        {
+            return true;
+        }
         self.state.borrow().nodes.values().any(|node| {
             let type_name = node.type_name();
             (type_name == "Timer" && node.property("running").as_bool().unwrap_or(false))
@@ -4276,6 +4568,403 @@ impl QmlEngine {
                     && node.property("live").as_bool().unwrap_or(true)
                     && !node.property("fragmentShader").display_string().is_empty())
         })
+    }
+
+    #[cfg(feature = "webview")]
+    pub fn set_webview_wake_callback<F>(&mut self, callback: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.webview_waker.set_callback(callback);
+    }
+
+    #[cfg(feature = "webview")]
+    pub fn set_scale_factor(&mut self, scale_factor: f64) {
+        let scale = (scale_factor as f32).clamp(0.5, 8.0);
+        if (self.webview_scale_factor as f32 - scale).abs() < f32::EPSILON {
+            return;
+        }
+        self.webview_scale_factor = scale as f64;
+        let ids: Vec<u64> = self
+            .state
+            .borrow()
+            .nodes
+            .values()
+            .filter(|node| node.type_name() == "WebView")
+            .map(QmlObject::node_id)
+            .collect();
+        if let Some(runtime) = self.webview_runtime.as_mut() {
+            for id in ids {
+                runtime.set_scale(id, scale);
+            }
+        }
+        self.scene_cache = None;
+    }
+
+    #[cfg(feature = "webview")]
+    pub fn webview_has_focus(&self) -> bool {
+        self.keyboard_focus
+            .and_then(|node_id| self.state.borrow().node(node_id))
+            .is_some_and(|node| node.type_name() == "WebView")
+    }
+
+    #[cfg(feature = "webview")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_webview_key(
+        &mut self,
+        key: &str,
+        pressed: bool,
+        shift: bool,
+        control: bool,
+        alt: bool,
+        meta: bool,
+        repeat: bool,
+    ) -> Result<bool> {
+        let Some(node_id) = self.keyboard_focus else {
+            return Ok(false);
+        };
+        let is_webview = self
+            .state
+            .borrow()
+            .node(node_id)
+            .is_some_and(|node| node.type_name() == "WebView");
+        if !is_webview {
+            return Ok(false);
+        }
+        if let Some(runtime) = self.webview_runtime.as_ref() {
+            runtime.key_event(node_id, key, pressed, shift, control, alt, meta, repeat);
+        }
+        self.pump_webviews();
+        Ok(true)
+    }
+
+    /// Spins the native web engines, applies their events to QML properties and
+    /// uploads newly rendered frames to the scene image table.
+    #[cfg(feature = "webview")]
+    pub fn pump_webviews(&mut self) {
+        if self.webview_failed {
+            return;
+        }
+        let nodes: Vec<(u64, QmlObject, PathBuf)> = self
+            .state
+            .borrow()
+            .nodes
+            .values()
+            .filter(|node| node.type_name() == "WebView")
+            .map(|node| {
+                let base_dir = node.data().component.base_dir.clone();
+                (node.node_id(), node.clone(), base_dir)
+            })
+            .collect();
+        let commands = std::mem::take(&mut self.state.borrow_mut().webview_commands);
+        let mut runtime = self.webview_runtime.take();
+        if nodes.is_empty() {
+            drop(runtime);
+            self.webview_runtime = None;
+            self.webview_images.clear();
+            self.webview_pointer = None;
+            return;
+        }
+        if runtime.is_none() {
+            match crate::webview::WebViewRuntime::new(self.webview_waker.clone()) {
+                Ok(created) => runtime = Some(created),
+                Err(error) => {
+                    self.webview_failed = true;
+                    self.status_message = Some(format!("webview: {error}"));
+                    return;
+                }
+            }
+        }
+        let rt = runtime.as_mut().expect("runtime initialized");
+        rt.spin_event_loop();
+
+        let node_ids: HashSet<u64> = nodes.iter().map(|(id, _, _)| *id).collect();
+        for id in rt.nodes() {
+            if !node_ids.contains(&id) {
+                rt.remove_view(id);
+                self.webview_images.remove(&id);
+            }
+        }
+
+        let mut newly_created = HashSet::new();
+        let mut initial_urls = HashMap::new();
+        let scale = self.webview_scale_factor as f32;
+        for (id, node, base_dir) in &nodes {
+            let initial_url = node.property("url").as_str().unwrap_or("").to_string();
+            initial_urls.insert(*id, initial_url.clone());
+            if !rt.has_view(*id) {
+                match rt.create_view(*id, scale, &initial_url, base_dir) {
+                    Ok(()) => {
+                        newly_created.insert(*id);
+                        let zoom = node.property("zoomFactor").as_f64().unwrap_or(1.0) as f32;
+                        rt.set_zoom(*id, zoom);
+                        let focused = node.property("activeFocus").as_bool().unwrap_or(false);
+                        rt.set_focused(*id, focused);
+                        rt.set_scale(*id, scale);
+                    }
+                    Err(error) => {
+                        self.webview_failed = true;
+                        self.status_message = Some(format!("webview: {error}"));
+                        self.webview_runtime = runtime;
+                        return;
+                    }
+                }
+            }
+        }
+
+        for command in commands {
+            match command {
+                WebViewCommand::Navigate { node, url } => {
+                    if newly_created.contains(&node)
+                        && initial_urls
+                            .get(&node)
+                            .is_some_and(|initial| initial == &url)
+                    {
+                        continue;
+                    }
+                    if let Some((_, _, base_dir)) = nodes.iter().find(|(id, _, _)| *id == node) {
+                        rt.load_url(node, &url, base_dir);
+                    }
+                }
+                WebViewCommand::LoadHtml {
+                    node,
+                    html,
+                    base_url,
+                } => rt.load_html(node, &html, &base_url),
+                WebViewCommand::Reload { node } => rt.reload(node),
+                WebViewCommand::Stop { node } => rt.stop(node),
+                WebViewCommand::GoBack { node } => rt.go_back(node),
+                WebViewCommand::GoForward { node } => rt.go_forward(node),
+                WebViewCommand::RunJavaScript {
+                    node,
+                    script,
+                    callback,
+                } => rt.run_javascript(node, script, callback),
+                WebViewCommand::SetZoom { node, zoom } => rt.set_zoom(node, zoom),
+            }
+        }
+        rt.spin_event_loop();
+
+        let events = rt.take_events();
+        let mut frame_nodes = Vec::new();
+        let mut pending_callbacks = Vec::new();
+        let mut status_error = None;
+        let mut changed = false;
+        {
+            let mut state = self.state.borrow_mut();
+            for event in events {
+                match event {
+                    crate::webview::WebViewEvent::NewFrameReady { node } => frame_nodes.push(node),
+                    crate::webview::WebViewEvent::UrlChanged { node, url } => {
+                        let Some(url) = rt.observe_url(node, &url) else {
+                            // `loadHtml` creates an internal `data:` document;
+                            // keep the QML-facing URL unchanged.
+                            continue;
+                        };
+                        let Some(node_obj) = state.node(node) else {
+                            continue;
+                        };
+                        let current = node_obj.property("url").display_string();
+                        if url == "about:blank" && current.is_empty() {
+                            continue;
+                        }
+                        state.suppress_webview_commands = true;
+                        let result = state.set_property_value(
+                            &node_obj,
+                            "url",
+                            Value::String(url),
+                            true,
+                            true,
+                        );
+                        state.suppress_webview_commands = false;
+                        if let Err(error) = result {
+                            status_error = Some(format!("webview: {error}"));
+                        }
+                        changed = true;
+                    }
+                    crate::webview::WebViewEvent::TitleChanged { node, title } => {
+                        let Some(node_obj) = state.node(node) else {
+                            continue;
+                        };
+                        state.suppress_webview_commands = true;
+                        let _ = state.set_property_value(
+                            &node_obj,
+                            "title",
+                            Value::String(title),
+                            true,
+                            true,
+                        );
+                        state.suppress_webview_commands = false;
+                        changed = true;
+                    }
+                    crate::webview::WebViewEvent::Progress { node, progress } => {
+                        let Some(node_obj) = state.node(node) else {
+                            continue;
+                        };
+                        state.suppress_webview_commands = true;
+                        let _ = state.set_property_value(
+                            &node_obj,
+                            "loadProgress",
+                            Value::Number(progress as f64),
+                            true,
+                            true,
+                        );
+                        state.suppress_webview_commands = false;
+                        changed = true;
+                    }
+                    crate::webview::WebViewEvent::Loading {
+                        node,
+                        status,
+                        url,
+                        error,
+                    } => {
+                        let url = rt.display_url(node, &url);
+                        let Some(node_obj) = state.node(node) else {
+                            continue;
+                        };
+                        let loading = status == 0;
+                        state.suppress_webview_commands = true;
+                        let _ = state.set_property_value(
+                            &node_obj,
+                            "loading",
+                            Value::Bool(loading),
+                            true,
+                            false,
+                        );
+                        if status == 0 {
+                            let _ = state.set_property_value(
+                                &node_obj,
+                                "loadProgress",
+                                Value::Number(0.0),
+                                true,
+                                true,
+                            );
+                        } else if status == 2 {
+                            let _ = state.set_property_value(
+                                &node_obj,
+                                "loadProgress",
+                                Value::Number(100.0),
+                                true,
+                                true,
+                            );
+                        }
+                        state.suppress_webview_commands = false;
+                        let current_url = node_obj.property("url").display_string();
+                        let request_url = if url.is_empty() { current_url } else { url };
+                        let request = Value::map([
+                            ("url", Value::String(request_url)),
+                            ("status", Value::Number(status as f64)),
+                            ("errorString", Value::String(error)),
+                        ]);
+                        state.queue_signal(node, "loadingChanged", vec![request]);
+                        changed = true;
+                    }
+                    crate::webview::WebViewEvent::History {
+                        node,
+                        can_back,
+                        can_forward,
+                    } => {
+                        let Some(node_obj) = state.node(node) else {
+                            continue;
+                        };
+                        state.suppress_webview_commands = true;
+                        let _ = state.set_property_value(
+                            &node_obj,
+                            "canGoBack",
+                            Value::Bool(can_back),
+                            true,
+                            true,
+                        );
+                        let _ = state.set_property_value(
+                            &node_obj,
+                            "canGoForward",
+                            Value::Bool(can_forward),
+                            true,
+                            true,
+                        );
+                        state.suppress_webview_commands = false;
+                        changed = true;
+                    }
+                    crate::webview::WebViewEvent::Cursor { node, shape } => {
+                        rt.set_cursor_shape(node, shape);
+                    }
+                    crate::webview::WebViewEvent::JavaScriptResult {
+                        callback: Some(callback),
+                        value,
+                        ..
+                    } => pending_callbacks.push((callback, value)),
+                    crate::webview::WebViewEvent::JavaScriptResult { .. } => {}
+                    crate::webview::WebViewEvent::Console { node, message } => {
+                        eprintln!("[webview {node}] {message}");
+                    }
+                }
+            }
+        }
+
+        for node in frame_nodes {
+            rt.mark_frame_ready(node);
+        }
+        let frames = rt.paint_ready_frames();
+        for (node, frame) in frames {
+            self.webview_images.insert(
+                node,
+                Rc::new(crate::scene::ImageData {
+                    width: frame.width,
+                    height: frame.height,
+                    pixels: frame.pixels,
+                }),
+            );
+            self.state.borrow_mut().bump_revision();
+            self.scene_cache = None;
+            changed = true;
+        }
+        self.webview_runtime = runtime;
+        if let Some(message) = status_error {
+            self.status_message = Some(message);
+        }
+        let had_callbacks = !pending_callbacks.is_empty();
+        for (callback, value) in pending_callbacks {
+            if let Err(error) =
+                js::invoke_js_callback(&mut self.context, &self.state, callback, value)
+            {
+                self.status_message = Some(format!("webview callback: {error}"));
+            }
+        }
+        if changed || had_callbacks {
+            let _ = self.flush();
+        }
+    }
+
+    #[cfg(all(feature = "renderer", feature = "webview"))]
+    fn sync_webview_geometry(&mut self, scene: &crate::scene::Scene) {
+        let scale = self.webview_scale_factor as f32;
+        let Some(runtime) = self.webview_runtime.as_mut() else {
+            return;
+        };
+        let mut visible = HashSet::new();
+        for area in &scene.input_areas {
+            if area.kind != crate::scene::InputKind::WebView {
+                continue;
+            }
+            visible.insert(area.node_id);
+            runtime.set_scale(area.node_id, scale);
+            runtime.set_visible(area.node_id, true);
+            let width = (area.bounds.width * scale).ceil() as u32;
+            let height = (area.bounds.height * scale).ceil() as u32;
+            runtime.resize(area.node_id, width.max(1), height.max(1));
+        }
+        for node in runtime.nodes() {
+            if !visible.contains(&node) {
+                runtime.set_visible(node, false);
+            }
+        }
+    }
+
+    #[cfg(feature = "webview")]
+    fn set_webview_focus(&mut self, node_id: u64, focused: bool) {
+        if let Some(runtime) = self.webview_runtime.as_mut() {
+            runtime.set_focused(node_id, focused);
+        }
     }
 
     pub fn window_properties(&self) -> WindowProperties {
@@ -4899,4 +5588,185 @@ fn shortcut_sequence_matches(
         && expected_primary == primary
         && expected_shift == shift
         && expected_alt == alt
+}
+
+#[cfg(all(test, feature = "webview"))]
+mod webview_tests {
+    use super::*;
+
+    fn find_child(root: &QmlObject, id: &str) -> QmlObject {
+        root.children()
+            .into_iter()
+            .find(|child| child.id().as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("child with id {id} exists"))
+    }
+
+    #[test]
+    fn webview_qml_methods_queue_native_commands() {
+        let mut engine = QmlEngine::new();
+        let root = engine
+            .load_str(
+                r##"import QtQuick 2.15
+import QtWebView 1.15
+Item {
+    id: root
+    width: 400
+    height: 300
+    property int callbackCount: 0
+
+    WebView {
+        id: web
+        width: 320
+        height: 200
+    }
+
+    Component.onCompleted: {
+        web.url = "https://example.test/one";
+        web.zoomFactor = 1.5;
+        web.loadHtml("<h1>Hi</h1>", "https://example.test/base/");
+        web.reload();
+        web.stop();
+        web.goBack();
+        web.goForward();
+        web.runJavaScript("1 + 1", function(value) {
+            root.callbackCount = value;
+        });
+    }
+}"##,
+            )
+            .expect("WebView document loads");
+        let web = find_child(&root, "web");
+        let commands = std::mem::take(&mut engine.state.borrow_mut().webview_commands);
+        assert_eq!(commands.len(), 8, "expected one command per QML call");
+
+        assert!(
+            matches!(&commands[0], WebViewCommand::Navigate { node, url }
+                if *node == web.node_id() && url == "https://example.test/one"),
+            "url assignment did not queue navigation"
+        );
+        assert!(
+            matches!(&commands[1], WebViewCommand::SetZoom { node, zoom }
+                if *node == web.node_id() && (*zoom - 1.5).abs() < f32::EPSILON),
+            "zoomFactor assignment did not queue a zoom update"
+        );
+        assert!(
+            matches!(&commands[2], WebViewCommand::LoadHtml { node, html, base_url }
+                if *node == web.node_id()
+                    && html == "<h1>Hi</h1>"
+                    && base_url == "https://example.test/base/"),
+            "loadHtml arguments were not forwarded"
+        );
+        assert!(
+            matches!(&commands[3], WebViewCommand::Reload { node } if *node == web.node_id()),
+            "reload() did not queue a reload"
+        );
+        assert!(
+            matches!(&commands[4], WebViewCommand::Stop { node } if *node == web.node_id()),
+            "stop() did not queue a stop"
+        );
+        assert!(
+            matches!(&commands[5], WebViewCommand::GoBack { node } if *node == web.node_id()),
+            "goBack() did not queue history navigation"
+        );
+        assert!(
+            matches!(&commands[6], WebViewCommand::GoForward { node } if *node == web.node_id()),
+            "goForward() did not queue history navigation"
+        );
+        let callback = commands
+            .iter()
+            .find_map(|command| match command {
+                WebViewCommand::RunJavaScript {
+                    script, callback, ..
+                } if script == "1 + 1" => *callback,
+                _ => None,
+            })
+            .expect("runJavaScript queued a script with a callback");
+        assert!(
+            matches!(&commands[7], WebViewCommand::RunJavaScript { .. }),
+            "runJavaScript did not queue a script"
+        );
+
+        js::invoke_js_callback(
+            &mut engine.context,
+            &engine.state,
+            callback,
+            Value::Number(2.0),
+        )
+        .expect("JavaScript callback runs");
+        engine.flush().expect("callback binding updates");
+        assert_eq!(
+            engine.get_property(&root, "callbackCount"),
+            Value::Number(2.0)
+        );
+    }
+
+    #[test]
+    fn webview_scene_paints_background_frame_and_input_area() {
+        let mut engine = QmlEngine::new();
+        let root = engine
+            .load_str(
+                r##"import QtQuick 2.15
+import QtWebView 1.15
+Item {
+    id: root
+    width: 500
+    height: 400
+
+    WebView {
+        id: web
+        x: 10
+        y: 20
+        width: 320
+        height: 200
+        backgroundColor: "#ff0000"
+    }
+}"##,
+            )
+            .expect("WebView document loads");
+        let web = find_child(&root, "web");
+        // Avoid spinning up Servo in this unit test; the scene painter works
+        // from whatever frame image the runtime has published.
+        engine.webview_failed = true;
+        engine.webview_images.insert(
+            web.node_id(),
+            Rc::new(crate::scene::ImageData {
+                width: 2,
+                height: 2,
+                pixels: [0, 255, 0, 255].repeat(4),
+            }),
+        );
+
+        let scene = engine.scene();
+        let expected = crate::scene::Rect::new(10.0, 20.0, 320.0, 200.0);
+        let area = scene
+            .input_areas
+            .iter()
+            .find(|area| {
+                area.node_id == web.node_id() && area.kind == crate::scene::InputKind::WebView
+            })
+            .expect("WebView input area is present");
+        assert_eq!(area.bounds, expected);
+        assert!(
+            scene.items.iter().any(|item| matches!(
+                item,
+                crate::scene::SceneItem::Rect {
+                    node_id,
+                    bounds,
+                    color,
+                    ..
+                } if *node_id == web.node_id()
+                    && *bounds == expected
+                    && color.to_rgba8() == [255, 0, 0, 255]
+            )),
+            "WebView background was not painted"
+        );
+        assert!(
+            scene.items.iter().any(|item| matches!(
+                item,
+                crate::scene::SceneItem::Image { node_id, bounds, .. }
+                    if *node_id == web.node_id() && *bounds == expected
+            )),
+            "WebView frame image was not painted"
+        );
+    }
 }

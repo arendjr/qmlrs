@@ -838,6 +838,12 @@ fn is_template_assignment(name: &str, nested: &ObjectDecl, parent: &ObjectDecl) 
 }
 
 fn handler_signal_name(name: &str) -> Option<String> {
+    if name == "Component.onCompleted" {
+        return Some("completed".to_string());
+    }
+    if name == "Component.onDestruction" {
+        return Some("destruction".to_string());
+    }
     if name.starts_with("on") && name.len() > 2 {
         let mut chars = name[2..].chars();
         if chars.next().is_some_and(char::is_uppercase) {

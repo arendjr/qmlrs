@@ -56,31 +56,32 @@ fn main() -> Result<()> {
 
 ### QtQuick surface
 
-| Type                                                                                                                   | Support                                                                                                              |
-| ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `Item`, `FocusScope`                                                                                                   | geometry, visibility, opacity, z-order, clipping, anchors, `rotation`, `scale`, `transform`                          |
-| `Rectangle`                                                                                                            | color, radius, border color/width, linear gradients                                                                  |
-| `Text`                                                                                                                 | shaping, wrapping, alignment, font size/family/bold/italic, color, rich-text color spans, transforms                 |
-| `Image`                                                                                                                | PNG/JPEG decoding, aspect fit/crop                                                                                   |
-| `MouseArea`                                                                                                            | press/release/click, hover, entered/exited, positionChanged, containsMouse, mouseX/mouseY, pressed (transform-aware) |
-| `Row`, `Column`, `Grid`                                                                                                | spacing, implicit sizing and child placement                                                                         |
-| `Repeater`                                                                                                             | number, array, QML `ListModel`, and Rust models                                                                      |
-| `ListView`                                                                                                             | vertical delegates, spacing, contentY, clipping, wheel scrolling                                                     |
-| `TreeView`                                                                                                             | vertical tree rows over a flat depth-first model, `indentation`, spacing, clipping, wheel scrolling                  |
-| `Flickable`                                                                                                            | `contentX`/`contentY` with clamping, implicit or explicit content extent, drag and wheel scrolling, clipping         |
-| `TextInput`, `TextEdit`                                                                                                | text, placeholder, focus, typing, shaped caret measurement, mouse/keyboard selection, viewport-limited shaping       |
-| `FileDialog`                                                                                                           | XDG portal dialog when available, embedded modal browser fallback, `OpenFile`/`SaveFile`                             |
-| `Timer`                                                                                                                | interval, repeat, running, `triggeredOnStart`, `start()` / `stop()` / `restart()`                                    |
-| `Shortcut`                                                                                                             | `sequence`/`sequences` (Ctrl/Alt/Shift/F-keys), `enabled`, `autoRepeat`, `activated`/`activatedAmbiguously`          |
-| `Window` / `ApplicationWindow`                                                                                         | native window, title, size, background color                                                                         |
-| `Component`                                                                                                            | inline delegate and reusable object templates                                                                        |
-| `Image`                                                                                                                | images loaded relative to the QML component                                                                          |
-| `NumberAnimation`, `PropertyAnimation`, `ColorAnimation`, `SequentialAnimation`, `ParallelAnimation`, `FrameAnimation` | property animation with easing, delays, loops and measured-FPS helper                                                |
-| `Rotation`, `Scale`, `Translate`                                                                                       | item transforms, singular or in a `transform` list                                                                   |
-| `Gradient`, `GradientStop`                                                                                             | vertical/horizontal multi-stop rectangle fills                                                                       |
-| `ShaderEffect`                                                                                                         | WGSL fragment shaders with `u.time` and `u.resolution` uniforms (not yet supported in web builds)                    |
-| `State`, `PropertyChanges`, `StateChangeScript`, `Transition`, `Behavior`                                              | named states with `when`/`extend`/scripts, animated transitions and behaviors                                        |
-| `QtObject`, `Loader`, `Connections`                                                                                    | registered types; only `QtObject` is behavioral today                                                                |
+| Type                                                                                                                   | Support                                                                                                                                                                              |
+| ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Item`, `FocusScope`                                                                                                   | geometry, visibility, opacity, z-order, clipping, anchors, `rotation`, `scale`, `transform`                                                                                          |
+| `Rectangle`                                                                                                            | color, radius, border color/width, linear gradients                                                                                                                                  |
+| `Text`                                                                                                                 | shaping, wrapping, alignment, font size/family/bold/italic, color, rich-text color spans, transforms                                                                                 |
+| `Image`                                                                                                                | PNG/JPEG decoding, aspect fit/crop                                                                                                                                                   |
+| `MouseArea`                                                                                                            | press/release/click, hover, entered/exited, positionChanged, containsMouse, mouseX/mouseY, pressed (transform-aware)                                                                 |
+| `Row`, `Column`, `Grid`                                                                                                | spacing, implicit sizing and child placement                                                                                                                                         |
+| `Repeater`                                                                                                             | number, array, QML `ListModel`, and Rust models                                                                                                                                      |
+| `ListView`                                                                                                             | vertical delegates, spacing, contentY, clipping, wheel scrolling                                                                                                                     |
+| `TreeView`                                                                                                             | vertical tree rows over a flat depth-first model, `indentation`, spacing, clipping, wheel scrolling                                                                                  |
+| `Flickable`                                                                                                            | `contentX`/`contentY` with clamping, implicit or explicit content extent, drag and wheel scrolling, clipping                                                                         |
+| `TextInput`, `TextEdit`                                                                                                | text, placeholder, focus, typing, shaped caret measurement, mouse/keyboard selection, viewport-limited shaping                                                                       |
+| `FileDialog`                                                                                                           | XDG portal dialog when available, embedded modal browser fallback, `OpenFile`/`SaveFile`                                                                                             |
+| `WebView`                                                                                                              | Servo-backed native web view (optional `webview` feature) and `<iframe>` on web; navigation, `loadHtml`, `runJavaScript`, zoom and signals; see [`docs/WEBVIEW.md`](docs/WEBVIEW.md) |
+| `Timer`                                                                                                                | interval, repeat, running, `triggeredOnStart`, `start()` / `stop()` / `restart()`                                                                                                    |
+| `Shortcut`                                                                                                             | `sequence`/`sequences` (Ctrl/Alt/Shift/F-keys), `enabled`, `autoRepeat`, `activated`/`activatedAmbiguously`                                                                          |
+| `Window` / `ApplicationWindow`                                                                                         | native window, title, size, background color                                                                                                                                         |
+| `Component`                                                                                                            | inline delegate and reusable object templates                                                                                                                                        |
+| `Image`                                                                                                                | images loaded relative to the QML component                                                                                                                                          |
+| `NumberAnimation`, `PropertyAnimation`, `ColorAnimation`, `SequentialAnimation`, `ParallelAnimation`, `FrameAnimation` | property animation with easing, delays, loops and measured-FPS helper                                                                                                                |
+| `Rotation`, `Scale`, `Translate`                                                                                       | item transforms, singular or in a `transform` list                                                                                                                                   |
+| `Gradient`, `GradientStop`                                                                                             | vertical/horizontal multi-stop rectangle fills                                                                                                                                       |
+| `ShaderEffect`                                                                                                         | WGSL fragment shaders with `u.time` and `u.resolution` uniforms (not yet supported in web builds)                                                                                    |
+| `State`, `PropertyChanges`, `StateChangeScript`, `Transition`, `Behavior`                                              | named states with `when`/`extend`/scripts, animated transitions and behaviors                                                                                                        |
+| `QtObject`, `Loader`, `Connections`                                                                                    | registered types; only `QtObject` is behavioral today                                                                                                                                |
 
 ### Animations
 
@@ -490,10 +491,17 @@ cargo run -- web examples/counter
 ```
 
 Available projects: `animations`, `counter`, `gallery`, `gradients`, `jsimport`,
-`ownership`, `shaders`, `states`, `texttransforms`, `todo`, and `transforms`.
+`ownership`, `shaders`, `states`, `texttransforms`, `todo`, `transforms`, and
+`webview`.
 
 The todo example uses a Rust `ListModel` and `QObject` backend behind a QML
 `ListView`; the same `backend.rs` drives the native engine and the wasm bundle.
+
+The webview example renders an inline HTML page in a `WebView` and demonstrates
+navigation, progress, titles, `loadHtml` and `runJavaScript`. Native builds use
+Servo; web builds use an `<iframe>`. See
+[`docs/WEBVIEW.md`](docs/WEBVIEW.md) for the feature-gating details and the
+behavioral differences between the two engines.
 
 ## Architecture
 
@@ -525,6 +533,8 @@ The Rust layers are:
   and ES/Qt-style JavaScript module loading.
 - `scene.rs`: layout, anchors, text measurement and scene generation.
 - `renderer.rs`: wgpu pipelines, glyph atlas, images and headless readback.
+- `webview.rs`: native `WebView` runtime backed by Servo and offscreen software
+  rendering (optional `webview` feature).
 - `window.rs`: winit event loop and surface management.
 - `project.rs`: `qml-project.toml` loading plus native/wasm host generation.
 - `precompile.rs`: native build-time QML precompiler and embedded-data decoder.
