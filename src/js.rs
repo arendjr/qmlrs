@@ -294,6 +294,12 @@ pub(crate) fn install_prelude(context: &mut Context) -> Result<()> {
     globalThis.ListView = { Vertical: 0, Horizontal: 1 };
     globalThis.MouseArea = { LeftButton: 1, RightButton: 2, MiddleButton: 4 };
     globalThis.FileDialog = { OpenFile: 0, OpenFiles: 1, SaveFile: 2 };
+    globalThis.SystemPalette = { Active: 0, Inactive: 1, Disabled: 2 };
+    globalThis.TextInput = {
+        Normal: 0, NoEcho: 1, Password: 2, PasswordEchoOnEdit: 3,
+        AlignLeft: 1, AlignRight: 2, AlignHCenter: 4, AlignJustify: 8,
+        AlignTop: 0x20, AlignBottom: 0x40, AlignVCenter: 0x80, AlignCenter: 0x84
+    };
     globalThis.WebView = {
         LoadStartedStatus: 0,
         LoadStoppedStatus: 1,
@@ -1398,7 +1404,11 @@ fn object_property_to_js(
             let count = model.borrow().rows.len();
             Ok(JsValue::from(count as f64))
         }
-        "anchors" | "font" | "border" | "sourceSize" | "settings" => {
+        name if matches!(
+            name,
+            "anchors" | "font" | "border" | "sourceSize" | "settings"
+        ) || (name == "palette" && !object.data().properties.contains_key("palette")) =>
+        {
             let bridge = cached_group_bridge(context, state, object, name)?;
             Ok(bridge.into())
         }

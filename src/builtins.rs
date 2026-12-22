@@ -1,5 +1,6 @@
 use crate::object::{PropertyMap, PropertySlot};
 use crate::parser::PropertyKind;
+use crate::theme::{Palette, PALETTE_ROLES};
 use crate::value::{Color, Value};
 
 pub(crate) fn is_builtin(type_name: &str) -> bool {
@@ -51,6 +52,8 @@ pub(crate) fn is_builtin(type_name: &str) -> bool {
             | "Transition"
             | "Behavior"
             | "WebView"
+            | "Control"
+            | "SystemPalette"
     )
 }
 
@@ -133,6 +136,34 @@ pub(crate) fn default_properties(type_name: &str) -> PropertyMap {
             props.insert("count".into(), number(0.0));
         }
         "ListElement" | "QtObject" | "Component" => {}
+        "SystemPalette" => {
+            let palette = Palette::light();
+            for role in PALETTE_ROLES {
+                if let Some(value) = palette.role(role) {
+                    props.insert((*role).into(), color(value));
+                }
+            }
+            props.insert("colorGroup".into(), number(0.0));
+        }
+        "Control" => {
+            add_item_defaults(&mut props);
+            add_palette_defaults(&mut props);
+            add_control_font_defaults(&mut props);
+            props.insert("padding".into(), number(0.0));
+            props.insert("leftPadding".into(), number(0.0));
+            props.insert("rightPadding".into(), number(0.0));
+            props.insert("topPadding".into(), number(0.0));
+            props.insert("bottomPadding".into(), number(0.0));
+            props.insert("horizontalPadding".into(), number(0.0));
+            props.insert("verticalPadding".into(), number(0.0));
+            props.insert("spacing".into(), number(0.0));
+            props.insert("hoverEnabled".into(), boolean(false));
+            props.insert("hovered".into(), boolean(false));
+            props.insert("pressed".into(), boolean(false));
+            props.insert("focus".into(), boolean(false));
+            props.insert("activeFocus".into(), boolean(false));
+            props.insert("wheelEnabled".into(), boolean(false));
+        }
         "Timer" => {
             props.insert("interval".into(), number(1000.0));
             props.insert("repeat".into(), boolean(false));
@@ -468,6 +499,24 @@ fn add_item_defaults(props: &mut PropertyMap) {
     props.insert("anchors.topMargin".into(), number(0.0));
     props.insert("anchors.bottomMargin".into(), number(0.0));
     props.insert("anchors.margins".into(), number(0.0));
+}
+
+fn add_palette_defaults(props: &mut PropertyMap) {
+    let palette = Palette::light();
+    for role in PALETTE_ROLES {
+        if let Some(value) = palette.role(role) {
+            props.insert(format!("palette.{role}"), color(value));
+        }
+    }
+}
+
+fn add_control_font_defaults(props: &mut PropertyMap) {
+    props.insert("font.pixelSize".into(), number(16.0));
+    props.insert("font.family".into(), string("sans-serif"));
+    props.insert("font.bold".into(), boolean(false));
+    props.insert("font.italic".into(), boolean(false));
+    props.insert("font.weight".into(), number(400.0));
+    props.insert("font.letterSpacing".into(), number(0.0));
 }
 
 /// Default properties shared by every visual item.  Application-defined QML

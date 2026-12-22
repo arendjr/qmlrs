@@ -598,7 +598,7 @@ fn ownership_example_covers_live_state_bindings_and_animation_restoration() {
 #[test]
 fn gallery_example_loads_image_and_repeater_grid() {
     let mut engine = engine();
-    engine
+    let root = engine
         .load_file("examples/gallery/Main.qml")
         .expect("gallery sample loads");
     let scene = engine.scene();
@@ -607,6 +607,34 @@ fn gallery_example_loads_image_and_repeater_grid() {
         .iter()
         .any(|item| matches!(item, qmlrs::SceneItem::Image { .. })));
     assert!(scene.items.len() > 20);
+    assert!(text_bounds(&scene, "High-level controls").is_some());
+    assert!(text_bounds(&scene, "Low-level primitives").is_some());
+    assert!(text_bounds(&scene, "Grid + Repeater").is_some());
+    assert!(text_bounds(&scene, "Hover me").is_some());
+    assert!(text_bounds(&scene, "Click me").is_some());
+
+    let button = find_by_id(&root, "clickButton").expect("gallery Button exists");
+    let mouse = button
+        .children()
+        .into_iter()
+        .find(|child| child.type_name() == "MouseArea")
+        .expect("gallery Button MouseArea exists");
+    let area = engine
+        .scene()
+        .input_areas
+        .iter()
+        .find(|area| area.node_id == mouse.node_id())
+        .cloned()
+        .expect("gallery Button input area exists");
+    let x = area.bounds.center_x();
+    let y = area.bounds.center_y();
+    engine.pointer_pressed(x, y).unwrap();
+    engine.pointer_released(x, y).unwrap();
+    assert_eq!(engine.get_property(&root, "clicks"), Value::Number(1.0));
+    assert!(
+        text_bounds_containing(&engine.scene(), "Clicked 1×").is_some(),
+        "gallery Button label did not update"
+    );
 }
 
 struct SampleModel;

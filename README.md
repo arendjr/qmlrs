@@ -74,6 +74,8 @@ fn main() -> Result<()> {
 | `Timer`                                                                                                                | interval, repeat, running, `triggeredOnStart`, `start()` / `stop()` / `restart()`                                                                                                    |
 | `Shortcut`                                                                                                             | `sequence`/`sequences` (Ctrl/Alt/Shift/F-keys), `enabled`, `autoRepeat`, `activated`/`activatedAmbiguously`                                                                          |
 | `Window` / `ApplicationWindow`                                                                                         | native window, title, size, background color                                                                                                                                         |
+| `Control`, `Label`, `Button`, `CheckBox`, `TextField`                                                                  | embedded Basic-style `QtQuick.Controls` subset: `palette`, `font`, padding, hover/press/checked state, `clicked`/`toggled`/`accepted`, Tab focus traversal                           |
+| `SystemPalette`                                                                                                        | system colours from KDE `kdeglobals` on native Linux, neutral light fallback elsewhere and `prefers-color-scheme` on web                                                             |
 | `Component`                                                                                                            | inline delegate and reusable object templates                                                                                                                                        |
 | `Image`                                                                                                                | images loaded relative to the QML component                                                                                                                                          |
 | `NumberAnimation`, `PropertyAnimation`, `ColorAnimation`, `SequentialAnimation`, `ParallelAnimation`, `FrameAnimation` | property animation with easing, delays, loops and measured-FPS helper                                                                                                                |
@@ -82,6 +84,25 @@ fn main() -> Result<()> {
 | `ShaderEffect`                                                                                                         | WGSL fragment shaders with `u.time` and `u.resolution` uniforms (not yet supported in web builds)                                                                                    |
 | `State`, `PropertyChanges`, `StateChangeScript`, `Transition`, `Behavior`                                              | named states with `when`/`extend`/scripts, animated transitions and behaviors                                                                                                        |
 | `QtObject`, `Loader`, `Connections`                                                                                    | registered types; only `QtObject` is behavioral today                                                                                                                                |
+
+### System theme and QtQuick.Controls
+
+`Control` and `SystemPalette` are built-in types. `Label`, `Button`, `CheckBox`
+and `TextField` are implemented in embedded QML (`src/qml/controls/`) using the
+same `Control` palette, font and padding properties as Qt. Native builds read
+the active KDE colours and UI font from `kdeglobals` (with `QMLRS_KDE_CONFIG`
+overriding the path and `.colors` scheme files used when only a scheme name is
+present); other systems get a neutral light palette. The web runtime selects a
+dark palette when `prefers-color-scheme: dark` matches.
+
+The Controls subset is intentionally small for now. Popups, menus, dialogs,
+`ComboBox`, `Slider`, `ScrollView`, `QtQuick.Layouts`, style injection through
+`background`/`contentItem`, and icon themes are not implemented; `Button` and
+`CheckBox` expose `pressed`/`hovered`/`checked` properties and
+`clicked`/`toggled` signals, but do not yet expose Qt's separate `pressed()` and
+`released()` signals. Theme changes are read when an engine is created; live
+reloading and matching KDE's Breeze QML style plugin and window decorations are
+follow-up work.
 
 ### Animations
 
@@ -603,14 +624,17 @@ particular, the following are not yet implemented:
 - `AnchorChanges` and `ParentChange`
 - `ShaderEffect` clipping (the clip rectangle is stored in the scene but not
   applied to shader output)
-- `QtQuick.Controls`, `QtQuick.Layouts`, and most specialized QtQuick types
+- most of `QtQuick.Controls` and `QtQuick.Layouts` (only the embedded `Label`,
+  `Button`, `CheckBox` and `TextField` subset is available), plus popups, menus,
+  icon themes and most specialized QtQuick types
 - `qmldir`/plugin modules, package-style bare specifier resolution, and the
   legacy `Qt.include()` function
 - reactive QML bindings on imported JavaScript module variables (namespace
   reads are live, but module mutations do not dirty QML bindings)
 - model grouping in `DelegateModel`, `ObjectModel` rows, and virtualized
   ListView item reuse
-- accessibility, focus traversal, drag/drop, and platform-native dialogs
+- accessibility, general focus traversal (Tab traversal covers buttons, check boxes
+  and text inputs), drag/drop, and platform-native dialogs
 - rich text, copy/paste clipboard integration, IME input, word double-click
   selection, vertical caret movement, and bidirectional text/grapheme editing
 - web `ShaderEffect` execution (the DOM backend falls back to the declared

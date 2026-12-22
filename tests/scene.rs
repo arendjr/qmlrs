@@ -489,7 +489,7 @@ fn unknown_types_render_placeholders_in_lenient_mode() {
     let mut engine = QmlEngine::new();
     let strict = engine.load_str(
         r##"import QtQuick.Controls 2.15
-Button { text: "OK" }"##,
+NativeButton { text: "OK" }"##,
     );
     assert!(matches!(strict, Err(qmlrs::Error::UnknownType(_))));
 
@@ -502,7 +502,7 @@ Button { text: "OK" }"##,
                 width: 240
                 height: 120
                 color: "#101820"
-                Button {
+                NativeButton {
                     id: button
                     x: 10
                     y: 12
@@ -519,7 +519,7 @@ Button { text: "OK" }"##,
         .into_iter()
         .find(|child| child.id().as_deref() == Some("button"))
         .expect("placeholder child");
-    assert_eq!(button.type_name(), "Button");
+    assert_eq!(button.type_name(), "NativeButton");
     assert_eq!(button.property("text"), qmlrs::Value::String("OK".into()));
 
     let scene = engine.scene();
@@ -527,7 +527,7 @@ Button { text: "OK" }"##,
         .items
         .iter()
         .find_map(|item| match item {
-            SceneItem::Text { text, .. } if text.text == "Button (placeholder)" => Some(text),
+            SceneItem::Text { text, .. } if text.text == "NativeButton (placeholder)" => Some(text),
             _ => None,
         })
         .expect("placeholder label");

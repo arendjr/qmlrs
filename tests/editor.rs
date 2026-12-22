@@ -1715,7 +1715,7 @@ Window {
         color: "#336699"
     }
 
-    Button {
+    NativeButton {
         id: nativeButton
         x: 20
         y: 80
@@ -1772,7 +1772,7 @@ Window {
         rows.iter().any(|row| matches!(
             row,
             Value::Map(values)
-                if values.get("type") == Some(&Value::String("Button".into()))
+                if values.get("type") == Some(&Value::String("NativeButton".into()))
                     && values.get("id") == Some(&Value::String("nativeButton".into()))
         )),
         "placeholder component missing from the hierarchy: {rows:?}"
@@ -1787,7 +1787,7 @@ Window {
         .unwrap();
     assert_eq!(
         engine.get_property(&root, "selectedType"),
-        Value::String("Button".into())
+        Value::String("NativeButton".into())
     );
     assert_eq!(
         engine.get_property(&root, "selectedId"),

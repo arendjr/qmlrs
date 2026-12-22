@@ -123,6 +123,21 @@ const QmlRs = (() => {
   globalThis.ListView = { Vertical: 0, Horizontal: 1 };
   globalThis.MouseArea = { LeftButton: 1, RightButton: 2, MiddleButton: 4 };
   globalThis.FileDialog = { OpenFile: 0, OpenFiles: 1, SaveFile: 2 };
+  globalThis.SystemPalette = { Active: 0, Inactive: 1, Disabled: 2 };
+  globalThis.TextInput = {
+    Normal: 0,
+    NoEcho: 1,
+    Password: 2,
+    PasswordEchoOnEdit: 3,
+    AlignLeft: 1,
+    AlignRight: 2,
+    AlignHCenter: 4,
+    AlignJustify: 8,
+    AlignTop: 0x20,
+    AlignBottom: 0x40,
+    AlignVCenter: 0x80,
+    AlignCenter: 0x84,
+  };
   const WEBVIEW_STARTED = 0;
   const WEBVIEW_STOPPED = 1;
   const WEBVIEW_SUCCEEDED = 2;
@@ -213,6 +228,7 @@ const QmlRs = (() => {
     "ApplicationWindow",
     "ShaderEffect",
     "WebView",
+    "Control",
   ]);
   const POSITIONERS = new Set(["Row", "Column", "Grid"]);
   const ANIMATIONS = new Set([
@@ -568,6 +584,14 @@ const QmlRs = (() => {
       return false;
     }
 
+    hasGroup(name) {
+      const prefix = name + ".";
+      for (const key of Object.keys(this.props)) {
+        if (key.startsWith(prefix)) return true;
+      }
+      return false;
+    }
+
     get(name) {
       if (name === "__qmlNode") return this;
       if (name === "parent") return this.parent ? this.parent.proxy : null;
@@ -585,9 +609,11 @@ const QmlRs = (() => {
         return { __qmlNode: this, __anchorEdge: name };
       }
       if (name === "implicitWidth") {
+        track(this, "implicitWidth");
         return this.measuredWidth || Number(this.props.implicitWidth) || 0;
       }
       if (name === "implicitHeight") {
+        track(this, "implicitHeight");
         return this.measuredHeight || Number(this.props.implicitHeight) || 0;
       }
       if (name === "width") {
@@ -663,7 +689,7 @@ const QmlRs = (() => {
         name === "font" ||
         name === "border" ||
         name === "sourceSize" ||
-        this.has(name + ".")
+        this.hasGroup(name)
       ) {
         return this.group(name);
       }
@@ -1520,14 +1546,27 @@ const QmlRs = (() => {
 
   function effectiveWidth(node) {
     if (node.props.width > 0 || node.bindings.has("width")) return Number(node.props.width) || 0;
-    return node.measuredWidth || 0;
+    if (node.measuredWidth > 0) return node.measuredWidth;
+    return Number(node.props.implicitWidth) || 0;
   }
 
   function effectiveHeight(node) {
     if (node.props.height > 0 || node.bindings.has("height")) {
       return Number(node.props.height) || 0;
     }
-    return node.measuredHeight || 0;
+    if (node.measuredHeight > 0) return node.measuredHeight;
+    return Number(node.props.implicitHeight) || 0;
+  }
+
+  function setMeasured(node, width, height) {
+    if (node.measuredWidth !== width) {
+      node.measuredWidth = width;
+      notify(node, "implicitWidth");
+    }
+    if (node.measuredHeight !== height) {
+      node.measuredHeight = height;
+      notify(node, "implicitHeight");
+    }
   }
 
   function measureText(node) {
@@ -1556,8 +1595,7 @@ const QmlRs = (() => {
     if (!width) width = value.length * size * 0.55;
     const lineHeight = size * 1.25 * (Number(node.props.lineHeight) || 1);
     const lines = Math.max(1, value.split("\n").length);
-    node.measuredWidth = Math.ceil(width);
-    node.measuredHeight = Math.ceil(lineHeight * lines);
+    setMeasured(node, Math.ceil(width), Math.ceil(lineHeight * lines));
   }
 
   function computeSizes(node) {
@@ -1845,11 +1883,12 @@ const QmlRs = (() => {
   }
 
   function layoutWithBindings() {
-    layoutAll();
-    if (dirtyBindings.size) {
-      flushBindings();
+    for (let pass = 0; pass < 8; pass += 1) {
       layoutAll();
+      if (!dirtyBindings.size) return;
+      flushBindings();
     }
+    layoutAll();
   }
 
   function layoutAll() {
@@ -2208,6 +2247,13 @@ const QmlRs = (() => {
     }
   }
 
+  function isEffectivelyEnabled(node) {
+    for (let current = node; current; current = current.parent) {
+      if (current.props.enabled === false) return false;
+    }
+    return true;
+  }
+
   function renderMouseArea(node, element, style) {
     style.background = "transparent";
     // Qt.NoButton makes a MouseArea hover-only.  The overlay must not block
@@ -2249,6 +2295,7 @@ const QmlRs = (() => {
       if (node.props.hoverEnabled) node.emit("positionChanged", mouse);
     });
     element.addEventListener("pointerdown", (event) => {
+      if (!isEffectivelyEnabled(node)) return;
       node._pointerDown = true;
       const mouse = mouseEvent(node, element, event);
       node.store("mouseX", mouse.x);
@@ -2259,7 +2306,7 @@ const QmlRs = (() => {
       event.stopPropagation();
     });
     element.addEventListener("pointerup", (event) => {
-      const wasDown = node._pointerDown;
+      const wasDown = node._pointerDown && isEffectivelyEnabled(node);
       node._pointerDown = false;
       const mouse = mouseEvent(node, element, event);
       node.store("mouseX", mouse.x);
@@ -3315,9 +3362,56 @@ const QmlRs = (() => {
     requestFlush();
   }
 
+  function applyWebSystemPalette() {
+    let dark = false;
+    try {
+      if (typeof globalThis.matchMedia === "function") {
+        dark = globalThis.matchMedia("(prefers-color-scheme: dark)").matches;
+      }
+    } catch (_) {
+      dark = false;
+    }
+    if (!dark) return;
+    const roles = {
+      window: "rgb(32,35,38)",
+      windowText: "rgb(252,252,252)",
+      base: "rgb(20,22,24)",
+      alternateBase: "rgb(29,31,34)",
+      toolTipBase: "rgb(41,44,48)",
+      toolTipText: "rgb(252,252,252)",
+      placeholderText: "rgb(161,169,177)",
+      text: "rgb(252,252,252)",
+      button: "rgb(41,44,48)",
+      buttonText: "rgb(252,252,252)",
+      brightText: "rgb(255,255,255)",
+      light: "rgb(148,150,152)",
+      midlight: "rgb(94,97,100)",
+      dark: "rgb(35,37,41)",
+      mid: "rgb(66,69,73)",
+      shadow: "rgb(29,31,34)",
+      highlight: "rgb(108,83,166)",
+      highlightedText: "rgb(255,255,255)",
+      accent: "rgb(146,110,228)",
+      link: "rgb(209,199,242)",
+      linkVisited: "rgb(155,89,182)",
+    };
+    for (const [typeName, prefix] of [
+      ["Control", "palette."],
+      ["SystemPalette", ""],
+    ]) {
+      const target = defaults[typeName];
+      if (!target) continue;
+      for (const [role, value] of Object.entries(roles)) {
+        const key = prefix + role;
+        if (key in target) target[key] = value;
+      }
+    }
+  }
+
   function run(options) {
     components = options.components || {};
     defaults = options.defaults || {};
+    applyWebSystemPalette();
     wasmExports = options.wasm || null;
     wasmContext = wasmExports ? installWasmBackend(wasmExports) : null;
     documentRoot = globalThis.document ? globalThis.document.getElementById("qmlrs-root") : null;

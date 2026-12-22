@@ -22,6 +22,7 @@
 mod builtins;
 mod component;
 mod components;
+mod embedded;
 #[cfg(feature = "engine")]
 mod engine;
 mod error;
@@ -39,6 +40,7 @@ mod parser;
 #[cfg(feature = "engine")]
 mod precompile;
 mod richtext;
+mod theme;
 mod value;
 
 #[cfg(feature = "compiler")]

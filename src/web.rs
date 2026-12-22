@@ -278,11 +278,15 @@ struct NodeContext {
 }
 
 impl Compiler {
-    /// Compile a component that ships inside qmlrs (currently `FileDialog`).
+    /// Compile a component that ships inside qmlrs (`FileDialog` and the
+    /// embedded Qt Quick Controls subset).
     fn compile_embedded(&mut self, type_name: &str) -> Result<Option<usize>> {
-        let source = match type_name {
-            "FileDialog" => include_str!("qml/FileDialog.qml"),
-            _ => return Ok(None),
+        let source = if type_name == "FileDialog" {
+            include_str!("qml/FileDialog.qml")
+        } else if let Some(source) = crate::embedded::controls_source(type_name) {
+            source
+        } else {
+            return Ok(None);
         };
         let key = self
             .project_dir

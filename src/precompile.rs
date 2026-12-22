@@ -632,9 +632,12 @@ mod build {
         }
 
         fn compile_embedded(&mut self, type_name: &str) -> Result<bool> {
-            let source = match type_name {
-                "FileDialog" => include_str!("qml/FileDialog.qml"),
-                _ => return Ok(false),
+            let source = if type_name == "FileDialog" {
+                include_str!("qml/FileDialog.qml")
+            } else if let Some(source) = crate::embedded::controls_source(type_name) {
+                source
+            } else {
+                return Ok(false);
             };
             if self.embedded_by_name.contains_key(type_name) {
                 return Ok(true);

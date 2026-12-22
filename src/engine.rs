@@ -666,7 +666,8 @@ pub struct QmlEngine {
     source_file: Option<PathBuf>,
     search_paths: Vec<PathBuf>,
     component_cache: HashMap<PathBuf, Rc<ComponentFile>>,
-    embedded_components: HashMap<&'static str, Rc<ComponentFile>>,
+    embedded_components: HashMap<String, Rc<ComponentFile>>,
+    theme: crate::theme::Theme,
     precompiled: Option<Rc<PrecompiledRuntime>>,
     custom_components: HashMap<String, CustomComponent>,
     js_module_cache: HashMap<PathBuf, JsObject>,
@@ -798,6 +799,7 @@ impl QmlEngine {
             search_paths: Vec::new(),
             component_cache: HashMap::new(),
             embedded_components: HashMap::new(),
+            theme: crate::theme::system_theme(),
             precompiled: None,
             custom_components: HashMap::new(),
             js_module_cache: HashMap::new(),
@@ -1349,10 +1351,10 @@ impl QmlEngine {
         parent: Option<&QmlObject>,
     ) -> Result<QmlObject> {
         let type_name = decl.type_name.clone();
-        if let Some(file_decl) = self.resolve_embedded_type(&type_name)? {
+        if let Some((file_decl, embedded_path)) = self.resolve_embedded_type(&type_name)? {
             let file_component = ComponentInstance::new(
                 component.base_dir.clone(),
-                Some(PathBuf::from("<qmlrs>/FileDialog.qml")),
+                Some(embedded_path),
                 Some(component.clone()),
             );
             self.install_js_imports(&file_decl.imports, &component.base_dir, &file_component)?;
@@ -1420,6 +1422,9 @@ impl QmlEngine {
                     PropertySlot::new(value.clone(), builtins::kind_for_value(value)),
                 );
             }
+        }
+        if !is_placeholder && !is_custom {
+            self.apply_theme_defaults(&type_name, &mut properties);
         }
 
         let id = self.state.borrow_mut().allocate_node_id();
@@ -1865,35 +1870,100 @@ impl QmlEngine {
         Ok(module)
     }
 
-    /// Resolve runtime-provided components such as `FileDialog`.
+    /// Resolve runtime-provided components such as `FileDialog` and the
+    /// embedded Qt Quick Controls subset.
     ///
     /// These are compiled into the qmlrs binary so applications can use the
     /// type without shipping (or importing) an extra QML file.
-    fn resolve_embedded_type(&mut self, type_name: &str) -> Result<Option<Rc<ComponentFile>>> {
+    fn resolve_embedded_type(
+        &mut self,
+        type_name: &str,
+    ) -> Result<Option<(Rc<ComponentFile>, PathBuf)>> {
         if let Some(precompiled) = &self.precompiled {
-            return Ok(precompiled.embedded.get(type_name).cloned());
+            return Ok(precompiled.embedded.get(type_name).cloned().map(|file| {
+                (
+                    file,
+                    PathBuf::from("<qmlrs>").join(format!("{type_name}.qml")),
+                )
+            }));
         }
         #[cfg(feature = "file-dialog")]
-        {
-            let (key, source) = match type_name {
-                "FileDialog" => ("FileDialog", include_str!("qml/FileDialog.qml")),
-                _ => return Ok(None),
-            };
+        if type_name == "FileDialog" {
+            let key = "FileDialog";
             if let Some(file) = self.embedded_components.get(key) {
-                return Ok(Some(file.clone()));
+                return Ok(Some((
+                    file.clone(),
+                    PathBuf::from("<qmlrs>/FileDialog.qml"),
+                )));
+            }
+            let document = parser::parse_document(include_str!("qml/FileDialog.qml"))?;
+            let file = Rc::new(ComponentFile {
+                decl: Rc::new(document.root),
+                imports: document.imports,
+            });
+            self.embedded_components
+                .insert(key.to_string(), file.clone());
+            return Ok(Some((file, PathBuf::from("<qmlrs>/FileDialog.qml"))));
+        }
+        #[cfg(feature = "qml-parser")]
+        if let Some(source) = crate::embedded::controls_source(type_name) {
+            if let Some(file) = self.embedded_components.get(type_name) {
+                return Ok(Some((
+                    file.clone(),
+                    crate::embedded::controls_path(type_name),
+                )));
             }
             let document = parser::parse_document(source)?;
             let file = Rc::new(ComponentFile {
                 decl: Rc::new(document.root),
                 imports: document.imports,
             });
-            self.embedded_components.insert(key, file.clone());
-            Ok(Some(file))
+            self.embedded_components
+                .insert(type_name.to_string(), file.clone());
+            return Ok(Some((file, crate::embedded::controls_path(type_name))));
         }
-        #[cfg(not(feature = "file-dialog"))]
-        {
-            let _ = type_name;
-            Ok(None)
+        let _ = type_name;
+        Ok(None)
+    }
+
+    fn apply_theme_defaults(&self, type_name: &str, properties: &mut crate::object::PropertyMap) {
+        let palette = &self.theme.palette;
+        match type_name {
+            "SystemPalette" => {
+                for role in crate::theme::PALETTE_ROLES {
+                    if let Some(value) = palette.role(role) {
+                        properties.insert(
+                            (*role).to_string(),
+                            PropertySlot::new(Value::Color(value), PropertyKind::Color),
+                        );
+                    }
+                }
+            }
+            "Control" => {
+                for role in crate::theme::PALETTE_ROLES {
+                    if let Some(value) = palette.role(role) {
+                        properties.insert(
+                            format!("palette.{role}"),
+                            PropertySlot::new(Value::Color(value), PropertyKind::Color),
+                        );
+                    }
+                }
+                properties.insert(
+                    "font.family".into(),
+                    PropertySlot::new(
+                        Value::String(self.theme.font.family.clone()),
+                        PropertyKind::String,
+                    ),
+                );
+                properties.insert(
+                    "font.pixelSize".into(),
+                    PropertySlot::new(
+                        Value::Number(self.theme.font.pixel_size as f64),
+                        PropertyKind::Real,
+                    ),
+                );
+            }
+            _ => {}
         }
     }
 
@@ -3668,10 +3738,13 @@ impl QmlEngine {
         };
         match area.kind {
             InputKind::MouseArea => {
-                self.clear_focus()?;
                 let Some(node) = self.state.borrow().node(area.node_id) else {
                     return Ok(false);
                 };
+                match focusable_control_ancestor(&node) {
+                    Some(control) => self.focus_node(control.node_id())?,
+                    None => self.clear_focus()?,
+                }
                 let (local_x, local_y) = area.transform.inverse().apply(x, y);
                 self.set_mouse_position(&node, local_x - area.bounds.x, local_y - area.bounds.y)?;
                 self.pointer_target = Some(area.node_id);
@@ -4214,6 +4287,67 @@ impl QmlEngine {
     }
 
     #[cfg(feature = "renderer")]
+    fn focus_next(&mut self, backwards: bool) -> Result<bool> {
+        let Some(root) = self.root.clone() else {
+            return Ok(false);
+        };
+        let mut nodes = Vec::new();
+        collect_focusable(&root, true, &mut nodes);
+        if nodes.is_empty() {
+            self.clear_focus()?;
+            return Ok(false);
+        }
+        let current = self
+            .keyboard_focus
+            .and_then(|id| nodes.iter().position(|node| node.node_id() == id));
+        let next = match current {
+            Some(index) if backwards => (index + nodes.len() - 1) % nodes.len(),
+            Some(index) => (index + 1) % nodes.len(),
+            None if backwards => nodes.len() - 1,
+            None => 0,
+        };
+        self.focus_node(nodes[next].node_id())?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "renderer")]
+    fn activate_control(&mut self, node: &QmlObject) -> Result<()> {
+        let (checkable, checked, has_clicked, has_toggled) = {
+            let data = node.data();
+            (
+                data.property("checkable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                data.property("checked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                data.declared_signals.contains_key("clicked"),
+                data.declared_signals.contains_key("toggled"),
+            )
+        };
+        if checkable {
+            self.state.borrow_mut().set_property_value(
+                node,
+                "checked",
+                Value::Bool(!checked),
+                false,
+                true,
+            )?;
+            if has_toggled {
+                self.state
+                    .borrow_mut()
+                    .queue_signal(node.node_id(), "toggled", Vec::new());
+            }
+        }
+        if has_clicked {
+            self.state
+                .borrow_mut()
+                .queue_signal(node.node_id(), "clicked", Vec::new());
+        }
+        self.flush()
+    }
+
+    #[cfg(feature = "renderer")]
     pub fn clear_focus(&mut self) -> Result<()> {
         let Some(node_id) = self.keyboard_focus.take() else {
             return Ok(());
@@ -4370,6 +4504,15 @@ impl QmlEngine {
         shift: bool,
         control: bool,
     ) -> Result<bool> {
+        if key == "Tab" {
+            let editor_focused = self
+                .keyboard_focus
+                .and_then(|node_id| self.state.borrow().node(node_id))
+                .is_some_and(|node| node.type_name() == "TextEdit");
+            if !editor_focused {
+                return self.focus_next(shift);
+            }
+        }
         let Some(node_id) = self.keyboard_focus else {
             return Ok(false);
         };
@@ -4379,6 +4522,13 @@ impl QmlEngine {
         if key == "Escape" {
             self.clear_focus()?;
             return Ok(true);
+        }
+        if node.type_name() == "Control" {
+            if matches!(key, "Space" | "Return" | "Enter") {
+                self.activate_control(&node)?;
+                return Ok(true);
+            }
+            return Ok(false);
         }
         let text = node.property("text").display_string();
         let char_count = text.chars().count();
@@ -5315,6 +5465,46 @@ fn custom_node_declaration(node: &CustomNode) -> Result<ObjectDecl> {
         children,
         line: 0,
     })
+}
+
+#[cfg(feature = "renderer")]
+fn focusable_control_ancestor(node: &QmlObject) -> Option<QmlObject> {
+    let mut current = node.parent();
+    while let Some(node) = current {
+        if node.type_name() == "Control" {
+            return Some(node);
+        }
+        current = node.parent();
+    }
+    None
+}
+
+#[cfg(feature = "renderer")]
+fn collect_focusable(node: &QmlObject, parent_active: bool, out: &mut Vec<QmlObject>) {
+    let (active, focusable, children) = {
+        let data = node.data();
+        let visible = data
+            .property("visible")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let enabled = data
+            .property("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let active = parent_active && visible && enabled;
+        let focusable = matches!(data.type_name.as_str(), "TextInput" | "WebView")
+            || (data.type_name == "Control" && data.declared_signals.contains_key("clicked"));
+        (active, focusable, data.children.clone())
+    };
+    if !active {
+        return;
+    }
+    if focusable {
+        out.push(node.clone());
+    }
+    for child in children {
+        collect_focusable(&child, active, out);
+    }
 }
 
 #[cfg(feature = "renderer")]

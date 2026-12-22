@@ -264,6 +264,53 @@ if (mode === "smoke") {
   process.exit(0);
 }
 
+if (mode === "controls") {
+  Qml.flush();
+  if (runtimeErrors.length) {
+    throw new Error(`runtime errors:\n${runtimeErrors.join("\n")}`);
+  }
+  assert(findText("Hello Controls"), "Label text missing");
+  assert(findText("Run"), "Button text missing");
+  assert(findText("Enable"), "CheckBox text missing");
+  const page = Qml.findById("page").__qmlNode;
+  const button = Qml.findById("button").__qmlNode;
+  assert(
+    button.geom.width >= 80 && button.geom.height >= 32,
+    `button implicit size wrong: ${button.geom.width}x${button.geom.height}`,
+  );
+  const buttonMouse = button.children.find((child) => child.type === "MouseArea");
+  assert(buttonMouse && buttonMouse.element, "Button MouseArea missing");
+  buttonMouse.element.dispatch("pointerdown");
+  buttonMouse.element.dispatch("pointerup");
+  Qml.flush();
+  assert(page.props.clicks === 1, `Button click did not fire: ${page.props.clicks}`);
+
+  const check = Qml.findById("check").__qmlNode;
+  const checkMouse = check.children.find((child) => child.type === "MouseArea");
+  assert(checkMouse && checkMouse.element, "CheckBox MouseArea missing");
+  checkMouse.element.dispatch("pointerdown");
+  checkMouse.element.dispatch("pointerup");
+  Qml.flush();
+  assert(check.props.checked === true, "CheckBox did not toggle");
+  assert(page.props.checked === true, "CheckBox toggled signal did not fire");
+
+  const field = Qml.findById("field").__qmlNode;
+  const input = collect((element) => element.tagName === "INPUT")[0];
+  assert(input, "TextField input missing");
+  input.value = "Ada";
+  input.dispatch("input");
+  Qml.flush();
+  assert(field.props.text === "Ada", `TextField text did not sync: ${field.props.text}`);
+  input.dispatch("keydown", { key: "Enter" });
+  Qml.flush();
+  assert(
+    page.props.accepted === "Ada",
+    `TextField accepted signal missing: ${page.props.accepted}`,
+  );
+  console.log("ok");
+  process.exit(0);
+}
+
 if (mode === "editor-panels") {
   Qml.flush();
   const windowNode = Qml.findById("window");

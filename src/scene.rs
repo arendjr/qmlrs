@@ -909,13 +909,14 @@ impl<'a> Layout<'a> {
             return parent_rect;
         }
 
-        let (visible, is_text, is_image, is_positioner) = {
+        let (visible, is_text, always_measure, is_image, is_positioner) = {
             let data = node.data();
             (
                 data.property("visible")
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
                 matches!(data.type_name.as_str(), "Text" | "TextInput" | "TextEdit"),
+                matches!(data.type_name.as_str(), "Text" | "TextInput"),
                 data.type_name == "Image",
                 matches!(
                     data.type_name.as_str(),
@@ -935,7 +936,7 @@ impl<'a> Layout<'a> {
         let mut width = number_prop(node, "width") as f32;
         let mut height = number_prop(node, "height") as f32;
 
-        if is_text && (width <= 0.0 || height <= 0.0) {
+        if is_text && (always_measure || width <= 0.0 || height <= 0.0) {
             let wrap_mode = number_prop(node, "wrapMode") as i32;
             let wrap_width = if wrap_mode != 0 && width > 0.0 {
                 Some(width)
@@ -943,6 +944,10 @@ impl<'a> Layout<'a> {
                 None
             };
             let (implicit_width, implicit_height) = self.measure_text(node, wrap_width);
+            if always_measure {
+                self.implicit_sizes
+                    .insert(id, (implicit_width, implicit_height));
+            }
             if width <= 0.0 {
                 width = implicit_width.max(number_prop(node, "implicitWidth") as f32);
             }
@@ -1372,6 +1377,7 @@ impl<'a> Painter<'a> {
             inherited_clip
         };
         let node_id = data.id;
+        let enabled = is_effectively_enabled(node);
 
         match data.type_name.as_str() {
             "Rectangle" => {
@@ -1517,15 +1523,17 @@ impl<'a> Painter<'a> {
                 }
             }
             "TextInput" | "TextEdit" => {
-                self.scene.input_areas.push(InputArea {
-                    node_id,
-                    bounds: rect,
-                    clip,
-                    kind: InputKind::TextInput,
-                    transform,
-                    content_width: 0.0,
-                    content_height: 0.0,
-                });
+                if enabled {
+                    self.scene.input_areas.push(InputArea {
+                        node_id,
+                        bounds: rect,
+                        clip,
+                        kind: InputKind::TextInput,
+                        transform,
+                        content_width: 0.0,
+                        content_height: 0.0,
+                    });
+                }
                 let text = data
                     .property("text")
                     .map(Value::display_string)
@@ -1762,40 +1770,46 @@ impl<'a> Painter<'a> {
                         transform,
                     });
                 }
-                self.scene.input_areas.push(InputArea {
-                    node_id,
-                    bounds: rect,
-                    clip: Some(match inherited_clip {
-                        Some(clip) => clip.intersect(transformed_rect),
-                        None => transformed_rect,
-                    }),
-                    kind: InputKind::WebView,
-                    transform,
-                    content_width: 0.0,
-                    content_height: 0.0,
-                });
+                if enabled {
+                    self.scene.input_areas.push(InputArea {
+                        node_id,
+                        bounds: rect,
+                        clip: Some(match inherited_clip {
+                            Some(clip) => clip.intersect(transformed_rect),
+                            None => transformed_rect,
+                        }),
+                        kind: InputKind::WebView,
+                        transform,
+                        content_width: 0.0,
+                        content_height: 0.0,
+                    });
+                }
             }
             "MouseArea" => {
-                self.scene.input_areas.push(InputArea {
-                    node_id,
-                    bounds: rect,
-                    clip,
-                    kind: InputKind::MouseArea,
-                    transform,
-                    content_width: 0.0,
-                    content_height: 0.0,
-                });
+                if enabled {
+                    self.scene.input_areas.push(InputArea {
+                        node_id,
+                        bounds: rect,
+                        clip,
+                        kind: InputKind::MouseArea,
+                        transform,
+                        content_width: 0.0,
+                        content_height: 0.0,
+                    });
+                }
             }
             "ListView" | "TreeView" => {
-                self.scene.input_areas.push(InputArea {
-                    node_id,
-                    bounds: rect,
-                    clip,
-                    kind: InputKind::ListView,
-                    transform,
-                    content_width: 0.0,
-                    content_height: 0.0,
-                });
+                if enabled {
+                    self.scene.input_areas.push(InputArea {
+                        node_id,
+                        bounds: rect,
+                        clip,
+                        kind: InputKind::ListView,
+                        transform,
+                        content_width: 0.0,
+                        content_height: 0.0,
+                    });
+                }
             }
             "Flickable" => {
                 let (content_width, content_height) = self
@@ -1803,15 +1817,17 @@ impl<'a> Painter<'a> {
                     .get(&node_id)
                     .copied()
                     .unwrap_or((0.0, 0.0));
-                self.scene.input_areas.push(InputArea {
-                    node_id,
-                    bounds: rect,
-                    clip,
-                    kind: InputKind::Flickable,
-                    transform,
-                    content_width,
-                    content_height,
-                });
+                if enabled {
+                    self.scene.input_areas.push(InputArea {
+                        node_id,
+                        bounds: rect,
+                        clip,
+                        kind: InputKind::Flickable,
+                        transform,
+                        content_width,
+                        content_height,
+                    });
+                }
             }
             _ if data.placeholder => {
                 let border = Color::rgba(0.63, 0.66, 0.72, 0.85);
@@ -2143,10 +2159,27 @@ fn visual_children(node: &QmlObject) -> Vec<QmlObject> {
         .collect()
 }
 
+fn is_effectively_enabled(node: &QmlObject) -> bool {
+    let mut current = Some(node.clone());
+    while let Some(node) = current {
+        if !node
+            .data()
+            .property("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        {
+            return false;
+        }
+        current = node.parent();
+    }
+    true
+}
+
 fn is_nonvisual_type(type_name: &str) -> bool {
     matches!(
         type_name,
-        "Repeater"
+        "SystemPalette"
+            | "Repeater"
             | "ListElement"
             | "ListModel"
             | "ObjectModel"

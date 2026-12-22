@@ -351,6 +351,51 @@ fn web_sibling_anchors_use_the_referenced_edges() {
 }
 
 #[test]
+fn controls_embed_and_run_in_the_web_bundle() {
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("Main.qml"),
+        r##"import QtQuick 2.15
+import QtQuick.Controls 2.15
+Rectangle {
+    id: page
+    width: 360
+    height: 260
+    color: "#202326"
+    property int clicks: 0
+    property bool checked: false
+    property string accepted: ""
+    Column {
+        x: 20
+        y: 20
+        spacing: 8
+        Label { id: title; text: "Hello Controls" }
+        Button { id: button; text: "Run"; onClicked: page.clicks += 1 }
+        CheckBox { id: check; text: "Enable"; onToggled: page.checked = checked }
+        TextField {
+            id: field
+            width: 180
+            placeholderText: "Name"
+            onAccepted: page.accepted = text
+        }
+    }
+}
+"##,
+    );
+    let _project_output = tempfile::tempdir().unwrap();
+    let (_output, report) = build(project.path(), "Main.qml", WebImportMode::Esm, false);
+    let project_js = fs::read_to_string(report.output_dir.join("project.js")).unwrap();
+    assert!(
+        project_js.contains("Label") && project_js.contains("TextField"),
+        "embedded Controls components missing from the web bundle"
+    );
+    let Some(output) = run_harness(&report.output_dir, "controls") else {
+        return;
+    };
+    assert!(output.contains("ok"), "web Controls failed: {output}");
+}
+
+#[test]
 fn counter_web_bundle_updates_dependent_text_bindings() {
     let (_output, report) = build_example("counter", false);
     let Some(output) = run_harness(&report.output_dir, "counter") else {
@@ -771,6 +816,64 @@ fn find_qml_by_id(node: &QmlObject, id: &str) -> Option<QmlObject> {
         }
     }
     None
+}
+
+#[test]
+fn native_precompiled_embeds_controls() {
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("qml-project.toml"),
+        "[project]\nname = \"precompiled-controls\"\nentry = \"Main.qml\"\n",
+    );
+    write(
+        &project.path().join("Main.qml"),
+        r##"import QtQuick 2.15
+import QtQuick.Controls 2.15
+
+Item {
+    width: 240
+    height: 120
+    property int clicks: 0
+    Button {
+        id: button
+        x: 20
+        y: 20
+        text: "Precompiled Button"
+        onClicked: clicks += 1
+    }
+}
+"##,
+    );
+    let generated = generate_native_precompiled_host(project.path())
+        .expect("precompiled host with Controls generates");
+    let blob = fs::read(generated.join("precompiled.qmlrs")).unwrap();
+    let text = String::from_utf8_lossy(&blob);
+    assert!(
+        text.contains("Button.qml"),
+        "precompiled blob is missing the embedded Button component"
+    );
+
+    fs::remove_file(project.path().join("Main.qml")).unwrap();
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_precompiled(&blob)
+        .expect("precompiled Controls project loads without source files");
+    let button = find_qml_by_id(&root, "button").expect("precompiled button exists");
+    assert_eq!(
+        engine.get_property(&button, "text"),
+        Value::String("Precompiled Button".into())
+    );
+    let scene = engine.scene();
+    assert!(
+        scene.items.iter().any(|item| {
+            if let qmlrs::SceneItem::Text { text, .. } = item {
+                text.text == "Precompiled Button"
+            } else {
+                false
+            }
+        }),
+        "precompiled button label was not rendered"
+    );
 }
 
 #[test]
