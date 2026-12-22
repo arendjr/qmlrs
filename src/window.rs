@@ -36,8 +36,9 @@ impl Default for RunOptions {
 const DEFAULT_TARGET_FPS: u32 = 120;
 
 /// Resolves the display scale factor.  Winit reports the platform scale on
-/// Windows, macOS and Wayland.  Some X11 desktops only expose their scaling
-/// through GDK/Qt environment variables, so use those as a fallback.
+/// Windows, macOS and Wayland (including fractional scales).  Some X11
+/// desktops only expose their scaling through GDK/Qt environment variables,
+/// so use those as a fallback when winit does not report a scale.
 fn effective_scale_factor(window_scale: f64) -> f64 {
     let env_number = |name: &str| {
         std::env::var(name)
@@ -45,8 +46,11 @@ fn effective_scale_factor(window_scale: f64) -> f64 {
             .and_then(|value| value.trim().parse::<f64>().ok())
             .filter(|value| value.is_finite() && *value > 0.0)
     };
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let reported = (window_scale.is_finite() && window_scale > 0.0).then_some(window_scale);
     let scale = env_number("QMLRS_SCALE_FACTOR")
-        .or_else(|| (window_scale > 1.01).then_some(window_scale))
+        .or(if wayland { reported } else { None })
+        .or_else(|| reported.filter(|scale| *scale > 1.01))
         .or_else(|| {
             let scale = env_number("GDK_SCALE").unwrap_or(1.0);
             let dpi = env_number("GDK_DPI_SCALE").unwrap_or(1.0);
@@ -144,9 +148,11 @@ impl App {
         };
         // QML coordinates are logical pixels.  The surface stays at physical
         // resolution and the renderer scales geometry by the display's DPR.
-        let logical = gpu.window.inner_size().to_logical::<f64>(gpu.scale_factor);
-        let size = logical.width.max(1.0);
-        let height = logical.height.max(1.0);
+        // Derive the logical viewport from the configured surface dimensions so
+        // the scene always matches the frame that is actually rendered.
+        let scale = gpu.scale_factor.max(f64::EPSILON);
+        let size = (gpu.config.width as f64 / scale).max(1.0);
+        let height = (gpu.config.height as f64 / scale).max(1.0);
         let Some(engine) = self.engine.as_mut() else {
             return;
         };
@@ -179,10 +185,15 @@ impl ApplicationHandler for App {
             .unwrap_or_else(|| properties.title.clone());
         let width = self.options.width.unwrap_or(properties.width).max(1);
         let height = self.options.height.unwrap_or(properties.height).max(1);
-        // Winit converts `LogicalSize` with its own reported scale.  When the
-        // desktop only exposes scaling through GDK/Qt variables, request the
-        // physical size ourselves so the first frame is not halved.
-        let override_scale = effective_scale_factor(1.0);
+        // Winit converts `LogicalSize` with its own reported scale, including
+        // Wayland's fractional scale protocol.  Some X11 desktops only expose
+        // scaling through GDK/Qt variables, so request the physical size
+        // ourselves there so the first frame is not halved.
+        let override_scale = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            1.0
+        } else {
+            effective_scale_factor(1.0)
+        };
         let size = if (override_scale - 1.0).abs() > f64::EPSILON {
             winit::dpi::Size::Physical(PhysicalSize::new(
                 (width as f64 * override_scale).round() as u32,
@@ -240,6 +251,9 @@ impl ApplicationHandler for App {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.scale_factor = effective_scale_factor(scale_factor);
+                    // A scale change rescales the physical surface size; keep the
+                    // swapchain in sync even if no separate Resized event follows.
+                    gpu.resize(window.inner_size());
                 }
                 #[cfg(feature = "webview")]
                 {
@@ -608,9 +622,17 @@ impl GpuState {
             force_fallback_adapter: false,
         }))
         .map_err(|error| Error::Renderer(format!("no suitable GPU adapter: {error}")))?;
+        let required_features = if adapter
+            .features()
+            .contains(wgpu::Features::DUAL_SOURCE_BLENDING)
+        {
+            wgpu::Features::DUAL_SOURCE_BLENDING
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("qmlrs device"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::default(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,

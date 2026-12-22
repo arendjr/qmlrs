@@ -10,14 +10,14 @@ use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use cosmic_text::{
-    Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache,
-    SwashContent, Weight,
+    Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, Weight,
 };
 #[cfg(feature = "images")]
 use image::ImageEncoder;
 use wgpu::util::DeviceExt;
 
 use crate::error::{Error, Result};
+use crate::font::{GlyphRasterizer, RasterKind};
 use crate::scene::{GradientData, GradientStopData, ImageData, Rect, Scene, SceneItem, SceneText};
 
 const RECT_SHADER: &str = r#"
@@ -221,6 +221,85 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const TEXT_SHADER_SUBPIXEL: &str = r#"
+enable dual_source_blending;
+
+struct Globals {
+    resolution: vec2<f32>,
+    padding: vec2<f32>,
+};
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(1) @binding(0) var glyph_atlas: texture_2d<f32>;
+@group(1) @binding(1) var glyph_sampler: sampler;
+
+struct VsIn {
+    @location(0) pos: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) clip: vec4<f32>,
+    @location(4) mode: f32,
+};
+
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) world: vec2<f32>,
+    @location(3) @interpolate(flat) clip: vec4<f32>,
+    @location(4) @interpolate(flat) mode: f32,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    let ndc = vec2<f32>(
+        in.pos.x / globals.resolution.x * 2.0 - 1.0,
+        1.0 - in.pos.y / globals.resolution.y * 2.0
+    );
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = in.uv;
+    out.color = in.color;
+    out.world = in.pos;
+    out.clip = in.clip;
+    out.mode = in.mode;
+    return out;
+}
+
+struct FsOut {
+    @location(0) @blend_src(0) color: vec4<f32>,
+    @location(0) @blend_src(1) coverage: vec4<f32>,
+};
+
+@fragment
+fn fs_main(in: VsOut) -> FsOut {
+    var out: FsOut;
+    if (
+        in.world.x < in.clip.x || in.world.y < in.clip.y
+        || in.world.x > in.clip.z || in.world.y > in.clip.w
+    ) {
+        discard;
+    }
+    if (in.mode < 0.5) {
+        let mask = textureSample(glyph_atlas, glyph_sampler, in.uv).a;
+        out.color = vec4<f32>(in.color.rgb, 1.0);
+        out.coverage = vec4<f32>(mask * in.color.a);
+    } else if (in.mode < 1.5) {
+        let sample = textureSample(glyph_atlas, glyph_sampler, in.uv);
+        out.color = vec4<f32>(sample.rgb * in.color.rgb, 1.0);
+        out.coverage = vec4<f32>(sample.a * in.color.a);
+    } else if (in.mode < 2.5) {
+        out.color = vec4<f32>(in.color.rgb, 1.0);
+        out.coverage = vec4<f32>(in.color.a);
+    } else {
+        let sample = textureSample(glyph_atlas, glyph_sampler, in.uv);
+        let cov = sample.rgb * in.color.a;
+        out.color = vec4<f32>(in.color.rgb, 1.0);
+        out.coverage = vec4<f32>(cov, (cov.r + cov.g + cov.b) / 3.0);
+    }
+    return out;
+}
+"#;
+
 const IMAGE_SHADER: &str = r#"
 struct Globals {
     resolution: vec2<f32>,
@@ -372,9 +451,10 @@ fn rect_bits(rect: Rect) -> [u32; 4] {
 }
 
 fn prepared_text_key(text: &SceneText, width: u32, height: u32, scale: f32) -> PreparedTextKey {
-    let font_size = text.font_size.max(1.0) * scale;
+    let raster_scale = scale * text_transform_scale(text.transform);
+    let font_size = text.font_size.max(1.0) * raster_scale;
     let wrap_width = if text.wrap_mode != 0 && text.bounds.width > 0.0 {
-        (text.bounds.width * scale).to_bits()
+        (text.bounds.width * raster_scale).to_bits()
     } else {
         0
     };
@@ -423,6 +503,8 @@ struct PreparedTextLayout<'a> {
     buffer: Buffer,
     left: f32,
     top: f32,
+    raster_scale: f32,
+    transform: crate::scene::Transform2D,
     text: &'a SceneText,
     source_index: usize,
 }
@@ -453,7 +535,7 @@ struct AtlasGlyph {
     height: u32,
     left: i32,
     top: i32,
-    color: bool,
+    kind: RasterKind,
 }
 
 struct GlyphAtlas {
@@ -497,9 +579,10 @@ pub struct WgpuRenderer {
     shader_start: Instant,
     quad_buffer: wgpu::Buffer,
     font_system: FontSystem,
-    swash_cache: SwashCache,
+    glyph_rasterizer: GlyphRasterizer,
     glyph_atlas: GlyphAtlas,
     text_pipeline: wgpu::RenderPipeline,
+    text_pipeline_subpixel: Option<wgpu::RenderPipeline>,
     text_vertex_buffer: wgpu::Buffer,
     text_vertex_capacity: usize,
     text_cache: HashMap<TextShapeKey, Buffer>,
@@ -542,9 +625,9 @@ impl GlyphAtlas {
             label: Some("qmlrs glyph sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
         let size = 1024;
@@ -584,24 +667,25 @@ impl GlyphAtlas {
         &mut self,
         queue: &wgpu::Queue,
         font_system: &mut FontSystem,
-        cache: &mut SwashCache,
+        rasterizer: &mut GlyphRasterizer,
         key: CacheKey,
     ) -> Option<AtlasGlyph> {
         if let Some(glyph) = self.glyphs.get(&key) {
             return Some(*glyph);
         }
-        let image = cache.get_image(font_system, key).as_ref()?;
-        let width = image.placement.width;
-        let height = image.placement.height;
+        let image = rasterizer.rasterize(font_system, key)?;
+        let width = image.width;
+        let height = image.height;
+        let kind = image.kind;
         if width == 0 || height == 0 {
             let glyph = AtlasGlyph {
                 x: 0,
                 y: 0,
                 width: 0,
                 height: 0,
-                left: image.placement.left,
-                top: image.placement.top,
-                color: false,
+                left: image.left,
+                top: image.top,
+                kind,
             };
             self.glyphs.insert(key, glyph);
             return Some(glyph);
@@ -624,22 +708,35 @@ impl GlyphAtlas {
             y: self.shelf_y + PADDING,
             width,
             height,
-            left: image.placement.left,
-            top: image.placement.top,
-            color: matches!(image.content, SwashContent::Color),
+            left: image.left,
+            top: image.top,
+            kind,
         };
 
         let pixel_count = (width * height) as usize;
         let mut pixels = vec![0u8; pixel_count * 4];
-        match image.content {
-            SwashContent::Color => {
+        match kind {
+            RasterKind::Color => {
                 let copy = image.data.len().min(pixels.len());
                 pixels[..copy].copy_from_slice(&image.data[..copy]);
+                // The atlas is linear; color bitmaps arrive in sRGB.
+                for pixel in pixels.chunks_exact_mut(4) {
+                    pixel[0] = srgb_to_linear_u8(pixel[0]);
+                    pixel[1] = srgb_to_linear_u8(pixel[1]);
+                    pixel[2] = srgb_to_linear_u8(pixel[2]);
+                }
             }
-            _ => {
+            RasterKind::SubpixelMask => {
+                let copy = image.data.len().min(pixels.len());
+                pixels[..copy].copy_from_slice(&image.data[..copy]);
+                for pixel in pixels.chunks_exact_mut(4) {
+                    pixel[3] = 255;
+                }
+            }
+            RasterKind::Mask => {
                 let channels = (image.data.len() / pixel_count.max(1)).max(1);
                 for index in 0..pixel_count {
-                    let alpha = image.data[index * channels];
+                    let alpha = image.data.get(index * channels).copied().unwrap_or(0);
                     pixels[index * 4] = 255;
                     pixels[index * 4 + 1] = 255;
                     pixels[index * 4 + 2] = 255;
@@ -664,6 +761,59 @@ impl GlyphAtlas {
     }
 }
 
+fn create_text_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    attributes: &[wgpu::VertexAttribute],
+    format: wgpu::TextureFormat,
+    blend: wgpu::BlendState,
+    label: &str,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: size_of::<TextVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes,
+            }],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn srgb_to_linear_u8(value: u8) -> u8 {
+    let value = value as f32 / 255.0;
+    let linear = if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    };
+    (linear.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 fn create_glyph_texture(
     device: &wgpu::Device,
     size: u32,
@@ -680,7 +830,7 @@ fn create_glyph_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -1017,8 +1167,12 @@ impl WgpuRenderer {
             ..Default::default()
         });
 
-        let font_system = FontSystem::new();
-        let swash_cache = SwashCache::new();
+        let font_system = crate::font::new_font_system();
+        let subpixel_supported = device
+            .features()
+            .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
+        let glyph_rasterizer =
+            GlyphRasterizer::new(crate::font::system_raster_settings(), subpixel_supported);
         let glyph_atlas = GlyphAtlas::new(device);
 
         let text_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1037,38 +1191,44 @@ impl WgpuRenderer {
             3 => Float32x4,
             4 => Float32
         ];
-        let text_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("qmlrs text pipeline"),
-            layout: Some(&text_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &text_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: size_of::<TextVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &text_attributes,
-                }],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &text_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview: None,
-            cache: None,
-        });
+        let text_pipeline = create_text_pipeline(
+            device,
+            &text_pipeline_layout,
+            &text_shader,
+            &text_attributes,
+            format,
+            wgpu::BlendState::ALPHA_BLENDING,
+            "qmlrs text pipeline",
+        );
+        let text_pipeline_subpixel = if glyph_rasterizer.uses_subpixel() {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("qmlrs subpixel text shader"),
+                source: wgpu::ShaderSource::Wgsl(TEXT_SHADER_SUBPIXEL.into()),
+            });
+            let blend = wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Src1,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrc1,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Src1,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrc1,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            };
+            Some(create_text_pipeline(
+                device,
+                &text_pipeline_layout,
+                &shader,
+                &text_attributes,
+                format,
+                blend,
+                "qmlrs subpixel text pipeline",
+            ))
+        } else {
+            None
+        };
         let text_vertex_capacity = 4096;
         let text_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("qmlrs text vertices"),
@@ -1103,9 +1263,10 @@ impl WgpuRenderer {
             shader_start: Instant::now(),
             quad_buffer,
             font_system,
-            swash_cache,
+            glyph_rasterizer,
             glyph_atlas,
             text_pipeline,
+            text_pipeline_subpixel,
             text_vertex_buffer,
             text_vertex_capacity,
             text_cache: HashMap::new(),
@@ -1481,7 +1642,11 @@ impl WgpuRenderer {
                         if start >= end {
                             continue;
                         }
-                        pass.set_pipeline(&self.text_pipeline);
+                        if let Some(pipeline) = &self.text_pipeline_subpixel {
+                            pass.set_pipeline(pipeline);
+                        } else {
+                            pass.set_pipeline(&self.text_pipeline);
+                        }
                         pass.set_bind_group(0, &self.uniform_bind_group, &[]);
                         pass.set_bind_group(1, &self.glyph_atlas.bind_group, &[]);
                         pass.set_vertex_buffer(0, self.text_vertex_buffer.slice(..));
@@ -1618,10 +1783,12 @@ impl WgpuRenderer {
                     blocks[source_index] = Some(block);
                     continue;
                 }
-                let font_size = text.font_size.max(1.0) * scale;
+                let transform_scale = text_transform_scale(text.transform);
+                let raster_scale = scale * transform_scale;
+                let font_size = text.font_size.max(1.0) * raster_scale;
                 let line_height = (font_size * 1.25).max(1.0);
                 let wrap_width = if text.wrap_mode != 0 && text.bounds.width > 0.0 {
-                    Some(text.bounds.width * scale)
+                    Some(text.bounds.width * raster_scale)
                 } else {
                     None
                 };
@@ -1685,25 +1852,28 @@ impl WgpuRenderer {
                 let text_height = lines as f32 * line_height;
                 let horizontal_shift = if wrap_width.is_none() {
                     match text.horizontal_alignment & 0xF {
-                        2 => (text.bounds.width * scale - text_width).max(0.0),
-                        4 => ((text.bounds.width * scale - text_width) / 2.0).max(0.0),
+                        2 => (text.bounds.width * raster_scale - text_width).max(0.0),
+                        4 => ((text.bounds.width * raster_scale - text_width) / 2.0).max(0.0),
                         _ => 0.0,
                     }
                 } else {
                     0.0
                 };
                 let vertical_shift = if text.vertical_alignment & 0x40 != 0 {
-                    (text.bounds.height * scale - text_height).max(0.0)
+                    (text.bounds.height * raster_scale - text_height).max(0.0)
                 } else if text.vertical_alignment & 0x80 != 0 {
-                    ((text.bounds.height * scale - text_height) / 2.0).max(0.0)
+                    ((text.bounds.height * raster_scale - text_height) / 2.0).max(0.0)
                 } else {
                     0.0
                 };
                 layouts.push(PreparedTextLayout {
                     key,
                     buffer,
-                    left: (text.bounds.x + horizontal_shift) * scale,
-                    top: (text.bounds.y + vertical_shift) * scale,
+                    // Shifts are already measured in physical pixels.
+                    left: text.bounds.x * raster_scale + horizontal_shift,
+                    top: text.bounds.y * raster_scale + vertical_shift,
+                    raster_scale,
+                    transform: text_quad_transform(text.transform, scale, transform_scale),
                     text,
                     source_index,
                 });
@@ -1785,7 +1955,7 @@ impl WgpuRenderer {
             .map(|clip| scaled_rect(clip, scale))
             .unwrap_or(page_clip);
         let clip_array = [clip.x, clip.y, clip.right(), clip.bottom()];
-        let transform = scaled_transform(text.transform, scale);
+        let transform = layout.transform;
         let [sr, sg, sb, sa] = text.selection_color.to_linear();
         let selection_color = [sr, sg, sb, sa * text.opacity];
         let [cr, cg, cb, _] = text.color.to_linear();
@@ -1878,7 +2048,7 @@ impl WgpuRenderer {
                 let atlas = self.glyph_atlas.ensure_glyph(
                     queue,
                     &mut self.font_system,
-                    &mut self.swash_cache,
+                    &mut self.glyph_rasterizer,
                     physical.cache_key,
                 )?;
                 if atlas.width == 0 || atlas.height == 0 {
@@ -1889,10 +2059,12 @@ impl WgpuRenderer {
                 let x1 = x0 + atlas.width as f32;
                 let y1 = y0 + atlas.height as f32;
                 let size = self.glyph_atlas.size as f32;
-                let u0 = (atlas.x as f32 + 0.5) / size;
-                let v0 = (atlas.y as f32 + 0.5) / size;
-                let u1 = (atlas.x as f32 + atlas.width as f32 - 0.5) / size;
-                let v1 = (atlas.y as f32 + atlas.height as f32 - 0.5) / size;
+                let [[u0, v0], [u1, v1]] = glyph_uv(&atlas, size);
+                let mode = match atlas.kind {
+                    RasterKind::Mask => 0.0,
+                    RasterKind::Color => 1.0,
+                    RasterKind::SubpixelMask => 3.0,
+                };
                 push_text_quad(
                     transform,
                     TextQuad {
@@ -1900,7 +2072,7 @@ impl WgpuRenderer {
                         uv: [[u0, v0], [u1, v0], [u0, v1], [u1, v1]],
                         color,
                         clip: clip_array,
-                        mode: if atlas.color { 1.0 } else { 0.0 },
+                        mode,
                     },
                     &mut vertices,
                 );
@@ -1922,10 +2094,10 @@ impl WgpuRenderer {
                     transform,
                     TextQuad {
                         rect: [
-                            (text.bounds.x + caret.x) * scale,
-                            (text.bounds.y + caret.y) * scale,
-                            (text.bounds.x + caret.x + 1.2) * scale,
-                            (text.bounds.y + caret.y + caret.line_height) * scale,
+                            (text.bounds.x + caret.x) * layout.raster_scale,
+                            (text.bounds.y + caret.y) * layout.raster_scale,
+                            (text.bounds.x + caret.x + 1.2) * layout.raster_scale,
+                            (text.bounds.y + caret.y + caret.line_height) * layout.raster_scale,
                         ],
                         uv: [[0.0, 0.0]; 4],
                         color: cursor_color,
@@ -1984,6 +2156,16 @@ fn push_text_quad(
         vertex(bottom_right, uv3),
         vertex(bottom_left, uv2),
     ]);
+}
+
+fn glyph_uv(atlas: &AtlasGlyph, size: f32) -> [[f32; 2]; 2] {
+    [
+        [atlas.x as f32 / size, atlas.y as f32 / size],
+        [
+            (atlas.x + atlas.width) as f32 / size,
+            (atlas.y + atlas.height) as f32 / size,
+        ],
+    ]
 }
 
 fn char_to_byte(text: &str, char_index: usize) -> usize {
@@ -2156,6 +2338,35 @@ fn scaled_transform(transform: crate::scene::Transform2D, scale: f32) -> crate::
             transform.m[1],
             transform.m[2],
             transform.m[3],
+            transform.m[4] * scale,
+            transform.m[5] * scale,
+        ],
+    }
+}
+
+fn text_transform_scale(transform: crate::scene::Transform2D) -> f32 {
+    let scale_x = (transform.m[0] * transform.m[0] + transform.m[1] * transform.m[1]).sqrt();
+    let scale_y = (transform.m[2] * transform.m[2] + transform.m[3] * transform.m[3]).sqrt();
+    let scale = scale_x.max(scale_y);
+    if scale.is_finite() && scale > 1e-4 {
+        scale.clamp(0.25, 8.0)
+    } else {
+        1.0
+    }
+}
+
+fn text_quad_transform(
+    transform: crate::scene::Transform2D,
+    scale: f32,
+    transform_scale: f32,
+) -> crate::scene::Transform2D {
+    let inverse = 1.0 / transform_scale;
+    crate::scene::Transform2D {
+        m: [
+            transform.m[0] * inverse,
+            transform.m[1] * inverse,
+            transform.m[2] * inverse,
+            transform.m[3] * inverse,
             transform.m[4] * scale,
             transform.m[5] * scale,
         ],
@@ -2415,9 +2626,17 @@ impl HeadlessRenderer {
             force_fallback_adapter: false,
         }))
         .map_err(|error| Error::Renderer(format!("no wgpu adapter: {error}")))?;
+        let required_features = if adapter
+            .features()
+            .contains(wgpu::Features::DUAL_SOURCE_BLENDING)
+        {
+            wgpu::Features::DUAL_SOURCE_BLENDING
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("qmlrs headless device"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::default(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -2590,3 +2809,47 @@ fn align_to(value: u32, alignment: u32) -> u32 {
 // Keep these types referenced for documentation and feature-gated builds.
 #[allow(dead_code)]
 fn _unused(_: HashMap<u8, u8>, _: wgpu::Extent3d) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyph_atlas_uvs_map_texel_edges() {
+        let atlas = AtlasGlyph {
+            x: 4,
+            y: 6,
+            width: 3,
+            height: 2,
+            left: 0,
+            top: 0,
+            kind: RasterKind::Mask,
+        };
+        let [[u0, v0], [u1, v1]] = glyph_uv(&atlas, 16.0);
+        assert_eq!((u0 * 16.0, v0 * 16.0), (4.0, 6.0));
+        assert_eq!((u1 * 16.0, v1 * 16.0), (7.0, 8.0));
+    }
+
+    #[test]
+    fn text_transform_scale_and_quad_transform_preserve_placement() {
+        let transform = crate::scene::Transform2D {
+            m: [0.0, 2.0, -2.0, 0.0, 5.0, 7.0],
+        };
+        let transform_scale = text_transform_scale(transform);
+        assert!((transform_scale - 2.0).abs() < 1e-5);
+        let render_scale = 1.5;
+        let adjusted = text_quad_transform(transform, render_scale, transform_scale);
+        let p = (10.0, 20.0);
+        let (px, py) = (p.0 * render_scale, p.1 * render_scale);
+        let expected = (
+            transform.m[0] * px + transform.m[2] * py + transform.m[4] * render_scale,
+            transform.m[1] * px + transform.m[3] * py + transform.m[5] * render_scale,
+        );
+        let actual = adjusted.apply(
+            p.0 * render_scale * transform_scale,
+            p.1 * render_scale * transform_scale,
+        );
+        assert!((expected.0 - actual.0).abs() < 1e-4);
+        assert!((expected.1 - actual.1).abs() < 1e-4);
+    }
+}

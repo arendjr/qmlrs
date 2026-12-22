@@ -1948,22 +1948,33 @@ impl QmlEngine {
                         );
                     }
                 }
-                properties.insert(
-                    "font.family".into(),
-                    PropertySlot::new(
-                        Value::String(self.theme.font.family.clone()),
-                        PropertyKind::String,
-                    ),
-                );
-                properties.insert(
-                    "font.pixelSize".into(),
-                    PropertySlot::new(
-                        Value::Number(self.theme.font.pixel_size as f64),
-                        PropertyKind::Real,
-                    ),
-                );
+                self.apply_theme_font_defaults(properties);
+            }
+            "Text" | "TextInput" | "TextEdit" => {
+                self.apply_theme_font_defaults(properties);
             }
             _ => {}
+        }
+    }
+
+    fn apply_theme_font_defaults(&self, properties: &mut crate::object::PropertyMap) {
+        if properties.contains_key("font.family") {
+            properties.insert(
+                "font.family".into(),
+                PropertySlot::new(
+                    Value::String(self.theme.font.family.clone()),
+                    PropertyKind::String,
+                ),
+            );
+        }
+        if properties.contains_key("font.pixelSize") {
+            properties.insert(
+                "font.pixelSize".into(),
+                PropertySlot::new(
+                    Value::Number(self.theme.font.pixel_size as f64),
+                    PropertyKind::Real,
+                ),
+            );
         }
     }
 

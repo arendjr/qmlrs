@@ -104,6 +104,37 @@ The Controls subset is intentionally small for now. Popups, menus, dialogs,
 reloading and matching KDE's Breeze QML style plugin and window decorations are
 follow-up work.
 
+### Font rendering
+
+The native renderer follows the desktop's text configuration so text stays as
+crisp as KDE's own UI:
+
+- **Font selection:** the UI font is read from `kdeglobals [General] font`, then
+  `kdedefaults/kdeglobals`, Qt's `Trolltech.conf`, XSETTINGS `Gtk/FontName` and
+  GTK `gtk-font-name`. `QMLRS_KDE_CONFIG` overrides the `kdeglobals` path and
+  `QMLRS_FONT_DPI` overrides the logical DPI (default 96) used to convert point
+  sizes to pixels. The runtime generic families (`sans-serif`, `serif`,
+  `monospace`) resolve to the desktop's configured fonts with sensible
+  fallbacks.
+- **Rasterization settings:** hinting, hint style, antialiasing, subpixel order
+  and gamma are read from Fontconfig (`/etc/fonts/fonts.conf`, `conf.d`,
+  `~/.config/fontconfig/fonts.conf`, `~/.fonts.conf`), XSETTINGS and GTK
+  settings. They can be overridden with `QMLRS_TEXT_HINTING` (`none`, `slight`,
+  `medium`, `full`), `QMLRS_TEXT_SUBPIXEL` (`none`, `rgb`, `bgr`),
+  `QMLRS_TEXT_ANTIALIAS` (`0`/`1`) and `QMLRS_TEXT_GAMMA`.
+- **Crisp glyphs:** glyphs are rasterized with swash at their effective physical
+  size (display device-pixel ratio multiplied by the item's scale) rather than
+  stretched from a smaller bitmap. The glyph atlas stores linear coverage and is
+  sampled nearest-neighbour so edges are not blurred by bilinear filtering.
+- **Subpixel text:** RGB subpixel antialiasing uses dual-source blending when the
+  GPU adapter supports it; otherwise the renderer falls back to grayscale
+  antialiasing. Hint styles currently map to swash hinting enabled/disabled,
+  because swash does not expose FreeType's separate slight/medium/full hinting
+  modes.
+- **Fractional scaling:** Wayland fractional scales reported by winit are used
+  directly. On X11, `QMLRS_SCALE_FACTOR` takes precedence, followed by
+  `GDK_SCALE`/`GDK_DPI_SCALE`, `QT_SCALE_FACTOR` and `Xft.dpi`.
+
 ### Animations
 
 `NumberAnimation`, `PropertyAnimation`, `ColorAnimation`, `SequentialAnimation`,

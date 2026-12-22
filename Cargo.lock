@@ -5376,6 +5376,7 @@ dependencies = [
  "rustls",
  "servo",
  "superui_boa_engine",
+ "swash",
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",

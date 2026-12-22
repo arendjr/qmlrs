@@ -416,7 +416,7 @@ pub(crate) struct TextMeasurer {
 impl TextMeasurer {
     pub fn new() -> Self {
         Self {
-            font_system: FontSystem::new(),
+            font_system: crate::font::new_font_system(),
             cache: HashMap::new(),
             carets: HashMap::new(),
         }

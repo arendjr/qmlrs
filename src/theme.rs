@@ -118,6 +118,7 @@ impl Palette {
 pub(crate) struct FontSettings {
     pub family: String,
     pub pixel_size: f32,
+    pub fixed_family: String,
 }
 
 impl Default for FontSettings {
@@ -125,6 +126,7 @@ impl Default for FontSettings {
         Self {
             family: "sans-serif".into(),
             pixel_size: 16.0,
+            fixed_family: "monospace".into(),
         }
     }
 }
@@ -147,13 +149,40 @@ impl Default for Theme {
 pub(crate) fn system_theme() -> Theme {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let config_dir = config_base_dir();
         if let Some(path) = kde_config_path() {
             if let Ok(source) = std::fs::read_to_string(&path) {
-                return theme_from_kde_source(&source, path.parent());
+                return theme_from_kde_source(&source, config_dir.as_deref());
             }
         }
+        let font = config_dir
+            .as_deref()
+            .and_then(font_from_fallback)
+            .unwrap_or_default();
+        Theme {
+            palette: Palette::light(),
+            font,
+        }
     }
-    Theme::default()
+    #[cfg(target_arch = "wasm32")]
+    {
+        Theme::default()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn config_base_dir() -> Option<PathBuf> {
+    if let Ok(override_path) = std::env::var("QMLRS_KDE_CONFIG") {
+        if !override_path.is_empty() {
+            return PathBuf::from(override_path).parent().map(Path::to_path_buf);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg));
+        }
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -163,17 +192,9 @@ fn kde_config_path() -> Option<PathBuf> {
             return Some(PathBuf::from(override_path));
         }
     }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            let candidate = PathBuf::from(xdg).join("kdeglobals");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let home = std::env::var_os("HOME")?;
-    let candidate = PathBuf::from(home).join(".config").join("kdeglobals");
-    candidate.is_file().then_some(candidate)
+    config_base_dir()
+        .map(|dir| dir.join("kdeglobals"))
+        .filter(|path| path.is_file())
 }
 
 fn theme_from_kde_source(source: &str, config_dir: Option<&Path>) -> Theme {
@@ -187,8 +208,104 @@ fn theme_from_kde_source(source: &str, config_dir: Option<&Path>) -> Theme {
                 .and_then(|scheme| palette_from_groups(&parse_ini(&scheme)))
         })
         .unwrap_or_else(Palette::light);
-    let font = font_from_groups(&groups).unwrap_or_default();
+    let font = font_from_groups(&groups)
+        .or_else(|| config_dir.and_then(font_from_fallback))
+        .unwrap_or_default();
     Theme { palette, font }
+}
+
+fn font_from_fallback(config_dir: &Path) -> Option<FontSettings> {
+    let read_ini = |relative: &str| -> Option<HashMap<String, HashMap<String, String>>> {
+        std::fs::read_to_string(config_dir.join(relative))
+            .ok()
+            .map(|source| parse_ini(&source))
+    };
+    if let Some(font) =
+        read_ini("kdedefaults/kdeglobals").and_then(|groups| font_from_groups(&groups))
+    {
+        return Some(font);
+    }
+    if let Some(font) = read_ini("Trolltech.conf")
+        .and_then(|groups| groups.get("qt").and_then(|qt| qt.get("font")).cloned())
+        .and_then(|value| parse_font_spec(&value))
+        .map(font_settings_from_spec)
+    {
+        return Some(font);
+    }
+    if let Ok(source) = std::fs::read_to_string(config_dir.join("xsettingsd/xsettingsd.conf")) {
+        for line in source.lines() {
+            let line = line.trim();
+            if let Some((key, value)) = line.split_once(char::is_whitespace) {
+                if key == "Gtk/FontName" {
+                    if let Some(spec) = parse_font_spec(value.trim().trim_matches('"')) {
+                        return Some(font_settings_from_spec(spec));
+                    }
+                }
+            }
+        }
+    }
+    for relative in ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini"] {
+        if let Some(font) = read_ini(relative)
+            .and_then(|groups| {
+                groups
+                    .get("Settings")
+                    .and_then(|settings| settings.get("gtk-font-name"))
+                    .cloned()
+            })
+            .and_then(|value| parse_font_spec(&value))
+            .map(font_settings_from_spec)
+        {
+            return Some(font);
+        }
+    }
+    None
+}
+
+fn font_settings_from_spec((family, point_size): (String, f32)) -> FontSettings {
+    FontSettings {
+        family,
+        pixel_size: (point_size * logical_dpi() / 72.0).max(1.0),
+        fixed_family: "monospace".into(),
+    }
+}
+
+fn logical_dpi() -> f32 {
+    std::env::var("QMLRS_FONT_DPI")
+        .ok()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(96.0)
+}
+
+fn parse_font_spec(value: &str) -> Option<(String, f32)> {
+    let value = value.trim().trim_matches('"').trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Some((family, rest)) = value.split_once(',') {
+        let family = family.trim().trim_matches('"');
+        let point_size = rest
+            .split(',')
+            .next()
+            .and_then(|part| part.trim().parse::<f32>().ok());
+        if let (false, Some(point_size)) = (family.is_empty(), point_size) {
+            if point_size > 0.0 {
+                return Some((family.to_string(), point_size));
+            }
+        }
+    }
+    // GTK also accepts the "Family 10" form without a comma.
+    let value = value.trim();
+    let split = value
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())?;
+    let family = value[..split.0].trim();
+    let point_size = value[split.0..].trim().parse::<f32>().ok()?;
+    if family.is_empty() || point_size <= 0.0 {
+        return None;
+    }
+    Some((family.to_string(), point_size))
 }
 
 fn load_color_scheme(name: &str, config_dir: Option<&Path>) -> Option<String> {
@@ -305,16 +422,16 @@ fn palette_from_groups(groups: &HashMap<String, HashMap<String, String>>) -> Opt
 
 fn font_from_groups(groups: &HashMap<String, HashMap<String, String>>) -> Option<FontSettings> {
     let general = groups.get("General")?;
-    let value = general.get("font")?;
-    let mut parts = value.split(',');
-    let family = parts.next()?.trim();
-    let point_size = parts.next()?.trim().parse::<f32>().ok()?;
-    if family.is_empty() || point_size <= 0.0 {
-        return None;
-    }
+    let (family, point_size) = parse_font_spec(general.get("font")?)?;
+    let fixed_family = general
+        .get("fixed")
+        .and_then(|value| parse_font_spec(value))
+        .map(|(family, _)| family)
+        .unwrap_or_else(|| "monospace".into());
     Some(FontSettings {
-        family: family.to_string(),
-        pixel_size: (point_size * 96.0 / 72.0).max(1.0),
+        family,
+        pixel_size: (point_size * logical_dpi() / 72.0).max(1.0),
+        fixed_family,
     })
 }
 

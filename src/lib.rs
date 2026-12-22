@@ -50,6 +50,8 @@ pub mod web;
 pub mod project;
 
 #[cfg(feature = "renderer")]
+mod font;
+#[cfg(feature = "renderer")]
 mod scene;
 
 #[cfg(feature = "renderer")]
