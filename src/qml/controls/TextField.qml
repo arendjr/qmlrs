@@ -53,10 +53,11 @@ Control {
 
     TextInput {
         id: input
-        x: root.leftPadding
-        y: root.topPadding
-        width: Math.max(0, root.width - root.leftPadding - root.rightPadding)
-        height: Math.max(0, root.height - root.topPadding - root.bottomPadding)
+        anchors.fill: parent
+        anchors.leftMargin: root.leftPadding
+        anchors.rightMargin: root.rightPadding
+        anchors.topMargin: root.topPadding
+        anchors.bottomMargin: root.bottomPadding
         placeholderText: root.placeholderText
         readOnly: root.readOnly
         echoMode: root.echoMode

@@ -637,6 +637,51 @@ fn gallery_example_loads_image_and_repeater_grid() {
     );
 }
 
+#[test]
+fn gallery_hover_tile_reacts_and_rows_share_a_center_line() {
+    let mut engine = engine();
+    let root = engine
+        .load_file("examples/gallery/Main.qml")
+        .expect("gallery sample loads");
+    let hover_tile = find_by_id(&root, "hoverTile").expect("hover tile exists");
+    let hover_area = find_by_id(&root, "hoverArea").expect("hover area exists");
+    let area = engine
+        .scene()
+        .input_areas
+        .iter()
+        .find(|area| area.node_id == hover_area.node_id())
+        .cloned()
+        .expect("hover input area exists");
+    let initial_color = engine.get_property(&hover_tile, "color");
+    assert!(engine
+        .pointer_moved(area.bounds.center_x(), area.bounds.center_y())
+        .unwrap());
+    assert_eq!(
+        engine.get_property(&hover_area, "containsMouse"),
+        Value::Bool(true)
+    );
+    assert_ne!(
+        engine.get_property(&hover_tile, "color"),
+        initial_color,
+        "hovering the tile did not change its colour"
+    );
+    assert!(engine.pointer_moved(5.0, 5.0).unwrap());
+    assert_eq!(
+        engine.get_property(&hover_area, "containsMouse"),
+        Value::Bool(false)
+    );
+
+    let scene = engine.scene();
+    let check_text = text_bounds(&scene, "Accent border").expect("checkbox label");
+    let clicks_text = text_bounds(&scene, "No clicks yet").expect("clicks counter label");
+    let check_center = check_text.y + check_text.height / 2.0;
+    let clicks_center = clicks_text.y + clicks_text.height / 2.0;
+    assert!(
+        (check_center - clicks_center).abs() < 1.0,
+        "checkbox and counter text are not vertically aligned: {check_text:?} vs {clicks_text:?}"
+    );
+}
+
 struct SampleModel;
 
 impl ListModel for SampleModel {

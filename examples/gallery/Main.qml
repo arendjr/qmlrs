@@ -127,6 +127,7 @@ Window {
                         }
                         Label {
                             text: window.clicks === 0 ? "No clicks yet" : window.clicks + " click" + (window.clicks === 1 ? "" : "s")
+                            height: accentCheck.implicitHeight
                             color: system.placeholderText
                             verticalAlignment: Text.AlignVCenter
                         }
@@ -143,6 +144,7 @@ Window {
                         }
                         Label {
                             width: controlsColumn.width - 222
+                            height: nameField.implicitHeight
                             text: window.name.length > 0 ? "Hello, " + window.name + "!" : "Live binding from TextField"
                             color: system.placeholderText
                             verticalAlignment: Text.AlignVCenter
@@ -329,6 +331,7 @@ Window {
 
                         Label {
                             width: primitivesColumn.width - 202
+                            height: 32
                             text: rawInput.text.length > 0 ? "TextInput: " + rawInput.text : "Plain QtQuick.TextInput"
                             color: system.placeholderText
                             verticalAlignment: Text.AlignVCenter

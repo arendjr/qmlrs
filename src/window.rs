@@ -296,12 +296,17 @@ impl ApplicationHandler for App {
                     .unwrap_or(1.0);
                 self.cursor = (position.x as f32 / scale, position.y as f32 / scale);
                 let mut failure = None;
+                let mut hover_changed = false;
                 if let Some(engine) = self.engine.as_mut() {
-                    if let Err(error) = engine.pointer_moved(self.cursor.0, self.cursor.1) {
-                        failure = Some(error);
+                    match engine.pointer_moved(self.cursor.0, self.cursor.1) {
+                        Ok(changed) => hover_changed = changed,
+                        Err(error) => failure = Some(error),
                     }
                     let shape = engine.cursor_shape_at(self.cursor.0, self.cursor.1);
                     window.set_cursor(cursor_icon(shape.unwrap_or(0)));
+                }
+                if hover_changed {
+                    window.request_redraw();
                 }
                 if let Some(error) = failure {
                     self.fail(event_loop, error);

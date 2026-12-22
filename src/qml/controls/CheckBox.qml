@@ -27,7 +27,7 @@ Control {
     Rectangle {
         id: indicator
         x: root.leftPadding
-        y: (root.height - height) / 2
+        anchors.verticalCenter: parent.verticalCenter
         width: 18
         height: 18
         radius: 4
@@ -51,10 +51,11 @@ Control {
 
     Text {
         id: label
-        x: indicator.x + indicator.width + root.spacing
-        y: root.topPadding
-        width: Math.max(0, root.width - x - root.rightPadding)
-        height: Math.max(0, root.height - root.topPadding - root.bottomPadding)
+        anchors.left: indicator.right
+        anchors.leftMargin: root.spacing
+        anchors.right: parent.right
+        anchors.rightMargin: root.rightPadding
+        anchors.verticalCenter: parent.verticalCenter
         text: root.text
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight

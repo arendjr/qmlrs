@@ -333,3 +333,55 @@ fn tab_traversal_focuses_controls_and_space_activates_them() {
         "Shift+Tab did not move focus backwards"
     );
 }
+
+#[test]
+fn checkbox_internal_layout_follows_its_implicit_size() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            import QtQuick 2.15
+            import QtQuick.Controls 2.15
+            Item {
+                width: 240
+                height: 80
+                CheckBox {
+                    id: check
+                    x: 20
+                    y: 20
+                    text: "Accent border"
+                }
+            }
+            "##,
+        )
+        .unwrap();
+    let check = find_by_id(&root, "check").unwrap();
+    let indicator = find_child_of_type(&check, "Rectangle").unwrap();
+    let scene = engine.scene();
+    let indicator_bounds = scene
+        .items
+        .iter()
+        .find_map(|item| match item {
+            SceneItem::Rect {
+                node_id, bounds, ..
+            } if *node_id == indicator.node_id() => Some(*bounds),
+            _ => None,
+        })
+        .expect("checkbox indicator rectangle");
+    let label_bounds = scene
+        .items
+        .iter()
+        .find_map(|item| match item {
+            SceneItem::Text { text, .. } if text.text == "Accent border" => Some(text.bounds),
+            _ => None,
+        })
+        .expect("checkbox label text");
+    assert!(
+        (indicator_bounds.center_y() - 33.0).abs() < 1.0,
+        "indicator was not centered in the checkbox: {indicator_bounds:?}"
+    );
+    assert!(
+        (indicator_bounds.center_y() - label_bounds.center_y()).abs() < 1.0,
+        "indicator and label are not vertically centered: {indicator_bounds:?} vs {label_bounds:?}"
+    );
+}
