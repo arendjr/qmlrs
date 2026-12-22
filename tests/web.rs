@@ -359,12 +359,16 @@ fn controls_embed_and_run_in_the_web_bundle() {
 import QtQuick.Controls 2.15
 Rectangle {
     id: page
-    width: 360
-    height: 260
+    width: 380
+    height: 620
     color: "#202326"
     property int clicks: 0
     property bool checked: false
     property string accepted: ""
+    property string choice: ""
+    property bool flag: false
+    property int toolClicks: 0
+    property int roundClicks: 0
     Column {
         x: 20
         y: 20
@@ -378,6 +382,60 @@ Rectangle {
             placeholderText: "Name"
             onAccepted: page.accepted = text
         }
+        Row {
+            spacing: 8
+            RadioButton {
+                id: radioA
+                text: "One"
+                checked: true
+                onToggled: if (checked) page.choice = "one"
+            }
+            RadioButton {
+                id: radioB
+                text: "Two"
+                onToggled: if (checked) page.choice = "two"
+            }
+        }
+        Switch {
+            id: flagSwitch
+            text: "Flag"
+            onToggled: page.flag = checked
+        }
+        Slider {
+            id: slider
+            width: 180
+            from: 0
+            to: 100
+            stepSize: 10
+            value: 40
+        }
+        ProgressBar {
+            id: progress
+            width: 180
+            from: 0
+            to: 100
+            value: slider.value
+        }
+        Row {
+            spacing: 8
+            ToolButton {
+                id: tool
+                text: "Tool"
+                onClicked: page.toolClicks += 1
+            }
+            RoundButton {
+                id: round
+                text: "+"
+                checkable: true
+                onClicked: page.roundClicks += 1
+            }
+        }
+        TextArea {
+            id: area
+            width: 180
+            height: 60
+            placeholderText: "Notes"
+        }
     }
 }
 "##,
@@ -386,7 +444,11 @@ Rectangle {
     let (_output, report) = build(project.path(), "Main.qml", WebImportMode::Esm, false);
     let project_js = fs::read_to_string(report.output_dir.join("project.js")).unwrap();
     assert!(
-        project_js.contains("Label") && project_js.contains("TextField"),
+        project_js.contains("Label")
+            && project_js.contains("TextField")
+            && project_js.contains("RadioButton")
+            && project_js.contains("Slider")
+            && project_js.contains("TextArea"),
         "embedded Controls components missing from the web bundle"
     );
     let Some(output) = run_harness(&report.output_dir, "controls") else {

@@ -269,6 +269,12 @@ if (mode === "controls") {
   if (runtimeErrors.length) {
     throw new Error(`runtime errors:\n${runtimeErrors.join("\n")}`);
   }
+  assert(
+    globalThis.Qt.PointingHandCursor === 13 &&
+      globalThis.Qt.ArrowCursor === 0 &&
+      globalThis.Qt.IBeamCursor === 4,
+    "Qt cursor shape constants are missing",
+  );
   assert(findText("Hello Controls"), "Label text missing");
   assert(findText("Run"), "Button text missing");
   assert(findText("Enable"), "CheckBox text missing");
@@ -307,6 +313,77 @@ if (mode === "controls") {
     page.props.accepted === "Ada",
     `TextField accepted signal missing: ${page.props.accepted}`,
   );
+
+  const radioA = Qml.findById("radioA").__qmlNode;
+  const radioB = Qml.findById("radioB").__qmlNode;
+  assert(radioA.props.checked === true, "first RadioButton should start checked");
+  const radioBMouse = radioB.children.find((child) => child.type === "MouseArea");
+  assert(radioBMouse && radioBMouse.element, "RadioButton MouseArea missing");
+  radioBMouse.element.dispatch("pointerdown");
+  radioBMouse.element.dispatch("pointerup");
+  Qml.flush();
+  assert(radioB.props.checked === true, "RadioButton did not become checked");
+  assert(radioA.props.checked === false, "RadioButton did not uncheck its sibling");
+  assert(page.props.choice === "two", `RadioButton toggled signal missing: ${page.props.choice}`);
+
+  const flagSwitch = Qml.findById("flagSwitch").__qmlNode;
+  const switchMouse = flagSwitch.children.find((child) => child.type === "MouseArea");
+  assert(switchMouse && switchMouse.element, "Switch MouseArea missing");
+  switchMouse.element.dispatch("pointerdown");
+  switchMouse.element.dispatch("pointerup");
+  Qml.flush();
+  assert(flagSwitch.props.checked === true, "Switch did not toggle");
+  assert(page.props.flag === true, "Switch toggled signal missing");
+
+  const slider = Qml.findById("slider").__qmlNode;
+  const sliderMouse = slider.children.find((child) => child.type === "MouseArea");
+  assert(sliderMouse && sliderMouse.element, "Slider MouseArea missing");
+  const rect = sliderMouse.element.getBoundingClientRect();
+  const centerY = rect.top + rect.height / 2;
+  sliderMouse.element.dispatch("pointerdown", {
+    clientX: rect.left + rect.width / 2,
+    clientY: centerY,
+  });
+  sliderMouse.element.dispatch("pointermove", {
+    clientX: rect.left + rect.width / 4,
+    clientY: centerY,
+  });
+  sliderMouse.element.dispatch("pointerup", {
+    clientX: rect.left + rect.width / 4,
+    clientY: centerY,
+  });
+  Qml.flush();
+  assert(slider.props.value === 20, `Slider drag did not snap: ${slider.props.value}`);
+  const progress = Qml.findById("progress").__qmlNode;
+  assert(
+    progress.props.value === slider.props.value,
+    `ProgressBar did not follow slider: ${progress.props.value}`,
+  );
+
+  const tool = Qml.findById("tool").__qmlNode;
+  const toolMouse = tool.children.find((child) => child.type === "MouseArea");
+  assert(toolMouse && toolMouse.element, "ToolButton MouseArea missing");
+  toolMouse.element.dispatch("pointerdown");
+  toolMouse.element.dispatch("pointerup");
+  const round = Qml.findById("round").__qmlNode;
+  const roundMouse = round.children.find((child) => child.type === "MouseArea");
+  assert(roundMouse && roundMouse.element, "RoundButton MouseArea missing");
+  roundMouse.element.dispatch("pointerdown");
+  roundMouse.element.dispatch("pointerup");
+  Qml.flush();
+  assert(page.props.toolClicks === 1, `ToolButton click missing: ${page.props.toolClicks}`);
+  assert(page.props.roundClicks === 1, `RoundButton click missing: ${page.props.roundClicks}`);
+  assert(round.props.checked === true, "RoundButton did not toggle");
+
+  const area = Qml.findById("area").__qmlNode;
+  const textEdit = area.children.find((child) => child.type === "TextEdit");
+  assert(textEdit && textEdit.element, "TextArea TextEdit missing");
+  const textarea = textEdit.element.children.find((child) => child.tagName === "TEXTAREA");
+  assert(textarea, "TextArea textarea missing");
+  textarea.value = "hello";
+  textarea.dispatch("input");
+  Qml.flush();
+  assert(area.props.text === "hello", `TextArea text did not sync: ${area.props.text}`);
   console.log("ok");
   process.exit(0);
 }

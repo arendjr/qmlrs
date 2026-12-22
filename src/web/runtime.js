@@ -23,6 +23,28 @@ const QmlRs = (() => {
     RightButton: 0x2,
     MiddleButton: 0x4,
     NoButton: 0,
+    ArrowCursor: 0,
+    UpArrowCursor: 1,
+    CrossCursor: 2,
+    WaitCursor: 3,
+    IBeamCursor: 4,
+    SizeVerCursor: 5,
+    SizeHorCursor: 6,
+    SizeBDiagCursor: 7,
+    SizeFDiagCursor: 8,
+    SizeAllCursor: 9,
+    BlankCursor: 10,
+    SplitVCursor: 11,
+    SplitHCursor: 12,
+    PointingHandCursor: 13,
+    ForbiddenCursor: 14,
+    WhatsThisCursor: 15,
+    BusyCursor: 16,
+    OpenHandCursor: 17,
+    ClosedHandCursor: 18,
+    DragCopyCursor: 19,
+    DragMoveCursor: 20,
+    DragLinkCursor: 21,
     Horizontal: 1,
     Vertical: 2,
     NoModifier: 0,
@@ -2345,13 +2367,21 @@ const QmlRs = (() => {
     if (shape === 2) return "crosshair";
     if (shape === 3) return "wait";
     if (shape === 4) return "text";
-    if (shape === 5) return "ns-resize";
-    if (shape === 6) return "ew-resize";
+    if (shape === 5 || shape === 11) return "ns-resize";
+    if (shape === 6 || shape === 12) return "ew-resize";
+    if (shape === 7) return "nwse-resize";
+    if (shape === 8) return "nesw-resize";
     if (shape === 9) return "move";
+    if (shape === 10) return "none";
     if (shape === 13) return "pointer";
-    if (shape === 14) return "grab";
-    if (shape === 15) return "grabbing";
-    if (shape === 17) return "move";
+    if (shape === 14) return "not-allowed";
+    if (shape === 15) return "help";
+    if (shape === 16) return "progress";
+    if (shape === 17) return "grab";
+    if (shape === 18) return "grabbing";
+    if (shape === 19) return "copy";
+    if (shape === 20) return "move";
+    if (shape === 21) return "alias";
     return "default";
   }
 

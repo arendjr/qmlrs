@@ -384,9 +384,7 @@ impl Compiler {
     }
 
     fn compile_node(&mut self, decl: &ObjectDecl, context: &NodeContext) -> Result<String> {
-        let type_name = if let Some(id) = self.compile_embedded(&decl.type_name)? {
-            format!("@{id}")
-        } else if builtins::is_builtin(&decl.type_name) {
+        let type_name = if builtins::is_builtin(&decl.type_name) {
             self.used_types.insert(decl.type_name.clone());
             decl.type_name.clone()
         } else {
@@ -395,12 +393,17 @@ impl Compiler {
                     let id = self.compile_component_file(&path)?;
                     format!("@{id}")
                 }
-                Err(_) if self.custom_components => {
-                    // Application-defined Rust component.  The browser runtime
-                    // asks the wasm bridge for the generated object tree.
-                    format!("@custom:{}", decl.type_name)
+                Err(_) => {
+                    if let Some(id) = self.compile_embedded(&decl.type_name)? {
+                        format!("@{id}")
+                    } else if self.custom_components {
+                        // Application-defined Rust component.  The browser runtime
+                        // asks the wasm bridge for the generated object tree.
+                        format!("@custom:{}", decl.type_name)
+                    } else {
+                        return Err(Error::UnknownType(decl.type_name.clone()));
+                    }
                 }
-                Err(error) => return Err(error),
             }
         };
 

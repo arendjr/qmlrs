@@ -66,7 +66,7 @@ Control {
         id: mouse
         anchors.fill: parent
         hoverEnabled: true
-        cursorShape: root.enabled ? 13 : 0
+        cursorShape: root.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
         onClicked: {
             if (!root.enabled)
                 return;

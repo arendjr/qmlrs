@@ -5,7 +5,7 @@ import QtQuick.Controls 2.15
 Window {
     id: window
     width: 1120
-    height: 820
+    height: 1120
     visible: true
     title: "qmlrs — Controls gallery"
     color: system.window
@@ -14,6 +14,8 @@ Window {
     property bool emphasize: false
     property string name: ""
     property int selectedCell: -1
+    property int sizeChoice: 1
+    property bool notifications: true
 
     SystemPalette {
         id: system
@@ -90,7 +92,7 @@ Window {
                     }
                     Label {
                         width: controlsColumn.width
-                        text: "Label, Button, CheckBox and TextField are embedded QtQuick.Controls. They read Control.palette and Control.font, so they follow the same theme as SystemPalette."
+                        text: "Embedded QtQuick.Controls read Control.palette and Control.font, so they follow the same theme as SystemPalette."
                         color: system.placeholderText
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
@@ -131,6 +133,10 @@ Window {
                             color: system.placeholderText
                             verticalAlignment: Text.AlignVCenter
                         }
+                        ToolButton {
+                            text: "Reset clicks"
+                            onClicked: window.clicks = 0
+                        }
                     }
 
                     Row {
@@ -149,6 +155,10 @@ Window {
                             color: system.placeholderText
                             verticalAlignment: Text.AlignVCenter
                             elide: Text.ElideRight
+                        }
+                        ToolButton {
+                            text: "Clear field"
+                            onClicked: nameField.text = ""
                         }
                     }
                 }
@@ -343,6 +353,157 @@ Window {
         }
 
         // ---------------------------------------------------------------------
+        // Selection, range and multiline controls
+        // ---------------------------------------------------------------------
+        Row {
+            id: extraRow
+            width: parent.width
+            height: 290
+            spacing: 18
+
+            Rectangle {
+                width: (extraRow.width - 18) / 2
+                height: extraRow.height
+                radius: 16
+                color: system.base
+                border.width: 1
+                border.color: window.emphasize ? system.accent : system.mid
+
+                Column {
+                    anchors.fill: parent
+                    anchors.margins: 22
+                    spacing: 10
+
+                    Label {
+                        text: "Selection controls"
+                        font.pixelSize: 20
+                        font.bold: true
+                    }
+                    Label {
+                        width: parent.width
+                        text: "RadioButton groups are mutually exclusive within their parent, and Switch toggles on and off."
+                        color: system.placeholderText
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                    Row {
+                        spacing: 14
+
+                        RadioButton {
+                            text: "Small"
+                            checked: window.sizeChoice === 0
+                            onToggled: if (checked) window.sizeChoice = 0
+                        }
+                        RadioButton {
+                            text: "Medium"
+                            checked: window.sizeChoice === 1
+                            onToggled: if (checked) window.sizeChoice = 1
+                        }
+                        RadioButton {
+                            text: "Large"
+                            checked: window.sizeChoice === 2
+                            onToggled: if (checked) window.sizeChoice = 2
+                        }
+                    }
+                    Label {
+                        text: window.sizeChoice === 0 ? "Selected size: Small" : (window.sizeChoice === 1 ? "Selected size: Medium" : "Selected size: Large")
+                        color: system.placeholderText
+                        font.pixelSize: 12
+                    }
+                    Row {
+                        spacing: 12
+
+                        Switch {
+                            id: notificationSwitch
+                            text: "Notifications"
+                            checked: window.notifications
+                            onToggled: window.notifications = checked
+                        }
+                        Label {
+                            height: 32
+                            text: window.notifications ? "Enabled" : "Muted"
+                            color: system.placeholderText
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: (extraRow.width - 18) / 2
+                height: extraRow.height
+                radius: 16
+                color: system.base
+                border.width: 1
+                border.color: system.mid
+
+                Column {
+                    anchors.fill: parent
+                    anchors.margins: 22
+                    spacing: 10
+
+                    Label {
+                        text: "Range and text controls"
+                        font.pixelSize: 20
+                        font.bold: true
+                    }
+                    Label {
+                        width: parent.width
+                        text: "Slider, ProgressBar, TextArea and RoundButton complete the embedded control set."
+                        color: system.placeholderText
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                    Row {
+                        spacing: 10
+
+                        RoundButton {
+                            text: "−"
+                            onClicked: volumeSlider.value = Math.max(0, volumeSlider.value - 0.1)
+                        }
+                        Slider {
+                            id: volumeSlider
+                            width: 180
+                            from: 0
+                            to: 1
+                            stepSize: 0.05
+                            value: 0.5
+                        }
+                        RoundButton {
+                            text: "+"
+                            onClicked: volumeSlider.value = Math.min(1, volumeSlider.value + 0.1)
+                        }
+                        Label {
+                            height: 40
+                            text: Math.round(volumeSlider.value * 100) + "%"
+                            color: system.placeholderText
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                    ProgressBar {
+                        width: parent.width
+                        from: 0
+                        to: 1
+                        value: volumeSlider.value
+                    }
+                    TextArea {
+                        id: notesArea
+                        width: parent.width
+                        height: 64
+                        placeholderText: "Type a message…"
+                    }
+                    Label {
+                        width: parent.width
+                        text: notesArea.text.length > 0 ? "Message: " + notesArea.text : "Plain TextArea binds to its text property"
+                        color: system.placeholderText
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
         // Grid + Repeater
         // ---------------------------------------------------------------------
         Rectangle {
@@ -399,7 +560,7 @@ Window {
                             id: cellMouse
                             anchors.fill: parent
                             hoverEnabled: true
-                            cursorShape: 13
+                            cursorShape: Qt.PointingHandCursor
                             onClicked: window.selectedCell = index
                         }
                     }

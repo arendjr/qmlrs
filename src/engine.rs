@@ -1351,26 +1351,18 @@ impl QmlEngine {
         parent: Option<&QmlObject>,
     ) -> Result<QmlObject> {
         let type_name = decl.type_name.clone();
-        if let Some((file_decl, embedded_path)) = self.resolve_embedded_type(&type_name)? {
-            let file_component = ComponentInstance::new(
-                component.base_dir.clone(),
-                Some(embedded_path),
-                Some(component.clone()),
-            );
-            self.install_js_imports(&file_decl.imports, &component.base_dir, &file_component)?;
-            let object =
-                self.create_object(&file_decl.decl, &file_component, extra.clone(), parent)?;
-            self.apply_instance_declaration(decl, &object, component, extra)?;
-            return Ok(object);
-        }
-        let custom_defaults = if builtins::is_builtin(&type_name) {
+        let builtin = builtins::is_builtin(&type_name);
+        let custom_defaults = if builtin {
             None
         } else {
             self.custom_components
                 .get(&type_name)
                 .map(|component| component.defaults().clone())
         };
-        if !builtins::is_builtin(&type_name) && custom_defaults.is_none() {
+        // Application-provided components take precedence over the embedded
+        // QtQuick.Controls fallbacks so apps can define their own `Button`,
+        // `ToolButton`, and similar components.
+        if !builtin && custom_defaults.is_none() {
             if let Some((file_decl, path)) = self.resolve_component_type(&type_name, component)? {
                 let file_component = ComponentInstance::new(
                     path.parent().unwrap_or(Path::new(".")).to_path_buf(),
@@ -1387,15 +1379,27 @@ impl QmlEngine {
                 self.apply_instance_declaration(decl, &object, component, extra)?;
                 return Ok(object);
             }
-            if !self.unknown_type_placeholders {
-                return Err(Error::UnknownType(type_name));
-            }
+        }
+        if let Some((file_decl, embedded_path)) = self.resolve_embedded_type(&type_name)? {
+            let file_component = ComponentInstance::new(
+                component.base_dir.clone(),
+                Some(embedded_path),
+                Some(component.clone()),
+            );
+            self.install_js_imports(&file_decl.imports, &component.base_dir, &file_component)?;
+            let object =
+                self.create_object(&file_decl.decl, &file_component, extra.clone(), parent)?;
+            self.apply_instance_declaration(decl, &object, component, extra)?;
+            return Ok(object);
+        }
+        if !builtin && custom_defaults.is_none() && !self.unknown_type_placeholders {
+            return Err(Error::UnknownType(type_name));
         }
 
         let qml_model =
             (type_name == "ListModel").then(|| Rc::new(RefCell::new(QmlListModel::default())));
         let is_custom = custom_defaults.is_some();
-        let is_placeholder = !builtins::is_builtin(&type_name) && !is_custom;
+        let is_placeholder = !builtin && !is_custom;
         let mut properties = if is_placeholder {
             let mut properties = builtins::default_properties("Rectangle");
             for (name, value) in [
@@ -4323,7 +4327,7 @@ impl QmlEngine {
 
     #[cfg(feature = "renderer")]
     fn activate_control(&mut self, node: &QmlObject) -> Result<()> {
-        let (checkable, checked, has_clicked, has_toggled) = {
+        let (checkable, checked, auto_exclusive, has_clicked, has_toggled) = {
             let data = node.data();
             (
                 data.property("checkable")
@@ -4332,11 +4336,14 @@ impl QmlEngine {
                 data.property("checked")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                data.property("autoExclusive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 data.declared_signals.contains_key("clicked"),
                 data.declared_signals.contains_key("toggled"),
             )
         };
-        if checkable {
+        if checkable && !auto_exclusive {
             self.state.borrow_mut().set_property_value(
                 node,
                 "checked",

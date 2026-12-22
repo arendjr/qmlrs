@@ -669,11 +669,13 @@ mod build {
             resolved: &mut BTreeMap<String, PathBuf>,
         ) -> Result<()> {
             let type_name = decl.type_name.clone();
-            if self.compile_embedded(&type_name)? || builtins::is_builtin(&type_name) {
+            if builtins::is_builtin(&type_name) {
                 self.used_types.insert(type_name);
             } else if let Some(path) = resolve_component(&type_name, base_dir, search_paths) {
                 resolved.insert(type_name, path.clone());
                 self.compile_file(&path)?;
+            } else if self.compile_embedded(&type_name)? {
+                self.used_types.insert(type_name);
             } else if !self.custom_components {
                 return Err(Error::UnknownType(type_name));
             }

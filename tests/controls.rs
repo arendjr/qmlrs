@@ -385,3 +385,236 @@ fn checkbox_internal_layout_follows_its_implicit_size() {
         "indicator and label are not vertically centered: {indicator_bounds:?} vs {label_bounds:?}"
     );
 }
+
+#[test]
+fn selection_range_text_and_tool_controls_respond_to_input() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            import QtQuick 2.15
+            import QtQuick.Controls 2.15
+            Item {
+                width: 460
+                height: 420
+                property int choice: 0
+                property bool flag: false
+                property string toolClicks: ""
+                property int roundClicks: 0
+                Column {
+                    x: 20
+                    y: 20
+                    spacing: 10
+                    Row {
+                        spacing: 8
+                        RadioButton {
+                            id: radioA
+                            text: "Small"
+                            checked: choice === 0
+                            onToggled: if (checked) choice = 0
+                        }
+                        RadioButton {
+                            id: radioB
+                            text: "Large"
+                            checked: choice === 1
+                            onToggled: if (checked) choice = 1
+                        }
+                    }
+                    Switch {
+                        id: flagSwitch
+                        text: "Flag"
+                        onToggled: flag = checked
+                    }
+                    Slider {
+                        id: slider
+                        width: 200
+                        from: 0
+                        to: 100
+                        stepSize: 10
+                        value: 40
+                    }
+                    ProgressBar {
+                        id: progress
+                        width: 200
+                        from: 0
+                        to: 100
+                        value: slider.value
+                    }
+                    Row {
+                        spacing: 8
+                        ToolButton {
+                            id: tool
+                            text: "Tool"
+                            onClicked: toolClicks = toolClicks + "t"
+                        }
+                        RoundButton {
+                            id: round
+                            text: "+"
+                            checkable: true
+                            onClicked: roundClicks += 1
+                        }
+                    }
+                    TextArea {
+                        id: area
+                        width: 220
+                        height: 72
+                        placeholderText: "Notes"
+                    }
+                }
+                Slider {
+                    id: implicitSlider
+                    x: 300
+                    y: 20
+                    from: 0
+                    to: 1
+                    value: 0.25
+                }
+            }
+            "##,
+        )
+        .unwrap();
+
+    let radio_a = find_by_id(&root, "radioA").unwrap();
+    let radio_b = find_by_id(&root, "radioB").unwrap();
+    let switch = find_by_id(&root, "flagSwitch").unwrap();
+    let slider = find_by_id(&root, "slider").unwrap();
+    let progress = find_by_id(&root, "progress").unwrap();
+    let tool = find_by_id(&root, "tool").unwrap();
+    let round = find_by_id(&root, "round").unwrap();
+    let area = find_by_id(&root, "area").unwrap();
+    let implicit_slider = find_by_id(&root, "implicitSlider").unwrap();
+    assert_eq!(
+        engine.get_property(&implicit_slider, "width"),
+        Value::Number(200.0),
+        "Slider did not default to its implicit width"
+    );
+
+    assert_eq!(engine.get_property(&radio_a, "checked"), Value::Bool(true));
+    let radio_b_mouse = find_child_of_type(&radio_b, "MouseArea").unwrap();
+    click_node(&mut engine, &radio_b_mouse);
+    assert_eq!(engine.get_property(&radio_b, "checked"), Value::Bool(true));
+    assert_eq!(engine.get_property(&radio_a, "checked"), Value::Bool(false));
+    assert_eq!(engine.get_property(&root, "choice"), Value::Number(1.0));
+
+    // Clicking the first radio focuses it; Tab moves to the second and Space
+    // selects it, exercising keyboard activation without toggling it back off.
+    let radio_a_mouse = find_child_of_type(&radio_a, "MouseArea").unwrap();
+    click_node(&mut engine, &radio_a_mouse);
+    assert_eq!(engine.get_property(&root, "choice"), Value::Number(0.0));
+    assert!(engine.handle_key("Tab").unwrap());
+    assert_eq!(
+        engine.get_property(&radio_b, "activeFocus"),
+        Value::Bool(true)
+    );
+    assert!(engine.handle_key("Space").unwrap());
+    assert_eq!(engine.get_property(&radio_b, "checked"), Value::Bool(true));
+    assert_eq!(engine.get_property(&radio_a, "checked"), Value::Bool(false));
+    assert_eq!(engine.get_property(&root, "choice"), Value::Number(1.0));
+
+    let switch_mouse = find_child_of_type(&switch, "MouseArea").unwrap();
+    click_node(&mut engine, &switch_mouse);
+    assert_eq!(engine.get_property(&switch, "checked"), Value::Bool(true));
+    assert_eq!(engine.get_property(&root, "flag"), Value::Bool(true));
+    assert!(engine.handle_key("Space").unwrap());
+    assert_eq!(engine.get_property(&switch, "checked"), Value::Bool(false));
+    assert_eq!(engine.get_property(&root, "flag"), Value::Bool(false));
+
+    let slider_mouse = find_child_of_type(&slider, "MouseArea").unwrap();
+    let (center_x, center_y, _) = input_center(&mut engine, &slider_mouse);
+    engine.pointer_pressed(center_x, center_y).unwrap();
+    assert!((engine.get_property(&slider, "value").as_f64().unwrap() - 50.0).abs() < 0.01);
+    engine.pointer_moved(center_x - 50.0, center_y).unwrap();
+    assert!((engine.get_property(&slider, "value").as_f64().unwrap() - 20.0).abs() < 0.01);
+    engine.pointer_released(center_x - 50.0, center_y).unwrap();
+    assert!((engine.get_property(&slider, "value").as_f64().unwrap() - 20.0).abs() < 0.01);
+    assert!(
+        (engine.get_property(&progress, "value").as_f64().unwrap() - 20.0).abs() < 0.01,
+        "ProgressBar did not follow the slider"
+    );
+
+    let tool_mouse = find_child_of_type(&tool, "MouseArea").unwrap();
+    click_node(&mut engine, &tool_mouse);
+    assert_eq!(
+        engine.get_property(&root, "toolClicks"),
+        Value::String("t".into())
+    );
+    let round_mouse = find_child_of_type(&round, "MouseArea").unwrap();
+    click_node(&mut engine, &round_mouse);
+    assert_eq!(
+        engine.get_property(&root, "roundClicks"),
+        Value::Number(1.0)
+    );
+    assert_eq!(engine.get_property(&round, "checked"), Value::Bool(true));
+
+    assert!(
+        scene_text(&mut engine, "Notes").is_some(),
+        "TextArea placeholder was not painted"
+    );
+    let text_edit = find_child_of_type(&area, "TextEdit").unwrap();
+    let (area_x, area_y, _) = input_center(&mut engine, &text_edit);
+    engine.pointer_pressed(area_x, area_y).unwrap();
+    engine.pointer_released(area_x, area_y).unwrap();
+    assert!(engine.insert_text("hello").unwrap());
+    assert_eq!(
+        engine.get_property(&area, "text"),
+        Value::String("hello".into())
+    );
+    let scene = engine.scene();
+    let wrapped = scene.items.iter().find_map(|item| match item {
+        SceneItem::Text { text, .. } if text.text == "hello" => Some(text.wrap_mode),
+        _ => None,
+    });
+    assert_eq!(wrapped, Some(1), "TextArea did not propagate wrapMode");
+}
+
+#[test]
+fn qt_cursor_shape_constants_match_qt_values() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            import QtQuick 2.15
+            Item {
+                width: 100
+                height: 100
+                property int arrow: Qt.ArrowCursor
+                property int ibeam: Qt.IBeamCursor
+                property int hand: Qt.PointingHandCursor
+                property int forbidden: Qt.ForbiddenCursor
+                property int busy: Qt.BusyCursor
+                property int openHand: Qt.OpenHandCursor
+                property int closedHand: Qt.ClosedHandCursor
+                property int dragCopy: Qt.DragCopyCursor
+                property int dragMove: Qt.DragMoveCursor
+                property int dragLink: Qt.DragLinkCursor
+                MouseArea {
+                    id: area
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                }
+            }
+            "##,
+        )
+        .unwrap();
+    for (name, expected) in [
+        ("arrow", 0.0),
+        ("ibeam", 4.0),
+        ("hand", 13.0),
+        ("forbidden", 14.0),
+        ("busy", 16.0),
+        ("openHand", 17.0),
+        ("closedHand", 18.0),
+        ("dragCopy", 19.0),
+        ("dragMove", 20.0),
+        ("dragLink", 21.0),
+    ] {
+        assert_eq!(
+            engine.get_property(&root, name),
+            Value::Number(expected),
+            "unexpected Qt cursor constant for {name}"
+        );
+    }
+    let area = find_by_id(&root, "area").unwrap();
+    let (x, y, _) = input_center(&mut engine, &area);
+    assert_eq!(engine.cursor_shape_at(x, y), Some(13));
+}

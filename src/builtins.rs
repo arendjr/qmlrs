@@ -328,12 +328,14 @@ pub(crate) fn default_properties(type_name: &str) -> PropertyMap {
                 }
                 "TextEdit" => {
                     props.insert("text".into(), string(""));
+                    props.insert("placeholderText".into(), string(""));
                     props.insert("color".into(), color(Color::BLACK));
                     props.insert("font.pixelSize".into(), number(16.0));
                     props.insert("font.family".into(), string("sans-serif"));
                     props.insert("font.bold".into(), boolean(false));
                     props.insert("font.italic".into(), boolean(false));
                     props.insert("wrapMode".into(), number(0.0));
+                    props.insert("horizontalAlignment".into(), number(0.0));
                     props.insert("readOnly".into(), boolean(false));
                     props.insert("activeFocus".into(), boolean(false));
                     props.insert("cursorPosition".into(), number(0.0));

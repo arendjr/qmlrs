@@ -609,9 +609,16 @@ fn gallery_example_loads_image_and_repeater_grid() {
     assert!(scene.items.len() > 20);
     assert!(text_bounds(&scene, "High-level controls").is_some());
     assert!(text_bounds(&scene, "Low-level primitives").is_some());
+    assert!(text_bounds(&scene, "Selection controls").is_some());
+    assert!(text_bounds(&scene, "Range and text controls").is_some());
     assert!(text_bounds(&scene, "Grid + Repeater").is_some());
     assert!(text_bounds(&scene, "Hover me").is_some());
     assert!(text_bounds(&scene, "Click me").is_some());
+    assert!(text_bounds(&scene, "Small").is_some());
+    assert!(text_bounds(&scene, "Notifications").is_some());
+    assert!(text_bounds(&scene, "Type a message…").is_some());
+    assert!(find_by_id(&root, "volumeSlider").is_some());
+    assert!(find_by_id(&root, "notesArea").is_some());
 
     let button = find_by_id(&root, "clickButton").expect("gallery Button exists");
     let mouse = button

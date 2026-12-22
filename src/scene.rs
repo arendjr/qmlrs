@@ -1573,8 +1573,11 @@ impl<'a> Painter<'a> {
                         .unwrap_or(1) as i32;
                     let multiline = data.type_name == "TextEdit";
                     let vertical_alignment = if multiline { 0 } else { 0x80 };
-                    let wrap_mode = 0;
-                    let wrap_width = None;
+                    let wrap_mode = data
+                        .property("wrapMode")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0) as i32;
+                    let wrap_width = (wrap_mode != 0 && rect.width > 0.0).then_some(rect.width);
                     let line_height = (font_size * 1.25).max(1.0);
                     let total_chars = display.chars().count();
 
@@ -1589,7 +1592,7 @@ impl<'a> Painter<'a> {
                         None => (0.0, rect.height),
                     };
                     let (render_text, char_start, char_end, text_offset) =
-                        if multiline && visible_height > 0.0 && total_chars > 0 {
+                        if multiline && wrap_mode == 0 && visible_height > 0.0 && total_chars > 0 {
                             let first_line = (visible_top / line_height).floor().max(0.0) as usize;
                             let visible_lines = (((visible_top - first_line as f32 * line_height
                                 + visible_height)
