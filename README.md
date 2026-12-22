@@ -437,11 +437,31 @@ so `qmlproject run` is interactive without paying the release LTO build cost.
 The first build after changing the profile is slower; subsequent runs are
 cached. Pass `--release` when the smallest possible binary is preferred.
 
+### Hot reload
+
+Development builds (`debug_assertions` enabled, as used by `qmlproject run`)
+watch the entry document, imported QML components and JavaScript modules while
+the window is running. Saving a change reloads the QML document in place
+without restarting the process; Rust context objects, models and the window
+surface are kept. Runtime QML state is rebuilt from the edited files.
+
+Hot reloading is compiled out of release builds (including `--release`) and is
+disabled on the web target. Code can also opt out with
+`engine.set_hot_reload(false)` or `QMLRS_HOT_RELOAD=0`, poll explicitly with
+`engine.poll_hot_reload()`, or force a reload with `engine.reload()`.
+Precompiled native builds (see below) embed their QML and are not watched.
+
+Invalid edits are rejected without tearing down the running tree, with the parse
+or load error reported through `take_status_message()`/stderr.
+
 ### Precompiled native builds
 
 `cargo run -- native-precompiled <project> [--release]` builds the same
 generated native host as `native`, but parses every reachable QML file at build
-time. All QML components reachable from the entry document, the reachable JavaScript modules bundled into a single module, and, when reachable, the embedded `FileDialog` are written into a compact `precompiled.qmlrs` blob and included in the executable. This blob is loaded at runtime without need for any QML parsing.
+time. All QML components reachable from the entry document, as well as the
+reachable JavaScript modules are bundled into a single module and written into a
+compact `precompiled.qmlrs` blob, which is included in the executable. This blob
+is loaded at runtime without need for any QML parsing.
 
 The generated host also enables only the optional runtime features it needs:
 the runtime QML parser is omitted unless a Rust backend can load source at
@@ -454,7 +474,7 @@ QML parser, dialog bridge, image decoders or portal client.
 ### Custom Rust QML components
 
 `components.rs` registers application-defined QML types. A component is an
-ordinary item-like object whose declarative subtree is built by Rust:
+ordinary item-like object whose declarative subtree is built in Rust:
 
 ```rust
 use qmlrs::{ComponentHost, CustomComponent, CustomNode};

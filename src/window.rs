@@ -538,18 +538,48 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(gpu) = self.gpu.as_ref() else {
+        let Some(window) = self.gpu.as_ref().map(|gpu| gpu.window.clone()) else {
             return;
         };
+        let mut reloaded = false;
+        if let Some(engine) = self.engine.as_mut() {
+            if engine.hot_reload_enabled() {
+                match engine.poll_hot_reload() {
+                    Ok(changed) => reloaded = changed,
+                    Err(error) => eprintln!("qmlrs: {error}"),
+                }
+            }
+        }
+        if reloaded {
+            self.sync_root_size();
+            if self.options.title.is_none() {
+                if let Some(engine) = self.engine.as_ref() {
+                    let title = engine.window_properties().title;
+                    if !title.is_empty() {
+                        window.set_title(&title);
+                    }
+                }
+            }
+            window.request_redraw();
+        }
         let running = self
             .engine
             .as_ref()
             .map(QmlEngine::has_running_timers)
             .unwrap_or(false);
+        let hot_reload = self
+            .engine
+            .as_ref()
+            .map(QmlEngine::hot_reload_enabled)
+            .unwrap_or(false);
         if running {
             event_loop
                 .set_control_flow(ControlFlow::WaitUntil(Instant::now() + self.frame_interval));
-            gpu.window.request_redraw();
+            window.request_redraw();
+        } else if hot_reload {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + crate::hot_reload::POLL_INTERVAL,
+            ));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }

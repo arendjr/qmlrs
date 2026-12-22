@@ -29,6 +29,8 @@ mod error;
 #[cfg(all(feature = "engine", feature = "file-dialog"))]
 mod fs;
 #[cfg(feature = "engine")]
+mod hot_reload;
+#[cfg(feature = "engine")]
 mod js;
 #[cfg(feature = "compiler")]
 mod js_bundle;

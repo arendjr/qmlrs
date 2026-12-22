@@ -665,6 +665,9 @@ pub struct QmlEngine {
     base_dir: PathBuf,
     source_file: Option<PathBuf>,
     search_paths: Vec<PathBuf>,
+    hot_reload: crate::hot_reload::HotReloadState,
+    #[cfg(debug_assertions)]
+    source_overrides: HashMap<PathBuf, String>,
     component_cache: HashMap<PathBuf, Rc<ComponentFile>>,
     embedded_components: HashMap<String, Rc<ComponentFile>>,
     theme: crate::theme::Theme,
@@ -797,6 +800,9 @@ impl QmlEngine {
             base_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             source_file: None,
             search_paths: Vec::new(),
+            hot_reload: crate::hot_reload::HotReloadState::new(),
+            #[cfg(debug_assertions)]
+            source_overrides: HashMap::new(),
             component_cache: HashMap::new(),
             embedded_components: HashMap::new(),
             theme: crate::theme::system_theme(),
@@ -899,6 +905,8 @@ impl QmlEngine {
     /// structural change.
     #[cfg(feature = "renderer")]
     pub fn scene_shared(&mut self) -> Rc<crate::scene::Scene> {
+        #[cfg(debug_assertions)]
+        self.hot_reload_before_frame();
         #[cfg(feature = "webview")]
         self.pump_webviews();
         let _ = self.flush();
@@ -1130,9 +1138,184 @@ impl QmlEngine {
         self.flush().ok();
     }
 
+    /// Enables or disables development hot reloading for this engine.
+    ///
+    /// Hot reloading is only compiled into development builds (with
+    /// `debug_assertions` enabled).  In release builds this is a no-op and
+    /// [`QmlEngine::hot_reload_enabled`] always returns `false`.
+    pub fn set_hot_reload(&mut self, enabled: bool) {
+        self.hot_reload.set_enabled(enabled);
+    }
+
+    /// Alias for [`QmlEngine::set_hot_reload`].
+    pub fn set_hot_reload_enabled(&mut self, enabled: bool) {
+        self.set_hot_reload(enabled);
+    }
+
+    /// Returns whether development hot reloading is active for this engine.
+    pub fn hot_reload_enabled(&self) -> bool {
+        self.hot_reload.is_enabled() && self.source_file.is_some() && self.precompiled.is_none()
+    }
+
+    /// Checks the loaded QML and JavaScript source files for changes and
+    /// reloads the root document when they differ from the last successful
+    /// load.  Returns `true` when the document was reloaded.
+    ///
+    /// Only available in development builds; release builds always return
+    /// `Ok(false)`.
+    pub fn poll_hot_reload(&mut self) -> Result<bool> {
+        if !self.hot_reload.is_enabled() {
+            return Ok(false);
+        }
+        if self.hot_reload.changed_sources().is_empty() {
+            return Ok(false);
+        }
+        self.apply_hot_reload()
+    }
+
+    /// Alias for [`QmlEngine::poll_hot_reload`].
+    pub fn check_hot_reload(&mut self) -> Result<bool> {
+        self.poll_hot_reload()
+    }
+
+    /// Alias for [`QmlEngine::poll_hot_reload`].
+    pub fn hot_reload(&mut self) -> Result<bool> {
+        self.poll_hot_reload()
+    }
+
+    /// Reloads the loaded QML document from disk immediately.
+    ///
+    /// Only available in development builds; release builds return an error.
+    pub fn reload(&mut self) -> Result<()> {
+        if !self.hot_reload.is_supported() {
+            return Err(Error::runtime(
+                "hot reloading is only available in development builds",
+            ));
+        }
+        if self.precompiled.is_some() {
+            return Err(Error::runtime(
+                "precompiled projects cannot be hot reloaded",
+            ));
+        }
+        if self.source_file.is_none() {
+            return Err(Error::runtime("no QML source file is loaded"));
+        }
+        self.apply_hot_reload()?;
+        Ok(())
+    }
+
+    fn read_source_file(&self, path: &Path) -> std::io::Result<String> {
+        #[cfg(debug_assertions)]
+        if !self.source_overrides.is_empty() && !path.to_string_lossy().starts_with('<') {
+            if let Some(source) = self
+                .source_overrides
+                .get(&crate::hot_reload::watch_key(path))
+            {
+                return Ok(source.clone());
+            }
+        }
+        fs::read_to_string(path)
+    }
+
+    fn source_available(&self, path: &Path) -> bool {
+        if path.is_file() {
+            return true;
+        }
+        #[cfg(debug_assertions)]
+        if !self.source_overrides.is_empty() {
+            return self
+                .source_overrides
+                .contains_key(&crate::hot_reload::watch_key(path));
+        }
+        false
+    }
+
+    fn commit_hot_reload(&mut self) {
+        self.hot_reload.commit_load();
+        for path in self.hot_reload.source_paths() {
+            let source = self.read_source_file(&path).ok();
+            self.hot_reload.set_good_source(path, source);
+        }
+    }
+
+    fn validate_hot_reload_sources(&self) -> Result<()> {
+        #[cfg(feature = "qml-parser")]
+        {
+            for path in self.hot_reload.source_paths() {
+                if path.extension().and_then(|ext| ext.to_str()) != Some("qml") {
+                    continue;
+                }
+                let source = self
+                    .read_source_file(&path)
+                    .map_err(|error| Error::io(&path, error))?;
+                parser::parse_document(&source)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_hot_reload(&mut self) -> Result<bool> {
+        let Some(entry) = self.source_file.clone() else {
+            self.hot_reload.mark_seen();
+            return Ok(false);
+        };
+        if self.precompiled.is_some() {
+            self.hot_reload.mark_seen();
+            return Ok(false);
+        }
+        if let Err(error) = self.validate_hot_reload_sources() {
+            self.hot_reload.mark_seen();
+            self.status_message = Some(format!("hot reload failed: {error}"));
+            return Err(error);
+        }
+        #[cfg(debug_assertions)]
+        let saved_sources = self.hot_reload.good_sources();
+        match self.load_file(&entry) {
+            Ok(_) => Ok(true),
+            Err(error) => {
+                // A runtime error can occur after the old tree has been torn
+                // down.  Restore the last known-good sources so a mistake in
+                // one edit does not leave the application blank.
+                #[cfg(debug_assertions)]
+                {
+                    self.source_overrides = saved_sources;
+                }
+                let restored = self.load_file(&entry);
+                #[cfg(debug_assertions)]
+                {
+                    self.source_overrides.clear();
+                }
+                self.hot_reload.mark_seen();
+                let message = match restored {
+                    Ok(_) => format!("hot reload failed: {error}"),
+                    Err(restore_error) => format!(
+                        "hot reload failed: {error}; could not restore previous component: {restore_error}"
+                    ),
+                };
+                self.status_message = Some(message.clone());
+                Err(Error::runtime(message))
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn hot_reload_before_frame(&mut self) {
+        if !self.hot_reload.is_enabled() {
+            return;
+        }
+        if let Err(error) = self.poll_hot_reload() {
+            if self.status_message.is_none() {
+                self.status_message = Some(error.to_string());
+            }
+        }
+    }
+
     pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<QmlObject> {
         let path = path.as_ref();
-        let source = fs::read_to_string(path).map_err(|error| Error::io(path, error))?;
+        self.hot_reload.track_source(path);
+        let source = self
+            .read_source_file(path)
+            .map_err(|error| Error::io(path, error))?;
         let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         self.load_source_with_file(&source, base, Some(path.to_path_buf()))
     }
@@ -1195,6 +1378,9 @@ impl QmlEngine {
         }
         self.add_import_path(base_dir.clone());
         self.reset_for_load(base_dir.clone(), source_file);
+        if let Some(file) = self.source_file.clone() {
+            self.hot_reload.track_source(&file);
+        }
 
         let component = ComponentInstance::new(base_dir.clone(), self.source_file.clone(), None);
         self.install_js_imports(&document.imports, &base_dir, &component)?;
@@ -1202,10 +1388,12 @@ impl QmlEngine {
         let root = self.create_object(&document.root, &component, extra, None)?;
         self.root = Some(root.clone());
         self.initialize_tree(&root)?;
+        self.commit_hot_reload();
         Ok(root)
     }
 
     fn reset_for_load(&mut self, base_dir: PathBuf, source_file: Option<PathBuf>) {
+        self.hot_reload.begin_load();
         if let Some(root) = self.root.take() {
             self.state.borrow_mut().remove_subtree(&root);
         }
@@ -1816,6 +2004,7 @@ impl QmlEngine {
                 continue;
             }
             let path = base_dir.join(&import.uri);
+            self.hot_reload.track_source(&path);
             let module = self.load_js_module(&path)?;
             component.add_js_import(import.qualifier.clone(), module);
         }
@@ -1861,15 +2050,21 @@ impl QmlEngine {
                 ))
             });
         }
+        self.hot_reload.track_source(path);
         let module = match self.js_import_mode {
             js::JsImportMode::Esm => {
                 js::eval_esm_module(&mut self.context, &self.js_module_loader, &key)?
             }
             js::JsImportMode::QtStyle => {
-                let source = fs::read_to_string(path).map_err(|error| Error::io(path, error))?;
+                let source = self
+                    .read_source_file(path)
+                    .map_err(|error| Error::io(path, error))?;
                 js::eval_script_module(&mut self.context, &source, &key)?
             }
         };
+        for module_path in self.js_module_loader.paths() {
+            self.hot_reload.track_source(&module_path);
+        }
         self.js_module_cache.insert(key, module.clone());
         Ok(module)
     }
@@ -2020,14 +2215,16 @@ impl QmlEngine {
                 candidates.push(path.join(&relative));
             }
             for candidate in candidates {
-                if !candidate.is_file() {
+                if !self.source_available(&candidate) {
                     continue;
                 }
+                self.hot_reload.track_source(&candidate);
                 if let Some(file) = self.component_cache.get(&candidate) {
                     return Ok(Some((file.clone(), candidate)));
                 }
-                let source =
-                    fs::read_to_string(&candidate).map_err(|e| Error::io(&candidate, e))?;
+                let source = self
+                    .read_source_file(&candidate)
+                    .map_err(|e| Error::io(&candidate, e))?;
                 let document = parser::parse_document(&source)?;
                 let file = Rc::new(ComponentFile {
                     decl: Rc::new(document.root),
@@ -3650,8 +3847,22 @@ impl QmlEngine {
     }
 
     pub fn advance(&mut self, delta: Duration) -> Result<bool> {
+        let mut fired = false;
+        #[cfg(debug_assertions)]
+        {
+            if self.hot_reload.is_enabled() {
+                match self.poll_hot_reload() {
+                    Ok(reloaded) => fired |= reloaded,
+                    Err(error) => {
+                        if self.status_message.is_none() {
+                            self.status_message = Some(error.to_string());
+                        }
+                    }
+                }
+            }
+        }
         let delta_ms = delta.as_secs_f64() * 1000.0;
-        let mut fired = self.advance_animations(delta_ms)?;
+        fired |= self.advance_animations(delta_ms)?;
         fired |= self.advance_tweens(delta_ms)?;
         let timer_commands = std::mem::take(&mut self.state.borrow_mut().timer_commands);
         for command in timer_commands {

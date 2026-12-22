@@ -712,6 +712,10 @@ impl QmlModuleLoader {
     pub fn insert(&self, path: PathBuf, module: Module) {
         self.modules.borrow_mut().insert(path, module);
     }
+
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.modules.borrow().keys().cloned().collect()
+    }
 }
 
 impl ModuleLoader for QmlModuleLoader {
