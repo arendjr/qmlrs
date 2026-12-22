@@ -40,6 +40,26 @@ export const dark = {
   syntaxNumber: "#d69a5c",
   syntaxType: "#ff8080",
   syntaxProperty: "#d6cf9a",
+  // QtQuick.Controls palette roles
+  window: "#1c1c1c",
+  windowText: "#eef4f9",
+  base: "#1e1e1e",
+  alternateBase: "#1f1f1f",
+  toolTipBase: "#2d2d2d",
+  toolTipText: "#eef4f9",
+  placeholderText: "#737c82",
+  button: "#2d2d2d",
+  buttonText: "#eef4f9",
+  brightText: "#ffffff",
+  light: "#4a4a4a",
+  midlight: "#303030",
+  dark: "#141414",
+  mid: "#343434",
+  shadow: "#141414",
+  highlight: "#57b9fc",
+  highlightedText: "#10181d",
+  link: "#57b9fc",
+  linkVisited: "#b182fe",
 };
 
 export const light = {
@@ -75,6 +95,26 @@ export const light = {
   syntaxNumber: "#a45b1a",
   syntaxType: "#c03030",
   syntaxProperty: "#7a5c00",
+  // QtQuick.Controls palette roles
+  window: "#ffffff",
+  windowText: "#1f2326",
+  base: "#ffffff",
+  alternateBase: "#f4f4f4",
+  toolTipBase: "#ececec",
+  toolTipText: "#1f2326",
+  placeholderText: "#8a9297",
+  button: "#ececec",
+  buttonText: "#1f2326",
+  brightText: "#ffffff",
+  light: "#b8b8b8",
+  midlight: "#e7e7e7",
+  dark: "#c4c4c4",
+  mid: "#d4d4d4",
+  shadow: "#c4c4c4",
+  highlight: "#1f8fd9",
+  highlightedText: "#ffffff",
+  link: "#1f8fd9",
+  linkVisited: "#7f56c5",
 };
 
 export function palette(darkMode) {

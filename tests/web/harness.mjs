@@ -307,6 +307,75 @@ if (mode === "controls") {
     page.props.accepted === "Ada",
     `TextField accepted signal missing: ${page.props.accepted}`,
   );
+
+  const tool = Qml.findById("tool").__qmlNode;
+  const toolMouse = tool.children.find((child) => child.type === "MouseArea");
+  assert(toolMouse && toolMouse.element, "ToolButton MouseArea missing");
+  toolMouse.element.dispatch("pointerdown");
+  toolMouse.element.dispatch("pointerup");
+  Qml.flush();
+  assert(page.props.toolClicks === 1, `ToolButton click did not fire: ${page.props.toolClicks}`);
+
+  const radio1 = Qml.findById("radio1").__qmlNode;
+  const radio2 = Qml.findById("radio2").__qmlNode;
+  const radio2Mouse = radio2.children.find((child) => child.type === "MouseArea");
+  assert(radio2Mouse && radio2Mouse.element, "RadioButton MouseArea missing");
+  radio2Mouse.element.dispatch("pointerdown");
+  radio2Mouse.element.dispatch("pointerup");
+  Qml.flush();
+  assert(
+    radio1.props.checked === false && radio2.props.checked === true,
+    "RadioButton did not switch",
+  );
+
+  const toggle = Qml.findById("toggle").__qmlNode;
+  const toggleMouse = toggle.children.find((child) => child.type === "MouseArea");
+  assert(toggleMouse && toggleMouse.element, "Switch MouseArea missing");
+  toggleMouse.element.dispatch("pointerdown");
+  toggleMouse.element.dispatch("pointerup");
+  Qml.flush();
+  assert(toggle.props.checked === true, "Switch did not toggle");
+
+  const progress = Qml.findById("progress").__qmlNode;
+  assert(Number(progress.props.value) === 40, `ProgressBar value wrong: ${progress.props.value}`);
+  const scroll = Qml.findById("scroll").__qmlNode;
+  assert(
+    Number(scroll.props.size) === 0.5 && Number(scroll.props.position) === 0.25,
+    "ScrollBar state wrong",
+  );
+
+  const tabs = Qml.findById("tabs").__qmlNode;
+  const tab1 = Qml.findById("tab1").__qmlNode;
+  const tab2 = Qml.findById("tab2").__qmlNode;
+  assert(tabs.props.count === 2, `TabBar count wrong: ${tabs.props.count}`);
+  const tab2Mouse = tab2.children.find((child) => child.type === "MouseArea");
+  assert(tab2Mouse && tab2Mouse.element, "TabButton MouseArea missing");
+  tab2Mouse.element.dispatch("pointerdown");
+  tab2Mouse.element.dispatch("pointerup");
+  Qml.flush();
+  assert(tabs.props.currentIndex === 1, `TabBar did not select tab: ${tabs.props.currentIndex}`);
+  assert(
+    tab1.props.checked === false && tab2.props.checked === true,
+    "TabButton check state wrong",
+  );
+
+  const menuItem = Qml.findById("menuItem").__qmlNode;
+  menuItem.emit("triggered");
+  Qml.flush();
+  assert(
+    page.props.menuAction === "ran",
+    `MenuItem triggered signal missing: ${page.props.menuAction}`,
+  );
+
+  const dialog = Qml.findById("dialog").__qmlNode;
+  assert(dialog.props.visible !== true, "Dialog started visible");
+  dialog.proxy.open();
+  Qml.flush();
+  assert(dialog.props.visible === true, "Dialog did not open");
+  dialog.proxy.accept();
+  Qml.flush();
+  assert(dialog.props.visible === false, "Dialog did not close on accept");
+  assert(page.props.dialogAccepted === "accepted", "Dialog accepted signal missing");
   console.log("ok");
   process.exit(0);
 }
@@ -358,8 +427,22 @@ if (mode === "editor-panels") {
     `library wheel did not scroll: ${flickNode.props.contentY}`,
   );
 
+  const menuLabels = {
+    new: "New",
+    open: "Open…",
+    save: "Save",
+    saveAs: "Save As…",
+    quit: "Quit",
+    design: "Design Mode",
+    code: "Code Mode",
+    fps: "Show FPS Counter",
+    theme: "Light Theme",
+    resetLayout: "Reset Panel Layout",
+    about: "About qmlrs Studio",
+  };
   function findMenuEntry(node, action) {
-    if (node.props && node.props.row && node.props.row.action === action) return node;
+    const label = menuLabels[action] || action;
+    if (node.props && node.props.text === label && "checkable" in node.props) return node;
     for (const child of [...(node.children || []), ...(node.generated || [])]) {
       const found = findMenuEntry(child, action);
       if (found) return found;

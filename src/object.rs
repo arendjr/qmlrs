@@ -109,6 +109,11 @@ pub(crate) struct Binding {
     /// Node whose JavaScript scope evaluates the expression. `None` means the
     /// binding target's own scope.
     pub scope_node: Option<u64>,
+    /// Component instance that provides the id scope for bindings written at a
+    /// component's use site. This keeps the embedded component's internal ids
+    /// from shadowing ids from the enclosing document.
+    #[cfg(feature = "engine")]
+    pub scope_component: Option<Rc<ComponentInstance>>,
     /// Set while a state temporarily owns the property. The value is the state
     /// group's node id.
     pub state_owner: Option<u64>,
@@ -121,12 +126,16 @@ pub(crate) struct Handler {
     pub parameters: Vec<String>,
     pub signal: String,
     pub scope_node: Option<u64>,
+    #[cfg(feature = "engine")]
+    pub scope_component: Option<Rc<ComponentInstance>>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingAssignment {
     pub assignment: Assignment,
     pub scope_node: Option<u64>,
+    #[cfg(feature = "engine")]
+    pub scope_component: Option<Rc<ComponentInstance>>,
 }
 
 #[derive(Debug, Clone)]

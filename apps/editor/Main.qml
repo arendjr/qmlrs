@@ -1,5 +1,6 @@
 import QtQuick 2.15
 import QtQuick.Window 2.15
+import QtQuick.Controls 2.15
 import "components/Theme.js" as Theme
 
 Window {
@@ -48,81 +49,6 @@ Window {
     property real resizeGrabY: 0
     property string openMenu: ""
     property bool aboutOpen: false
-    property var fileMenuItems: [
-        {
-            label: "New",
-            action: "new",
-            shortcut: "Ctrl+N"
-        },
-        {
-            label: "Open…",
-            action: "open",
-            shortcut: "Ctrl+O"
-        },
-        {
-            separator: true
-        },
-        {
-            label: "Save",
-            action: "save",
-            shortcut: "Ctrl+S"
-        },
-        {
-            label: "Save As…",
-            action: "saveAs",
-            shortcut: "Ctrl+Shift+S"
-        },
-        {
-            separator: true
-        },
-        {
-            label: "Quit",
-            action: "quit",
-            shortcut: "Ctrl+Q"
-        }
-    ]
-    property var viewMenuItems: [
-        {
-            label: "Design Mode",
-            action: "design",
-            shortcut: "Ctrl+1"
-        },
-        {
-            label: "Code Mode",
-            action: "code",
-            shortcut: "Ctrl+2"
-        },
-        {
-            separator: true
-        },
-        {
-            label: "Show FPS Counter",
-            action: "fps",
-            shortcut: "Ctrl+Shift+F"
-        },
-        {
-            label: "Light Theme",
-            action: "theme",
-            shortcut: "Ctrl+Shift+L"
-        }
-    ]
-    // Check marks are driven by a small value list so changing `viewMode`,
-    // `showFps` or the theme does not rebuild the menu delegates.
-    property var checkedMenuActions: [window.viewMode === "design" ? "design" : "code", window.showFps ? "fps" : "", window.darkMode ? "" : "theme"]
-    property var windowMenuItems: [
-        {
-            label: "Reset Panel Layout",
-            action: "resetLayout",
-            shortcut: "Ctrl+0"
-        }
-    ]
-    property var helpMenuItems: [
-        {
-            label: "About qmlrs Studio",
-            action: "about",
-            shortcut: "F1"
-        }
-    ]
 
     function toggleMenu(name) {
         window.openMenu = window.openMenu === name ? "" : name;
@@ -130,6 +56,17 @@ Window {
 
     function closeMenu() {
         window.openMenu = "";
+    }
+
+    function syncMenuChecks() {
+        if (designMenuItem.checked !== (window.viewMode === "design"))
+            designMenuItem.checked = window.viewMode === "design";
+        if (codeMenuItem.checked !== (window.viewMode === "code"))
+            codeMenuItem.checked = window.viewMode === "code";
+        if (fpsMenuItem.checked !== window.showFps)
+            fpsMenuItem.checked = window.showFps;
+        if (themeMenuItem.checked !== !window.darkMode)
+            themeMenuItem.checked = !window.darkMode;
     }
 
     function resetLayout() {
@@ -162,6 +99,7 @@ Window {
             window.resetLayout();
         else if (action === "about")
             window.aboutOpen = true;
+        window.syncMenuChecks();
     }
 
     function beginResize(mode, grabX, grabY) {
@@ -422,38 +360,51 @@ Window {
         Row {
             x: 8
             height: parent.height
+            spacing: 2
 
-            MenuBarItem {
+            ToolButton {
                 id: fileMenuButton
-                width: 54
-                label: "File"
-                active: window.openMenu === "file"
+                width: 62
+                height: 30
+                text: "File"
+                autoRaise: true
+                highlighted: window.openMenu === "file"
+                font.pixelSize: 12
                 palette: window.palette
-                onTriggered: window.toggleMenu("file")
+                onClicked: window.toggleMenu("file")
             }
-            MenuBarItem {
+            ToolButton {
                 id: viewMenuButton
-                width: 54
-                label: "View"
-                active: window.openMenu === "view"
+                width: 62
+                height: 30
+                text: "View"
+                autoRaise: true
+                highlighted: window.openMenu === "view"
+                font.pixelSize: 12
                 palette: window.palette
-                onTriggered: window.toggleMenu("view")
+                onClicked: window.toggleMenu("view")
             }
-            MenuBarItem {
+            ToolButton {
                 id: windowMenuButton
-                width: 76
-                label: "Window"
-                active: window.openMenu === "window"
+                width: 84
+                height: 30
+                text: "Window"
+                autoRaise: true
+                highlighted: window.openMenu === "window"
+                font.pixelSize: 12
                 palette: window.palette
-                onTriggered: window.toggleMenu("window")
+                onClicked: window.toggleMenu("window")
             }
-            MenuBarItem {
+            ToolButton {
                 id: helpMenuButton
-                width: 54
-                label: "Help"
-                active: window.openMenu === "help"
+                width: 62
+                height: 30
+                text: "Help"
+                autoRaise: true
+                highlighted: window.openMenu === "help"
+                font.pixelSize: 12
                 palette: window.palette
-                onTriggered: window.toggleMenu("help")
+                onClicked: window.toggleMenu("help")
             }
         }
     }
@@ -901,10 +852,19 @@ Window {
             }
         }
 
-        ScrollIndicator {
+        ScrollBar {
             id: libraryScrollIndicator
-            hovered: libraryHover.containsMouse
-            flickable: libraryFlick
+            anchors.top: libraryFlick.top
+            anchors.bottom: libraryFlick.bottom
+            anchors.right: libraryFlick.right
+            anchors.rightMargin: 4
+            width: 6
+            orientation: Qt.Vertical
+            policy: ScrollBar.AsNeeded
+            interactive: false
+            active: libraryHover.containsMouse
+            size: libraryFlick.height / Math.max(1, libraryFlick.contentHeight)
+            position: libraryFlick.contentY / Math.max(1, libraryFlick.contentHeight)
             palette: window.palette
         }
     }
@@ -1078,10 +1038,19 @@ Window {
             }
         }
 
-        ScrollIndicator {
+        ScrollBar {
             id: propertiesScrollIndicator
-            hovered: propertiesHover.containsMouse
-            flickable: propertiesFlick
+            anchors.top: propertiesFlick.top
+            anchors.bottom: propertiesFlick.bottom
+            anchors.right: propertiesFlick.right
+            anchors.rightMargin: 4
+            width: 6
+            orientation: Qt.Vertical
+            policy: ScrollBar.AsNeeded
+            interactive: false
+            active: propertiesHover.containsMouse
+            size: propertiesFlick.height / Math.max(1, propertiesFlick.contentHeight)
+            position: propertiesFlick.contentY / Math.max(1, propertiesFlick.contentHeight)
             palette: window.palette
         }
     }
@@ -1182,156 +1151,343 @@ Window {
         onClicked: window.closeMenu()
     }
 
-    MenuPopup {
+    Menu {
         id: fileMenu
         visible: window.openMenu === "file"
         anchors.top: menuBar.bottom
         anchors.left: fileMenuButton.left
-        items: window.fileMenuItems
-        checkedActions: window.checkedMenuActions
+        width: 224
         palette: window.palette
-        onTriggered: window.runMenuAction(fileMenu.currentAction)
+
+        MenuItem {
+            id: newMenuItem
+            text: "New"
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("new")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "Ctrl+N"
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
+        MenuItem {
+            id: openMenuItem
+            text: "Open…"
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("open")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "Ctrl+O"
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
+        MenuSeparator {
+            palette: window.palette
+        }
+        MenuItem {
+            id: saveMenuItem
+            text: "Save"
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("save")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "Ctrl+S"
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
+        MenuItem {
+            id: saveAsMenuItem
+            text: "Save As…"
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("saveAs")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "Ctrl+Shift+S"
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
+        MenuSeparator {
+            palette: window.palette
+        }
+        MenuItem {
+            id: quitMenuItem
+            text: "Quit"
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("quit")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "Ctrl+Q"
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
     }
 
-    MenuPopup {
+    Menu {
         id: viewMenu
         visible: window.openMenu === "view"
         anchors.top: menuBar.bottom
         anchors.left: viewMenuButton.left
-        items: window.viewMenuItems
-        checkedActions: window.checkedMenuActions
+        width: 224
         palette: window.palette
-        onTriggered: window.runMenuAction(viewMenu.currentAction)
+        onVisibleChanged: {
+            if (visible)
+                window.syncMenuChecks();
+        }
+
+        MenuItem {
+            id: designMenuItem
+            text: "Design Mode"
+            checkable: true
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("design")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "Ctrl+1"
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
+        MenuItem {
+            id: codeMenuItem
+            text: "Code Mode"
+            checkable: true
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("code")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "Ctrl+2"
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
+        MenuSeparator {
+            palette: window.palette
+        }
+        MenuItem {
+            id: fpsMenuItem
+            text: "Show FPS Counter"
+            checkable: true
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("fps")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "Ctrl+Shift+F"
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
+        MenuItem {
+            id: themeMenuItem
+            text: "Light Theme"
+            checkable: true
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("theme")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "Ctrl+Shift+L"
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
     }
 
-    MenuPopup {
+    Menu {
         id: windowMenu
         visible: window.openMenu === "window"
         anchors.top: menuBar.bottom
         anchors.left: windowMenuButton.left
-        items: window.windowMenuItems
-        checkedActions: window.checkedMenuActions
+        width: 224
         palette: window.palette
-        onTriggered: window.runMenuAction(windowMenu.currentAction)
+
+        MenuItem {
+            id: resetLayoutMenuItem
+            text: "Reset Panel Layout"
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("resetLayout")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "Ctrl+0"
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
     }
 
-    MenuPopup {
+    Menu {
         id: helpMenu
         visible: window.openMenu === "help"
         anchors.top: menuBar.bottom
         anchors.left: helpMenuButton.left
-        items: window.helpMenuItems
-        checkedActions: window.checkedMenuActions
+        width: 224
         palette: window.palette
-        onTriggered: window.runMenuAction(helpMenu.currentAction)
+
+        MenuItem {
+            id: aboutMenuItem
+            text: "About qmlrs Studio"
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("about")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "F1"
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
     }
 
     // ---------------------------------------------------------------------
     // About dialog
     // ---------------------------------------------------------------------
-    Rectangle {
-        id: aboutOverlay
-        anchors.fill: parent
-        color: "#b3000000"
+    Dialog {
+        id: aboutDialog
+        width: 460
+        height: 252
+        title: "About qmlrs Studio"
         visible: window.aboutOpen
+        modal: true
+        font.pixelSize: 12
+        palette: window.palette
 
-        MouseArea {
-            anchors.fill: parent
-            onClicked: window.aboutOpen = false
+        Rectangle {
+            x: 24
+            y: 62
+            width: 44
+            height: 44
+            radius: 10
+            color: window.palette.accent
+
+            Text {
+                anchors.centerIn: parent
+                text: "Q"
+                color: window.palette.accentText
+                font.pixelSize: 22
+                font.bold: true
+            }
+        }
+
+        Text {
+            x: 84
+            y: 62
+            width: parent.width - 108
+            height: 24
+            text: "qmlrs Studio"
+            color: window.palette.text
+            font.pixelSize: 18
+            font.bold: true
+            verticalAlignment: Text.AlignVCenter
+        }
+
+        Text {
+            x: 84
+            y: 88
+            width: parent.width - 108
+            height: 18
+            text: "QML design & live preview"
+            color: window.palette.muted
+            font.pixelSize: 11
         }
 
         Rectangle {
-            anchors.centerIn: parent
-            width: 420
-            height: 228
-            radius: 8
-            color: window.palette.panel
-            border.width: 1
-            border.color: window.palette.borderStrong
+            x: 24
+            y: 122
+            width: parent.width - 48
+            height: 1
+            color: window.palette.border
+        }
 
-            MouseArea {
-                anchors.fill: parent
-            }
+        Text {
+            x: 24
+            y: 134
+            width: parent.width - 48
+            height: 56
+            text: "A design tool built on the qmlrs runtime. Edit QML, select components in the live preview, and tune properties without leaving the canvas."
+            color: window.palette.muted
+            font.pixelSize: 11
+            wrapMode: Text.WordWrap
+        }
 
-            Rectangle {
-                x: 24
-                y: 24
-                width: 44
-                height: 44
-                radius: 10
-                color: window.palette.accent
+        Text {
+            x: 24
+            y: 202
+            width: parent.width - 140
+            height: 18
+            text: "QtQuick 2.15 · pure Rust runtime"
+            color: window.palette.faint
+            font.pixelSize: 10
+        }
 
-                Text {
-                    anchors.centerIn: parent
-                    text: "Q"
-                    color: window.palette.accentText
-                    font.pixelSize: 22
-                    font.bold: true
-                }
-            }
-
-            Text {
-                x: 84
-                y: 24
-                width: parent.width - 108
-                height: 24
-                text: "qmlrs Studio"
-                color: window.palette.text
-                font.pixelSize: 18
-                font.bold: true
-                verticalAlignment: Text.AlignVCenter
-            }
-
-            Text {
-                x: 84
-                y: 50
-                width: parent.width - 108
-                height: 18
-                text: "QML design & live preview"
-                color: window.palette.muted
-                font.pixelSize: 11
-            }
-
-            Rectangle {
-                x: 24
-                y: 86
-                width: parent.width - 48
-                height: 1
-                color: window.palette.border
-            }
-
-            Text {
-                x: 24
-                y: 98
-                width: parent.width - 48
-                height: 56
-                text: "A design tool built on the qmlrs runtime. Edit QML, select components in the live preview, and tune properties without leaving the canvas."
-                color: window.palette.muted
-                font.pixelSize: 11
-                wrapMode: Text.WordWrap
-            }
-
-            Text {
-                x: 24
-                y: 158
-                width: parent.width - 48
-                height: 18
-                text: "QtQuick 2.15 · pure Rust runtime"
-                color: window.palette.faint
-                font.pixelSize: 10
-            }
-
-            ToolButton {
-                id: aboutClose
-                anchors.right: parent.right
-                anchors.rightMargin: 20
-                anchors.bottom: parent.bottom
-                anchors.bottomMargin: 16
-                text: "Close"
-                primary: true
-                palette: window.palette
-                onClicked: window.aboutOpen = false
-            }
+        ToolButton {
+            id: aboutClose
+            anchors.right: parent.right
+            anchors.rightMargin: 20
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 16
+            text: "Close"
+            highlighted: true
+            autoRaise: false
+            font.pixelSize: 12
+            palette: window.palette
+            onClicked: window.aboutOpen = false
         }
     }
 }

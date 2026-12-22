@@ -148,6 +148,10 @@ pub(crate) fn default_properties(type_name: &str) -> PropertyMap {
         "Control" => {
             add_item_defaults(&mut props);
             add_palette_defaults(&mut props);
+            props.insert(
+                "palette".into(),
+                PropertySlot::new(Value::Undefined, PropertyKind::Var),
+            );
             add_control_font_defaults(&mut props);
             props.insert("padding".into(), number(0.0));
             props.insert("leftPadding".into(), number(0.0));

@@ -1,4 +1,5 @@
 import QtQuick 2.15
+import QtQuick.Controls 2.15
 import "Theme.js" as Theme
 
 Item {
@@ -79,29 +80,19 @@ Item {
         Repeater {
             model: root.presets
 
-            delegate: Rectangle {
+            delegate: ToolButton {
                 width: (grid.width - 24) / 9
                 height: 22
-                radius: 4
-                color: mouse.containsMouse ? root.palette.hover : root.palette.panelAlt
-                border.width: 1
-                border.color: mouse.containsMouse ? root.palette.accent : root.palette.border
-
-                Text {
-                    anchors.centerIn: parent
-                    text: modelData.label
-                    color: modelData.mode === "clear" ? root.palette.red : root.palette.text
-                    font.pixelSize: 11
-                    font.bold: true
-                }
-
-                MouseArea {
-                    id: mouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: 13
-                    onClicked: root.presetSelected(modelData.mode)
-                }
+                text: modelData.label
+                autoRaise: false
+                leftPadding: 0
+                rightPadding: 0
+                topPadding: 0
+                bottomPadding: 0
+                font.pixelSize: 11
+                font.bold: true
+                palette: root.palette
+                onClicked: root.presetSelected(modelData.mode)
             }
         }
     }
