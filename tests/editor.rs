@@ -35,11 +35,30 @@ fn find_by_type(node: &QmlObject, type_name: &str) -> Option<QmlObject> {
     None
 }
 
+fn menu_action_label(action: &str) -> &str {
+    match action {
+        "new" => "New",
+        "open" => "Open…",
+        "save" => "Save",
+        "saveAs" => "Save As…",
+        "quit" => "Quit",
+        "design" => "Design Mode",
+        "code" => "Code Mode",
+        "fps" => "Show FPS Counter",
+        "theme" => "Light Theme",
+        "resetLayout" => "Reset Panel Layout",
+        "about" => "About qmlrs Studio",
+        other => other,
+    }
+}
+
 fn find_menu_entry(node: &QmlObject, action: &str) -> Option<QmlObject> {
-    if let Value::Map(row) = node.property("row") {
-        if row.get("action") == Some(&Value::String(action.to_string())) {
-            return Some(node.clone());
-        }
+    let label = menu_action_label(action);
+    if node.type_name() == "Control"
+        && node.property("text") == Value::String(label.to_string())
+        && node.has_property("checkable")
+    {
+        return Some(node.clone());
     }
     for child in node.children() {
         if let Some(found) = find_menu_entry(&child, action) {
@@ -1323,7 +1342,7 @@ fn editor_previews_component_files_with_sample_data() {
             "openPath",
             &[Value::String(
                 Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("apps/editor/components/MenuEntry.qml")
+                    .join("apps/editor/components/DesignElement.qml")
                     .display()
                     .to_string(),
             )],
@@ -1347,7 +1366,7 @@ fn editor_previews_component_files_with_sample_data() {
     );
     assert_eq!(
         engine.get_property(&root, "previewHeight").as_f64(),
-        Some(28.0)
+        Some(88.0)
     );
 
     engine
@@ -1356,7 +1375,7 @@ fn editor_previews_component_files_with_sample_data() {
             "openPath",
             &[Value::String(
                 Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("apps/editor/components/MenuPopup.qml")
+                    .join("apps/editor/components/FpsBadge.qml")
                     .display()
                     .to_string(),
             )],
@@ -1365,7 +1384,7 @@ fn editor_previews_component_files_with_sample_data() {
     assert!(poll_preview_until_ready(
         &mut engine,
         &root,
-        224.0,
+        78.0,
         std::time::Duration::from_secs(10)
     ));
     assert_eq!(
@@ -1376,15 +1395,11 @@ fn editor_previews_component_files_with_sample_data() {
     );
     assert_eq!(
         engine.get_property(&root, "previewWidth").as_f64(),
-        Some(224.0)
+        Some(78.0)
     );
-    assert!(
-        engine
-            .get_property(&root, "previewHeight")
-            .as_f64()
-            .unwrap_or(0.0)
-            > 100.0,
-        "MenuPopup preview did not size to its injected items"
+    assert_eq!(
+        engine.get_property(&root, "previewHeight").as_f64(),
+        Some(24.0)
     );
 }
 

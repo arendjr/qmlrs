@@ -1,4 +1,5 @@
 import QtQuick 2.15
+import QtQuick.Controls 2.15
 import "Theme.js" as Theme
 
 Rectangle {
@@ -12,6 +13,11 @@ Rectangle {
     property int tabWidth: 104
 
     signal tabClicked(int index)
+
+    onActiveTabChanged: {
+        if (tabBar.currentIndex !== root.activeTab)
+            tabBar.currentIndex = root.activeTab;
+    }
 
     radius: 8
     color: palette.panel
@@ -62,50 +68,27 @@ Rectangle {
         color: palette.border
     }
 
-    Row {
+    TabBar {
+        id: tabBar
+        x: 0
+        y: 0
         width: Math.min(parent.width, root.tabs.length * root.tabWidth)
         height: 46
         visible: root.tabs.length > 0
+        currentIndex: root.activeTab
+        spacing: 0
+        palette: root.palette
+        onCurrentIndexChanged: {
+            if (currentIndex !== root.activeTab)
+                root.tabClicked(currentIndex);
+        }
 
         Repeater {
             model: root.tabs
 
-            delegate: Rectangle {
-                width: root.tabWidth
-                height: 46
-                color: index === root.activeTab ? root.palette.panel : root.palette.panelRaised
-
-                Rectangle {
-                    x: 0
-                    y: 0
-                    width: parent.width
-                    height: 2
-                    color: root.palette.accent
-                    visible: index === root.activeTab
-                }
-
-                Rectangle {
-                    x: 0
-                    y: parent.height - 1
-                    width: parent.width
-                    height: 1
-                    color: root.palette.border
-                    visible: index !== root.activeTab
-                }
-
-                Text {
-                    anchors.centerIn: parent
-                    text: modelData
-                    color: index === root.activeTab ? root.palette.text : root.palette.muted
-                    font.pixelSize: 11
-                    font.bold: index === root.activeTab
-                }
-
-                MouseArea {
-                    anchors.fill: parent
-                    cursorShape: 13
-                    onClicked: root.tabClicked(index)
-                }
+            delegate: TabButton {
+                text: modelData
+                palette: root.palette
             }
         }
     }

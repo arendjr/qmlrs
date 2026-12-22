@@ -1,7 +1,11 @@
 # qmlrs Studio
 
 `qmlrs Studio` is the first-party QML editor application built with qmlrs. The window, component library, editor surface and live preview
-are all implemented in QML and hosted by the qmlrs runtime.
+are all implemented in QML and hosted by the qmlrs runtime. The interface
+uses the runtime's embedded `QtQuick.Controls` components (`ToolButton`,
+`TabBar`/`TabButton`, `TextField`, `Menu`/`MenuItem`/`MenuSeparator`,
+`ScrollBar`, `Dialog` and friends) rather than bespoke menu, tab and scrollbar
+widgets.
 
 ## Features
 

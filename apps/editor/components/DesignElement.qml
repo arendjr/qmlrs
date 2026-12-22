@@ -1,7 +1,8 @@
 import QtQuick 2.15
+import QtQuick.Controls 2.15
 import "Theme.js" as Theme
 
-Rectangle {
+Control {
     id: root
 
     property string name: ""
@@ -12,14 +13,19 @@ Rectangle {
     signal clicked
 
     height: 88
-    radius: 7
-    color: mouse.containsMouse ? root.palette.hover : root.palette.panelAlt
-    border.width: 1
-    border.color: mouse.containsMouse ? root.palette.accent : root.palette.border
+    hoverEnabled: true
 
-    Behavior on color {
-        ColorAnimation {
-            duration: 110
+    Rectangle {
+        anchors.fill: parent
+        radius: 7
+        color: mouse.containsMouse ? root.palette.hover : root.palette.panelAlt
+        border.width: 1
+        border.color: mouse.containsMouse ? root.palette.accent : root.palette.border
+
+        Behavior on color {
+            ColorAnimation {
+                duration: 110
+            }
         }
     }
 
@@ -208,6 +214,7 @@ Rectangle {
         id: mouse
         anchors.fill: parent
         hoverEnabled: true
+        cursorShape: 13
         onClicked: root.clicked()
     }
 }

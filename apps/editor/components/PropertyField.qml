@@ -1,7 +1,8 @@
 import QtQuick 2.15
+import QtQuick.Controls 2.15
 import "Theme.js" as Theme
 
-Rectangle {
+Control {
     id: root
 
     property var row: null
@@ -31,11 +32,15 @@ Rectangle {
     }
 
     height: root.hasRow ? 30 + (root.pickerOpen && root.kind === "color" && root.editable ? 74 : 0) : 0
-    radius: 5
-    color: input.activeFocus || root.pickerOpen ? root.palette.panelRaised : "#00000000"
-    border.width: 1
-    border.color: input.activeFocus || root.pickerOpen ? root.palette.accent : "#00000000"
     clip: true
+
+    Rectangle {
+        anchors.fill: parent
+        radius: 5
+        color: input.activeFocus || root.pickerOpen ? root.palette.panelRaised : "#00000000"
+        border.width: 1
+        border.color: input.activeFocus || root.pickerOpen ? root.palette.accent : "#00000000"
+    }
 
     Text {
         x: 8
@@ -68,15 +73,18 @@ Rectangle {
         }
     }
 
-    TextInput {
+    TextField {
         id: input
         x: root.kind === "color" ? 128 : 106
         y: 0
         width: parent.width - x - (root.kind === "color" ? 34 : 32)
         height: 30
+        leftPadding: 4
+        rightPadding: 4
+        topPadding: 0
+        bottomPadding: 0
         readOnly: !root.editable
-        color: root.editable ? root.palette.text : root.palette.faint
-        selectionColor: root.palette.editorSelection
+        palette: root.palette
         font.pixelSize: 11
         font.family: root.kind === "number" || root.kind === "color" || root.kind === "anchor" ? "monospace" : "sans-serif"
         verticalAlignment: Text.AlignVCenter

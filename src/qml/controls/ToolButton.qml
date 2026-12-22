@@ -9,6 +9,7 @@ Control {
     property bool checkable: false
     property bool checked: false
     property bool flat: true
+    property bool autoRaise: true
     property bool highlighted: false
     property bool hovered: mouse.containsMouse
     property bool pressed: mouse.pressed
@@ -31,13 +32,9 @@ Control {
         id: background
         anchors.fill: parent
         radius: 5
-        border.width: root.flat ? 0 : 1
+        border.width: root.flat && root.autoRaise ? 0 : 1
         border.color: root.activeFocus ? root.palette.accent : root.palette.mid
-        color: !root.enabled ? root.palette.button
-             : root.down ? root.palette.mid
-             : (root.checked || root.highlighted) ? root.palette.highlight
-             : root.hovered ? root.palette.midlight
-             : (root.flat ? "transparent" : root.palette.button)
+        color: !root.enabled ? root.palette.button : root.down ? root.palette.mid : (root.checked || root.highlighted) ? root.palette.highlight : root.hovered ? root.palette.midlight : (root.flat && root.autoRaise ? "transparent" : root.palette.button)
     }
 
     Text {
@@ -57,9 +54,7 @@ Control {
         font.italic: root.font.italic
         font.weight: root.font.weight
         font.letterSpacing: root.font.letterSpacing
-        color: !root.enabled ? root.palette.placeholderText
-             : ((root.checked || root.highlighted) && !root.down) ? root.palette.highlightedText
-             : root.palette.buttonText
+        color: !root.enabled ? root.palette.placeholderText : ((root.checked || root.highlighted) && !root.down) ? root.palette.highlightedText : root.palette.buttonText
     }
 
     MouseArea {

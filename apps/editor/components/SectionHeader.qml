@@ -1,4 +1,5 @@
 import QtQuick 2.15
+import QtQuick.Controls 2.15
 import "Theme.js" as Theme
 
 Rectangle {
@@ -12,7 +13,8 @@ Rectangle {
     signal toggled
 
     height: 30
-    color: "#00000000"
+    color: mouse.containsMouse ? root.palette.hover : "#00000000"
+    radius: 4
 
     Text {
         x: 2
@@ -49,8 +51,10 @@ Rectangle {
     }
 
     MouseArea {
+        id: mouse
         anchors.fill: parent
         hoverEnabled: true
+        cursorShape: 13
         onClicked: section.toggled()
     }
 }

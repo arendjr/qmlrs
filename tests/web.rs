@@ -360,7 +360,7 @@ import QtQuick.Controls 2.15
 Rectangle {
     id: page
     width: 380
-    height: 620
+    height: 760
     color: "#202326"
     property int clicks: 0
     property bool checked: false
@@ -369,6 +369,9 @@ Rectangle {
     property bool flag: false
     property int toolClicks: 0
     property int roundClicks: 0
+    property int tabIndex: 0
+    property string menuAction: ""
+    property string dialogAccepted: ""
     Column {
         x: 20
         y: 20
@@ -436,6 +439,39 @@ Rectangle {
             height: 60
             placeholderText: "Notes"
         }
+        ScrollBar {
+            id: scroll
+            width: 8
+            height: 80
+            size: 0.5
+            position: 0.25
+            active: true
+        }
+        TabBar {
+            id: tabs
+            width: 180
+            height: 36
+            onCurrentIndexChanged: page.tabIndex = currentIndex
+            TabButton { id: tab1; text: "First" }
+            TabButton { id: tab2; text: "Second" }
+        }
+        Menu {
+            id: menu
+            width: 180
+            visible: true
+            MenuItem {
+                id: menuItem
+                text: "Run Action"
+                onTriggered: page.menuAction = "ran"
+            }
+        }
+        Dialog {
+            id: dialog
+            width: 200
+            height: 140
+            title: "Web Dialog"
+            onAccepted: page.dialogAccepted = "accepted"
+        }
     }
 }
 "##,
@@ -443,14 +479,22 @@ Rectangle {
     let _project_output = tempfile::tempdir().unwrap();
     let (_output, report) = build(project.path(), "Main.qml", WebImportMode::Esm, false);
     let project_js = fs::read_to_string(report.output_dir.join("project.js")).unwrap();
-    assert!(
-        project_js.contains("Label")
-            && project_js.contains("TextField")
-            && project_js.contains("RadioButton")
-            && project_js.contains("Slider")
-            && project_js.contains("TextArea"),
-        "embedded Controls components missing from the web bundle"
-    );
+    for embedded in [
+        "Label",
+        "TextField",
+        "RadioButton",
+        "Slider",
+        "TextArea",
+        "ScrollBar",
+        "TabBar",
+        "MenuItem",
+        "Dialog",
+    ] {
+        assert!(
+            project_js.contains(embedded),
+            "embedded Controls component {embedded} missing from the web bundle"
+        );
+    }
     let Some(output) = run_harness(&report.output_dir, "controls") else {
         return;
     };

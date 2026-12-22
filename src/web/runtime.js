@@ -226,6 +226,15 @@ const QmlRs = (() => {
     InOutSine: 15,
   };
   globalThis.Gradient = { Vertical: 0, Horizontal: 1 };
+  globalThis.ScrollBar = { AsNeeded: 0, AlwaysOff: 1, AlwaysOn: 2 };
+  globalThis.Dialog = {
+    CloseOnPressOutside: 1,
+    CloseOnPressOutsideParent: 2,
+    CloseOnReleaseOutside: 4,
+    CloseOnReleaseOutsideParent: 8,
+    CloseOnEscape: 16,
+    NoAutoClose: 0,
+  };
 
   // -------------------------------------------------------------------------
   // Constants and utilities
@@ -617,7 +626,11 @@ const QmlRs = (() => {
     get(name) {
       if (name === "__qmlNode") return this;
       if (name === "parent") return this.parent ? this.parent.proxy : null;
-      if (name === "children") return this.children.map((child) => child.proxy);
+      if (name === "children") {
+        return [...this.children, ...this.generated].map((child) => child.proxy);
+      }
+      if (name === "id") return this.def && this.def.id ? this.def.id : undefined;
+      if (name === "type") return this.type;
       if (
         name === "left" ||
         name === "right" ||
@@ -652,7 +665,11 @@ const QmlRs = (() => {
         }
         return this.props.height;
       }
-      if (name in this.props) {
+      if (name === "palette" && this.props.palette !== undefined && this.props.palette !== null) {
+        track(this, name);
+        return this.props.palette;
+      }
+      if (name in this.props && !(name === "palette" && this.props.palette === undefined)) {
         track(this, name);
         return this.props[name];
       }
@@ -711,6 +728,7 @@ const QmlRs = (() => {
         name === "font" ||
         name === "border" ||
         name === "sourceSize" ||
+        name === "palette" ||
         this.hasGroup(name)
       ) {
         return this.group(name);
@@ -790,6 +808,7 @@ const QmlRs = (() => {
         value: undefined,
         initial: Boolean(options && options.initial),
         scopeNode: (options && options.scopeNode) || null,
+        scopeInstance: (options && options.scopeInstance) || null,
         stateOwner: (options && options.stateOwner) || null,
       };
       this.bindings.set(name, binding);
@@ -867,9 +886,10 @@ const QmlRs = (() => {
       }
     }
 
-    scope(extra) {
+    scope(extra, instanceOverride) {
       const scope = Object.create(null);
       const defined = new Set();
+      const baseInstance = instanceOverride || this.instance;
       const define = (name, getter, setter) => {
         if (defined.has(name)) return;
         defined.add(name);
@@ -877,7 +897,7 @@ const QmlRs = (() => {
         else defineGetter(scope, name, getter);
       };
 
-      for (let instance = this.instance; instance; instance = instance.parentInstance) {
+      for (let instance = baseInstance; instance; instance = instance.parentInstance) {
         for (const [id, node] of instance.ids) {
           define(
             id,
@@ -888,23 +908,27 @@ const QmlRs = (() => {
       }
 
       for (let node = this; node; node = node.parent) {
-        const groups = new Set();
-        for (const key of Object.keys(node.props)) {
-          const base = key.split(".")[0];
-          if (base === key) {
+        const keys = Object.keys(node.props);
+        const direct = new Set(keys.filter((key) => !key.includes(".")));
+        for (const key of keys) {
+          if (!key.includes(".")) {
             define(
               key,
               () => node.get(key),
               (value) => node.set(key, value),
             );
-          } else if (!groups.has(base)) {
-            groups.add(base);
-            define(
-              base,
-              () => node.group(base),
-              (value) => node.set(base, value),
-            );
           }
+        }
+        const groups = new Set();
+        for (const key of keys) {
+          const base = key.split(".")[0];
+          if (!key.includes(".") || direct.has(base) || groups.has(base)) continue;
+          groups.add(base);
+          define(
+            base,
+            () => node.group(base),
+            (value) => node.set(base, value),
+          );
         }
         for (const name of node.functions.keys()) define(name, () => node.get(name));
         for (const name of node.signals.keys()) define(name, () => node.get(name));
@@ -913,7 +937,7 @@ const QmlRs = (() => {
       define("parent", () => (this.parent ? this.parent.proxy : null));
       define("this", () => this.proxy);
 
-      for (let instance = this.instance; instance; instance = instance.parentInstance) {
+      for (let instance = baseInstance; instance; instance = instance.parentInstance) {
         for (const binding of instance.component.imports || []) {
           if (binding.alias) {
             define(binding.alias, () => binding.module);
@@ -931,7 +955,7 @@ const QmlRs = (() => {
         }
       }
 
-      for (let instance = this.instance; instance; instance = instance.parentInstance) {
+      for (let instance = baseInstance; instance; instance = instance.parentInstance) {
         if (!instance.extra) continue;
         for (const key of Object.keys(instance.extra)) {
           Object.defineProperty(scope, key, {
@@ -1067,7 +1091,7 @@ const QmlRs = (() => {
         // component instance, not to the component implementation.
         (parentInstance || instance).ids.set(overrideDef.id, node);
       }
-      applyOverrides(node, overrideDef);
+      applyOverrides(node, overrideDef, parentInstance || null);
       for (const childDef of overrideDef.c || []) {
         // IDs and bindings in children declared at a component's use site
         // belong to the enclosing component instance, not to the component
@@ -1109,8 +1133,8 @@ const QmlRs = (() => {
     return node;
   }
 
-  function applyOverrides(node, def) {
-    for (const [name, value] of def.a || []) applyAssignment(node, name, value);
+  function applyOverrides(node, def, scopeInstance) {
+    for (const [name, value] of def.a || []) applyAssignment(node, name, value, scopeInstance);
     for (const [name, fn] of Object.entries(def.f || {})) {
       node.functions.set(name, {
         params: fn.p || [],
@@ -1119,19 +1143,19 @@ const QmlRs = (() => {
       });
     }
     for (const [signal, source, params] of def.h || []) {
-      addHandler(node, signal, source, params);
+      addHandler(node, signal, source, params, scopeInstance);
     }
     for (const [name, params] of Object.entries(def.s || {})) {
       node.signals.set(name, params);
     }
     for (const [name, , defaultSource] of def.p || []) {
       if (defaultSource !== null && defaultSource !== undefined && !node.bindings.has(name)) {
-        node.addBinding(name, defaultSource, { initial: true });
+        node.addBinding(name, defaultSource, { initial: true, scopeInstance });
       }
     }
   }
 
-  function addHandler(node, signal, source, params) {
+  function addHandler(node, signal, source, params, scopeInstance) {
     let handlers = node.handlers.get(signal);
     if (!handlers) {
       handlers = [];
@@ -1142,6 +1166,7 @@ const QmlRs = (() => {
       source,
       params: params || [],
       compiled: compileStatements(source),
+      scopeInstance: scopeInstance || null,
     });
   }
 
@@ -1179,7 +1204,7 @@ const QmlRs = (() => {
     if (node.type === "ListModel") initListModel(node);
   }
 
-  function applyAssignment(node, name, value) {
+  function applyAssignment(node, name, value, scopeInstance) {
     if (
       node.type === "StateChangeScript" &&
       (name === "script" || name === "source") &&
@@ -1193,7 +1218,7 @@ const QmlRs = (() => {
     if (value.v !== undefined) {
       node.set(name, value.v);
     } else if (value.e !== undefined) {
-      node.addBinding(name, value.e);
+      node.addBinding(name, value.e, { scopeInstance: scopeInstance || null });
     } else if (value.t !== undefined) {
       node.templates[name] = value.t;
     } else if (value.o !== undefined) {
@@ -1241,7 +1266,10 @@ const QmlRs = (() => {
     let failed = false;
     try {
       const scopeNode = binding.scopeNode || binding.node;
-      value = binding.fn.call(scopeNode.proxy, scopeNode.scope());
+      value = binding.fn.call(
+        scopeNode.proxy,
+        scopeNode.scope(null, binding.scopeInstance || null),
+      );
     } catch (error) {
       value = binding.value;
       binding.evaluationError = error;
@@ -2567,7 +2595,7 @@ const QmlRs = (() => {
   // -------------------------------------------------------------------------
 
   function executeHandler(node, handler, args) {
-    const scope = node.scope();
+    const scope = node.scope(null, handler.scopeInstance || null);
     const names = handler.params?.length ? handler.params : signalParams(handler.signal);
     for (let index = 0; index < names.length; index += 1) {
       defineValue(scope, names[index], args[index]);
@@ -2800,6 +2828,7 @@ const QmlRs = (() => {
           ? {
               source: binding.source,
               scopeNode: binding.scopeNode,
+              scopeInstance: binding.scopeInstance,
               stateOwner: binding.stateOwner,
             }
           : null,
@@ -2821,6 +2850,7 @@ const QmlRs = (() => {
       if (binding.stateOwner && !stateOwns(binding.stateOwner, target, property)) continue;
       target.addBinding(property, binding.source, {
         scopeNode: binding.scopeNode,
+        scopeInstance: binding.scopeInstance,
         stateOwner: binding.stateOwner,
       });
     }
@@ -2894,6 +2924,7 @@ const QmlRs = (() => {
         if (restore.source) {
           restore.target.addBinding(restore.name, restore.source, {
             scopeNode: restore.scopeNode,
+            scopeInstance: restore.scopeInstance,
           });
         } else {
           restore.target.set(restore.name, restore.value, { fromAnimation: true });
@@ -2926,6 +2957,7 @@ const QmlRs = (() => {
           if (existing) {
             existing.source = value.e;
             existing.scopeNode = change;
+            existing.scopeInstance = null;
             existing.restoreEntryValues = restoreEntryValues;
             continue;
           }
@@ -2936,6 +2968,7 @@ const QmlRs = (() => {
               name,
               source: binding ? binding.source : null,
               scopeNode: binding ? binding.scopeNode : null,
+              scopeInstance: binding ? binding.scopeInstance : null,
               value: target.props[name],
             });
           }
@@ -2946,6 +2979,7 @@ const QmlRs = (() => {
             previous: target.props[name],
             source: value.e,
             scopeNode: change,
+            scopeInstance: null,
             restoreEntryValues,
           });
           if (binding) target.removeBinding(binding);
@@ -2976,12 +3010,14 @@ const QmlRs = (() => {
           activateBinding: {
             source: change.source,
             scopeNode: change.scopeNode,
+            scopeInstance: change.scopeInstance,
             stateOwner: node,
           },
         });
       } else {
         change.target.addBinding(change.name, change.source, {
           scopeNode: change.scopeNode,
+          scopeInstance: change.scopeInstance,
           stateOwner: node,
         });
       }
@@ -3023,6 +3059,7 @@ const QmlRs = (() => {
     if (!stateOwns(binding.stateOwner, tween.target, tween.property)) return;
     tween.target.addBinding(tween.property, binding.source, {
       scopeNode: binding.scopeNode,
+      scopeInstance: binding.scopeInstance,
       stateOwner: binding.stateOwner,
     });
   }

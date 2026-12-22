@@ -1,4 +1,5 @@
 import QtQuick 2.15
+import QtQuick.Controls 2.15
 import "Theme.js" as Theme
 
 Rectangle {
@@ -8,7 +9,7 @@ Rectangle {
     property color tint: Theme.dark.accent
     property var palette: Theme.dark
 
-    width: label.width + 14
+    width: label.implicitWidth + 14
     height: 19
     radius: 9.5
     color: root.palette.panelAlt

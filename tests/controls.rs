@@ -618,3 +618,276 @@ fn qt_cursor_shape_constants_match_qt_values() {
     let (x, y, _) = input_center(&mut engine, &area);
     assert_eq!(engine.cursor_shape_at(x, y), Some(13));
 }
+#[test]
+fn extended_controls_render_and_respond_to_input() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            import QtQuick 2.15
+            import QtQuick.Controls 2.15
+            Item {
+                id: page
+                width: 420
+                height: 460
+                property int toolEvents: 0
+                property int tabIndex: 0
+
+                Column {
+                    x: 10
+                    y: 10
+                    spacing: 6
+
+                    ToolButton {
+                        id: tool
+                        text: "Tool"
+                        checkable: true
+                        onClicked: page.toolEvents += 1
+                        onToggled: page.toolEvents += 10
+                    }
+
+                    Row {
+                        spacing: 8
+                        RadioButton { id: radio1; text: "One"; checked: true }
+                        RadioButton { id: radio2; text: "Two" }
+                        Switch { id: toggle; text: "Enable" }
+                    }
+
+                    Slider {
+                        id: slider
+                        width: 200
+                        height: 24
+                        from: 0
+                        to: 100
+                        value: 0
+                        stepSize: 5
+                    }
+
+                    ProgressBar {
+                        id: progress
+                        width: 200
+                        value: 40
+                    }
+
+                    ScrollBar {
+                        id: scrollBarTest
+                        width: 8
+                        height: 120
+                        size: 0.25
+                        position: 0.5
+                        active: true
+                    }
+
+                    TabBar {
+                        id: tabs
+                        width: 200
+                        height: 36
+                        onCurrentIndexChanged: page.tabIndex = currentIndex
+                        TabButton { id: tab1; text: "First" }
+                        TabButton { id: tab2; text: "Second" }
+                    }
+                }
+            }
+            "##,
+        )
+        .unwrap();
+
+    let tool = find_by_id(&root, "tool").unwrap();
+    let tool_mouse = find_child_of_type(&tool, "MouseArea").unwrap();
+    click_node(&mut engine, &tool_mouse);
+    assert_eq!(engine.get_property(&tool, "checked"), Value::Bool(true));
+    assert_eq!(
+        engine.get_property(&root, "toolEvents"),
+        Value::Number(11.0)
+    );
+    click_node(&mut engine, &tool_mouse);
+    assert_eq!(engine.get_property(&tool, "checked"), Value::Bool(false));
+    assert_eq!(
+        engine.get_property(&root, "toolEvents"),
+        Value::Number(22.0)
+    );
+
+    let radio1 = find_by_id(&root, "radio1").unwrap();
+    let radio2 = find_by_id(&root, "radio2").unwrap();
+    let radio2_mouse = find_child_of_type(&radio2, "MouseArea").unwrap();
+    click_node(&mut engine, &radio2_mouse);
+    assert_eq!(engine.get_property(&radio1, "checked"), Value::Bool(false));
+    assert_eq!(engine.get_property(&radio2, "checked"), Value::Bool(true));
+
+    let toggle = find_by_id(&root, "toggle").unwrap();
+    let toggle_mouse = find_child_of_type(&toggle, "MouseArea").unwrap();
+    click_node(&mut engine, &toggle_mouse);
+    assert_eq!(engine.get_property(&toggle, "checked"), Value::Bool(true));
+
+    let slider = find_by_id(&root, "slider").unwrap();
+    let slider_mouse = find_child_of_type(&slider, "MouseArea").unwrap();
+    let (x, y, _) = input_center(&mut engine, &slider_mouse);
+    engine.pointer_pressed(x, y).unwrap();
+    engine.pointer_released(x, y).unwrap();
+    assert_eq!(engine.get_property(&slider, "value"), Value::Number(50.0));
+
+    let progress = find_by_id(&root, "progress").unwrap();
+    assert_eq!(engine.get_property(&progress, "value"), Value::Number(40.0));
+
+    let bar = find_by_id(&root, "scrollBarTest").unwrap();
+    assert_eq!(engine.get_property(&bar, "visible"), Value::Bool(true));
+    assert_eq!(engine.get_property(&bar, "size"), Value::Number(0.25));
+    assert_eq!(engine.get_property(&bar, "position"), Value::Number(0.5));
+
+    let tabs = find_by_id(&root, "tabs").unwrap();
+    let tab1 = find_by_id(&root, "tab1").unwrap();
+    let tab2 = find_by_id(&root, "tab2").unwrap();
+    assert_eq!(engine.get_property(&tabs, "count"), Value::Number(2.0));
+    assert_eq!(engine.get_property(&tab1, "checked"), Value::Bool(true));
+    assert_eq!(engine.get_property(&tab2, "checked"), Value::Bool(false));
+    let tab2_mouse = find_child_of_type(&tab2, "MouseArea").unwrap();
+    click_node(&mut engine, &tab2_mouse);
+    assert_eq!(
+        engine.get_property(&tabs, "currentIndex"),
+        Value::Number(1.0)
+    );
+    assert_eq!(engine.get_property(&root, "tabIndex"), Value::Number(1.0));
+    assert_eq!(engine.get_property(&tab1, "checked"), Value::Bool(false));
+    assert_eq!(engine.get_property(&tab2, "checked"), Value::Bool(true));
+}
+
+#[test]
+fn menus_and_dialogs_open_trigger_and_close() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            import QtQuick 2.15
+            import QtQuick.Controls 2.15
+            Item {
+                id: page
+                width: 400
+                height: 300
+                property string action: ""
+                property int accepted: 0
+                property int opened: 0
+
+                Menu {
+                    id: menu
+                    width: 200
+                    onOpened: page.opened += 1
+                    MenuItem {
+                        id: item
+                        text: "Do Thing"
+                        onTriggered: page.action = "done"
+                    }
+                    MenuSeparator {}
+                    MenuItem {
+                        id: checkItem
+                        text: "Toggle"
+                        checkable: true
+                    }
+                }
+
+                Dialog {
+                    id: dialog
+                    width: 240
+                    height: 160
+                    title: "Test Dialog"
+                    onAccepted: page.accepted += 1
+                }
+            }
+            "##,
+        )
+        .unwrap();
+
+    let menu = find_by_id(&root, "menu").unwrap();
+    let item = find_by_id(&root, "item").unwrap();
+    let check_item = find_by_id(&root, "checkItem").unwrap();
+    assert_eq!(engine.get_property(&menu, "visible"), Value::Bool(false));
+    engine.invoke(&menu, "open", &[]).unwrap();
+    assert_eq!(engine.get_property(&menu, "visible"), Value::Bool(true));
+    assert_eq!(engine.get_property(&root, "opened"), Value::Number(1.0));
+    assert!(
+        engine
+            .get_property(&menu, "implicitHeight")
+            .as_f64()
+            .unwrap_or(0.0)
+            > 60.0,
+        "Menu did not size to its items"
+    );
+    let item_mouse = find_child_of_type(&item, "MouseArea").unwrap();
+    click_node(&mut engine, &item_mouse);
+    assert_eq!(
+        engine.get_property(&root, "action"),
+        Value::String("done".into())
+    );
+    let check_mouse = find_child_of_type(&check_item, "MouseArea").unwrap();
+    click_node(&mut engine, &check_mouse);
+    assert_eq!(
+        engine.get_property(&check_item, "checked"),
+        Value::Bool(true)
+    );
+    engine.invoke(&menu, "close", &[]).unwrap();
+    assert_eq!(engine.get_property(&menu, "visible"), Value::Bool(false));
+
+    let dialog = find_by_id(&root, "dialog").unwrap();
+    assert_eq!(engine.get_property(&dialog, "visible"), Value::Bool(false));
+    engine.invoke(&dialog, "open", &[]).unwrap();
+    assert_eq!(engine.get_property(&dialog, "visible"), Value::Bool(true));
+    assert_eq!(
+        engine.get_property(&dialog, "x").as_f64(),
+        Some(80.0),
+        "Dialog was not centered in its parent"
+    );
+    engine.invoke(&dialog, "accept", &[]).unwrap();
+    assert_eq!(engine.get_property(&dialog, "visible"), Value::Bool(false));
+    assert_eq!(engine.get_property(&root, "accepted"), Value::Number(1.0));
+}
+
+#[test]
+fn controls_accept_a_palette_map() {
+    let mut engine = QmlEngine::new();
+    engine
+        .load_str(
+            r##"
+            import QtQuick 2.15
+            import QtQuick.Controls 2.15
+            Item {
+                width: 240
+                height: 100
+                property var theme: {
+                    window: "#101010",
+                    windowText: "#eeeeee",
+                    base: "#111111",
+                    text: "#eeeeee",
+                    button: "#00ff00",
+                    buttonText: "#ff0000",
+                    placeholderText: "#888888",
+                    mid: "#333333",
+                    midlight: "#444444",
+                    highlight: "#0000ff",
+                    highlightedText: "#ffffff",
+                    accent: "#00ffff"
+                }
+                Button {
+                    id: button
+                    x: 20
+                    y: 20
+                    text: "Themed"
+                    palette: theme
+                }
+            }
+            "##,
+        )
+        .unwrap();
+    let text = scene_text(&mut engine, "Themed").expect("button label");
+    assert_eq!(text.color, Color::from_rgba8(0xff, 0x00, 0x00, 255));
+    let scene = engine.scene();
+    let background = scene.items.iter().find_map(|item| match item {
+        SceneItem::Rect { color, .. } if *color == Color::from_rgba8(0x00, 0xff, 0x00, 255) => {
+            Some(*color)
+        }
+        _ => None,
+    });
+    assert_eq!(
+        background,
+        Some(Color::from_rgba8(0x00, 0xff, 0x00, 255)),
+        "palette map did not reach the button background"
+    );
+}

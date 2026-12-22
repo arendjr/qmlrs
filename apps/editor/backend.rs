@@ -952,6 +952,7 @@ mod preview {
     use std::collections::{HashMap, VecDeque};
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
@@ -1115,45 +1116,6 @@ mod preview {
             let _ = engine.set_property(root, name, value);
         };
         match source_name {
-            "MenuEntry" => {
-                set(
-                    engine,
-                    "row",
-                    Value::map([
-                        ("label", Value::String("Menu item".into())),
-                        ("action", Value::String("demo".into())),
-                        ("checked", Value::Bool(true)),
-                    ]),
-                );
-                set(engine, "checked", Value::Bool(true));
-            }
-            "MenuPopup" => {
-                set(
-                    engine,
-                    "items",
-                    Value::List(vec![
-                        Value::map([
-                            ("label", Value::String("New".into())),
-                            ("action", Value::String("new".into())),
-                        ]),
-                        Value::map([
-                            ("label", Value::String("Open…".into())),
-                            ("action", Value::String("open".into())),
-                        ]),
-                        Value::map([("separator", Value::Bool(true))]),
-                        Value::map([
-                            ("label", Value::String("Save".into())),
-                            ("action", Value::String("save".into())),
-                        ]),
-                    ]),
-                );
-                set(
-                    engine,
-                    "checkedActions",
-                    Value::List(vec![Value::String("new".into())]),
-                );
-            }
-            "MenuBarItem" => set(engine, "label", Value::String("File".into())),
             "PropertyField" => set(
                 engine,
                 "row",
@@ -1183,7 +1145,6 @@ mod preview {
                 set(engine, "kind", Value::String("rectangle".into()));
                 set(engine, "hint", Value::String("Filled shape".into()));
             }
-            "ToolButton" => set(engine, "text", Value::String("Button".into())),
             "Badge" => set(engine, "text", Value::String("12".into())),
             "Panel" => {
                 set(engine, "title", Value::String("Panel".into()));
@@ -1261,7 +1222,7 @@ mod preview {
         if !is_window {
             if let Some(root) = &root {
                 apply_preview_defaults(&mut engine, root, &request.source_name);
-                // Resolve implicit sizes (for example a MenuPopup's column)
+                // Resolve implicit sizes (for example a container's column)
                 // before measuring the component.
                 let _ = engine.scene_shared();
             }
@@ -1342,12 +1303,14 @@ mod preview {
         if let Err(error) = fs::create_dir_all(&directory) {
             return failed(format!("Could not create preview directory: {error}"));
         }
+        static PREVIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_millis())
             .unwrap_or_default();
+        let unique = PREVIEW_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = directory.join(format!(
-            "preview-{}-{}-{}.png",
+            "preview-{}-{}-{}-{unique}.png",
             std::process::id(),
             stamp,
             request.generation

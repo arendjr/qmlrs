@@ -1,4 +1,5 @@
 import QtQuick 2.15
+import QtQuick.Controls 2.15
 import "Theme.js" as Theme
 
 Rectangle {
@@ -219,15 +220,19 @@ Rectangle {
         palette: root.palette
     }
 
-    // Thin scrollbar.
-    Rectangle {
+    ScrollBar {
+        id: scrollBar
         x: root.width - 8
-        y: 4 + Math.max(0, flick.contentY) / Math.max(1, flick.contentHeight) * Math.max(0, root.height - 8)
-        width: 3
-        height: Math.max(24, root.height * root.height / Math.max(root.height, flick.contentHeight))
-        radius: 1.5
-        color: root.palette.borderStrong
-        visible: flick.contentHeight > root.height && root.height > 40
+        y: 2
+        width: 4
+        height: root.height - 4
+        orientation: Qt.Vertical
+        policy: ScrollBar.AsNeeded
+        interactive: false
+        active: true
+        size: root.height / Math.max(root.height, flick.contentHeight)
+        position: flick.contentY / Math.max(root.height, flick.contentHeight)
+        palette: root.palette
     }
 
     Component.onCompleted: root.refreshLineNumbers()

@@ -187,7 +187,7 @@ pub(crate) struct EngineState {
     pub dirty_views: HashSet<u64>,
     pub all_views_dirty: bool,
     pub quit_requested: bool,
-    pub scope_cache: HashMap<u64, JsObject>,
+    pub scope_cache: HashMap<(u64, usize), JsObject>,
     pub bridge_cache: HashMap<u64, JsObject>,
     pub group_bridge_cache: HashMap<(u64, String), JsObject>,
     pub external_bridge_cache: HashMap<u64, JsObject>,
@@ -604,7 +604,7 @@ impl EngineState {
         }
         let data = node.inner.borrow();
         let id = data.id;
-        self.scope_cache.remove(&id);
+        self.scope_cache.retain(|(node, _), _| *node != id);
         self.bridge_cache.remove(&id);
         self.group_bridge_cache.retain(|(node, _), _| *node != id);
         self.function_cache.retain(|(node, _), _| *node != id);
@@ -1781,6 +1781,7 @@ impl QmlEngine {
                         parameters,
                         signal: assignment.name.clone(),
                         scope_node: None,
+                        scope_component: None,
                     });
                 continue;
             }
@@ -1838,6 +1839,7 @@ impl QmlEngine {
                 .push(PendingAssignment {
                     assignment: assignment.clone(),
                     scope_node: None,
+                    scope_component: None,
                 });
         }
 
@@ -1912,6 +1914,7 @@ impl QmlEngine {
                         parameters,
                         signal: assignment.name.clone(),
                         scope_node: instance_scope,
+                        scope_component: Some(component.clone()),
                     });
                 continue;
             }
@@ -1957,6 +1960,7 @@ impl QmlEngine {
                 .push(PendingAssignment {
                     assignment: assignment.clone(),
                     scope_node: instance_scope,
+                    scope_component: Some(component.clone()),
                 });
         }
         for child_decl in &decl.children {
@@ -1989,6 +1993,7 @@ impl QmlEngine {
                     line: declaration.line,
                 },
                 scope_node: None,
+                scope_component: None,
             });
         }
     }
@@ -2278,6 +2283,7 @@ impl QmlEngine {
         for pending in assignments {
             let assignment = pending.assignment;
             let binding_scope = pending.scope_node;
+            let binding_component = pending.scope_component;
             if node.type_name() == "StateChangeScript"
                 && (assignment.name == "script" || assignment.name == "source")
             {
@@ -2305,6 +2311,7 @@ impl QmlEngine {
                         dependencies: Vec::new(),
                         evaluating: false,
                         scope_node: binding_scope,
+                        scope_component: binding_component.clone(),
                         state_owner: None,
                     },
                 );
@@ -2335,6 +2342,7 @@ impl QmlEngine {
                             dependencies: Vec::new(),
                             evaluating: false,
                             scope_node: binding_scope,
+                            scope_component: binding_component.clone(),
                             state_owner: None,
                         },
                     );
@@ -2349,7 +2357,12 @@ impl QmlEngine {
                                 let scope_node = binding_scope
                                     .and_then(|scope| self.state.borrow().node(scope))
                                     .unwrap_or_else(|| node.clone());
-                                let value = self.evaluate_expression(&scope_node, source, &[])?;
+                                let value = self.evaluate_expression_with_component(
+                                    &scope_node,
+                                    binding_component.as_ref(),
+                                    source,
+                                    &[],
+                                )?;
                                 values.push(value);
                             }
                             ValueExpr::Object(decl) => {
@@ -2679,7 +2692,12 @@ impl QmlEngine {
             .scope_node
             .and_then(|scope| self.state.borrow().node(scope))
             .unwrap_or_else(|| node.clone());
-        let result = self.evaluate_expression_inner(&scope_node, &binding.source, &[]);
+        let result = self.evaluate_expression_inner_with_component(
+            &scope_node,
+            binding.scope_component.clone(),
+            &binding.source,
+            &[],
+        );
         let dependencies = {
             let mut state = self.state.borrow_mut();
             state
@@ -3148,19 +3166,42 @@ impl QmlEngine {
         source: &str,
         extra_args: &[(String, Value)],
     ) -> Result<Value> {
+        self.evaluate_expression_with_component(node, None, source, extra_args)
+    }
+
+    fn evaluate_expression_with_component(
+        &mut self,
+        node: &QmlObject,
+        component: Option<&Rc<ComponentInstance>>,
+        source: &str,
+        extra_args: &[(String, Value)],
+    ) -> Result<Value> {
         let previous = self.state.borrow_mut().tracking.take();
-        let result = self.evaluate_expression_inner(node, source, extra_args);
+        let result = self.evaluate_expression_inner_with_component(
+            node,
+            component.cloned(),
+            source,
+            extra_args,
+        );
         self.state.borrow_mut().tracking = previous;
         result
     }
 
-    fn evaluate_expression_inner(
+    fn evaluate_expression_inner_with_component(
         &mut self,
         node: &QmlObject,
+        component: Option<Rc<ComponentInstance>>,
         source: &str,
         extra_args: &[(String, Value)],
     ) -> Result<Value> {
-        js::eval_expression(&mut self.context, &self.state, node, source, extra_args)
+        js::eval_expression_with_component(
+            &mut self.context,
+            &self.state,
+            node,
+            component,
+            source,
+            extra_args,
+        )
     }
 
     fn dispatch_signal(&mut self, call: SignalCall) -> Result<()> {
@@ -3208,10 +3249,11 @@ impl QmlEngine {
                 .scope_node
                 .and_then(|id| self.state.borrow().node(id))
                 .unwrap_or_else(|| node.clone());
-            js::eval_handler_scoped(
+            js::eval_handler_scoped_with_component(
                 &mut self.context,
                 &self.state,
                 &scope_node,
+                handler.scope_component.clone(),
                 &node,
                 &source,
                 &args,
@@ -4479,37 +4521,34 @@ impl QmlEngine {
     #[cfg(feature = "renderer")]
     pub fn focus_node(&mut self, node_id: u64) -> Result<()> {
         if let Some(previous) = self.keyboard_focus {
-            let previous_node = self.state.borrow().node(previous);
-            if let Some(node) = previous_node {
-                if node.data().properties.contains_key("activeFocus") {
-                    self.state.borrow_mut().set_property_value(
-                        &node,
-                        "activeFocus",
-                        Value::Bool(false),
-                        false,
-                        false,
-                    )?;
-                }
-            }
+            self.set_active_focus_chain(previous, false)?;
             #[cfg(feature = "webview")]
             self.set_webview_focus(previous, false);
         }
         self.keyboard_focus = Some(node_id);
         #[cfg(feature = "webview")]
         self.set_webview_focus(node_id, true);
-        let focused_node = self.state.borrow().node(node_id);
-        if let Some(node) = focused_node {
-            if node.data().properties.contains_key("activeFocus") {
+        self.set_active_focus_chain(node_id, true)?;
+        self.flush()
+    }
+
+    #[cfg(feature = "renderer")]
+    fn set_active_focus_chain(&mut self, node_id: u64, focused: bool) -> Result<()> {
+        let mut current = self.state.borrow().node(node_id);
+        while let Some(node) = current {
+            let has_active_focus = node.data().properties.contains_key("activeFocus");
+            if has_active_focus && node.property("activeFocus").as_bool() != Some(focused) {
                 self.state.borrow_mut().set_property_value(
                     &node,
                     "activeFocus",
-                    Value::Bool(true),
+                    Value::Bool(focused),
                     false,
                     true,
                 )?;
             }
+            current = node.parent();
         }
-        self.flush()
+        Ok(())
     }
 
     #[cfg(feature = "renderer")]
@@ -4583,18 +4622,7 @@ impl QmlEngine {
         };
         #[cfg(feature = "webview")]
         self.set_webview_focus(node_id, false);
-        let focused_node = self.state.borrow().node(node_id);
-        if let Some(node) = focused_node {
-            if node.data().properties.contains_key("activeFocus") {
-                self.state.borrow_mut().set_property_value(
-                    &node,
-                    "activeFocus",
-                    Value::Bool(false),
-                    false,
-                    true,
-                )?;
-            }
-        }
+        self.set_active_focus_chain(node_id, false)?;
         self.flush()
     }
 

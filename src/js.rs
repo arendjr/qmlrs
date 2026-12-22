@@ -24,7 +24,7 @@ use indexmap::IndexMap;
 use crate::engine::{EngineState, TimerCommand};
 use crate::error::{Error, Result};
 use crate::model::{model_from_value, ModelHandle};
-use crate::object::{ExternalObject, QmlObject, WeakExternalObject};
+use crate::object::{ComponentInstance, ExternalObject, QmlObject, WeakExternalObject};
 use crate::value::Value;
 
 #[derive(Clone)]
@@ -337,6 +337,15 @@ pub(crate) fn install_prelude(context: &mut Context) -> Result<()> {
         InSine: 13, OutSine: 14, InOutSine: 15
     };
     globalThis.Gradient = { Vertical: 0, Horizontal: 1 };
+    globalThis.ScrollBar = { AsNeeded: 0, AlwaysOff: 1, AlwaysOn: 2 };
+    globalThis.Dialog = {
+        CloseOnPressOutside: 1,
+        CloseOnPressOutsideParent: 2,
+        CloseOnReleaseOutside: 4,
+        CloseOnReleaseOutsideParent: 8,
+        CloseOnEscape: 16,
+        NoAutoClose: 0
+    };
 
     // Compile QML wrappers through indirect eval.  Calling `Context::eval`
     // while another QML script is executing triggers a Boa 0.21 bug when the
@@ -404,10 +413,11 @@ pub(crate) fn install_globals(context: &mut Context, state: Rc<RefCell<EngineSta
     let _ = global.set(js_string!("__qmlrs_log"), log, false, context);
 }
 
-pub(crate) fn eval_expression(
+pub(crate) fn eval_expression_with_component(
     context: &mut Context,
     state: &Rc<RefCell<EngineState>>,
     node: &QmlObject,
+    component: Option<Rc<ComponentInstance>>,
     source: &str,
     extra_args: &[(String, Value)],
 ) -> Result<Value> {
@@ -415,6 +425,7 @@ pub(crate) fn eval_expression(
         context,
         state,
         node,
+        component,
         node,
         source,
         extra_args,
@@ -442,10 +453,26 @@ pub(crate) fn eval_handler_scoped(
     source: &str,
     extra_args: &[(String, Value)],
 ) -> Result<Value> {
+    eval_handler_scoped_with_component(
+        context, state, scope_node, None, this_node, source, extra_args,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_handler_scoped_with_component(
+    context: &mut Context,
+    state: &Rc<RefCell<EngineState>>,
+    scope_node: &QmlObject,
+    component: Option<Rc<ComponentInstance>>,
+    this_node: &QmlObject,
+    source: &str,
+    extra_args: &[(String, Value)],
+) -> Result<Value> {
     let js = eval_code(
         context,
         state,
         scope_node,
+        component,
         this_node,
         source,
         extra_args,
@@ -510,10 +537,12 @@ fn compile_wrapper(
     Ok(function)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_code(
     context: &mut Context,
     state: &Rc<RefCell<EngineState>>,
     scope_node: &QmlObject,
+    component: Option<Rc<ComponentInstance>>,
     this_node: &QmlObject,
     source: &str,
     extra_args: &[(String, Value)],
@@ -522,16 +551,23 @@ fn eval_code(
     let function = compile_wrapper(context, state, source, mode)?;
 
     let scope_id = scope_node.node_id();
+    let scope_key = (
+        scope_id,
+        component
+            .as_ref()
+            .map(|instance| Rc::as_ptr(instance) as usize)
+            .unwrap_or(0),
+    );
     let base_scope = {
-        let cached = state.borrow().scope_cache.get(&scope_id).cloned();
+        let cached = state.borrow().scope_cache.get(&scope_key).cloned();
         match cached {
             Some(scope) => scope,
             None => {
-                let scope = build_scope(context, state, scope_node, &[])?;
+                let scope = build_scope(context, state, scope_node, component.as_ref(), &[])?;
                 state
                     .borrow_mut()
                     .scope_cache
-                    .insert(scope_id, scope.clone());
+                    .insert(scope_key, scope.clone());
                 scope
             }
         }
@@ -560,11 +596,12 @@ fn build_scope(
     context: &mut Context,
     state: &Rc<RefCell<EngineState>>,
     node: &QmlObject,
+    component: Option<&Rc<ComponentInstance>>,
     extra_args: &[(String, Value)],
 ) -> JsResult<JsObject> {
     let object = JsObject::with_object_proto(context.intrinsics());
     let mut names = HashSet::new();
-    let entries = collect_scope_entries(state, node, extra_args);
+    let entries = collect_scope_entries(state, node, component, extra_args);
     for (name, source) in entries {
         if !names.insert(name.clone()) {
             continue;
@@ -604,7 +641,11 @@ fn build_scope(
 
     // Imports from the current component and its parents.  Child components
     // take precedence when the same alias is declared more than once.
-    let mut component = Some(node.data().component.clone());
+    let mut component = Some(
+        component
+            .cloned()
+            .unwrap_or_else(|| node.data().component.clone()),
+    );
     while let Some(current) = component {
         let imports = current.js_imports.borrow().clone();
         for import in imports {
@@ -901,6 +942,7 @@ pub(crate) fn eval_script_module(
 fn collect_scope_entries(
     state: &Rc<RefCell<EngineState>>,
     node: &QmlObject,
+    component_override: Option<&Rc<ComponentInstance>>,
     extra_args: &[(String, Value)],
 ) -> Vec<(String, ScopeSource)> {
     let mut entries = Vec::new();
@@ -923,7 +965,11 @@ fn collect_scope_entries(
         }
     }
 
-    let mut component = Some(node.inner.borrow().component.clone());
+    let mut component = Some(
+        component_override
+            .cloned()
+            .unwrap_or_else(|| node.inner.borrow().component.clone()),
+    );
     while let Some(instance) = component {
         for (name, object) in instance.id_entries() {
             entries.push((name, ScopeSource::Object(object.node_id())));
@@ -1433,8 +1479,16 @@ fn object_property_to_js(
         name if matches!(
             name,
             "anchors" | "font" | "border" | "sourceSize" | "settings"
-        ) || (name == "palette" && !object.data().properties.contains_key("palette")) =>
+        ) || name == "palette" =>
         {
+            if name == "palette" {
+                if let Some(slot) = object.data().properties.get("palette") {
+                    if !slot.value.is_undefined() && !matches!(slot.value, Value::Null) {
+                        let value = slot.value.clone();
+                        return value_to_js(context, state, &value);
+                    }
+                }
+            }
             let bridge = cached_group_bridge(context, state, object, name)?;
             Ok(bridge.into())
         }
@@ -1572,6 +1626,7 @@ fn make_qml_function(
                 context,
                 &capture.state.0,
                 &node,
+                None,
                 &node,
                 &strip_block(&function.body),
                 &extra,
