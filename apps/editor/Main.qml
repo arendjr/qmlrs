@@ -21,6 +21,7 @@ Window {
     property bool motionExpanded: false
     property string previewSource: studio.previewImage
     property string previewErrorText: studio.previewError
+    property string previewWarningText: studio.previewWarning
     property bool previewReady: studio.previewAvailable
     property bool previewPending: studio.previewPending
     property string viewMode: "design"
@@ -498,7 +499,7 @@ Window {
             width: parent.width * 0.52
             height: 24
             text: (window.dirty ? "● " : "") + studio.status
-            color: studio.lastError.length > 0 ? window.palette.red : window.palette.faint
+            color: studio.lastError.length > 0 ? window.palette.red : (window.previewWarningText.length > 0 ? window.palette.yellow : window.palette.faint)
             font.pixelSize: 9
             verticalAlignment: Text.AlignVCenter
             elide: Text.ElideRight

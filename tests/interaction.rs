@@ -199,6 +199,45 @@ fn clicking_a_text_input_focuses_it_and_typing_updates_text() {
 }
 
 #[test]
+fn read_only_text_input_ignores_editing_keys() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            Rectangle {
+                width: 220
+                height: 50
+                TextInput {
+                    id: input
+                    anchors.fill: parent
+                    text: "Hello"
+                    readOnly: true
+                }
+            }
+            "##,
+        )
+        .unwrap();
+    let input = root.children()[0].clone();
+    engine.focus_node(input.node_id()).unwrap();
+    assert!(!engine.insert_text("!").unwrap());
+    assert!(!engine.handle_key("Backspace").unwrap());
+    assert!(!engine.handle_key("Delete").unwrap());
+    assert_eq!(
+        engine.get_property(&input, "text"),
+        Value::String("Hello".into())
+    );
+    // Navigation remains available in a read-only field.
+    engine
+        .set_property(&input, "cursorPosition", Value::Number(5.0))
+        .unwrap();
+    assert!(engine.handle_key("Left").unwrap());
+    assert_eq!(
+        engine.get_property(&input, "cursorPosition"),
+        Value::Number(4.0)
+    );
+}
+
+#[test]
 fn rotated_mouse_area_hit_tests_through_inverse_transform() {
     let mut engine = QmlEngine::new();
     let root = engine

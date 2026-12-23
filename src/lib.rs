@@ -19,6 +19,8 @@
 
 #![cfg_attr(not(feature = "engine"), allow(dead_code))]
 
+extern crate self as qmlrs;
+
 mod builtins;
 mod component;
 mod components;
@@ -73,14 +75,15 @@ pub use error::{Error, Result};
 #[cfg(feature = "engine")]
 pub use js::JsImportMode;
 pub use model::{ListModel, ModelHandle, QmlListModel};
-pub use object::{BackendHost, ExternalObject, QObject, QmlObject, RustObject};
+pub use object::{BackendHost, ExternalObject, InstantiationSite, QObject, QmlObject, RustObject};
 #[cfg(feature = "qml-parser")]
 pub use parser::{parse_document, parse_object};
 pub use parser::{
     Assignment, Document, FunctionDeclaration, Import, ObjectDecl, PropertyDeclaration,
     PropertyKind, SignalDeclaration, ValueExpr,
 };
-pub use value::{Color, Value};
+pub use qmlrs_macros::QObject;
+pub use value::{Color, FromValue, Value};
 
 #[cfg(feature = "renderer")]
 pub use renderer::{HeadlessRenderer, WgpuRenderer};

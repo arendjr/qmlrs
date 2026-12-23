@@ -69,50 +69,32 @@ fn rust_model_drives_repeater_and_index() {
     assert_eq!(engine.get_property(&root, "generated"), Value::Number(3.0));
 }
 
+#[derive(QObject)]
+#[qobject(methods(increment))]
 struct Backend {
+    #[qobject(changed_properties)]
+    changes: u32,
     value: i64,
 }
 
-impl QObject for Backend {
-    fn type_name(&self) -> &'static str {
-        "Backend"
-    }
-
-    fn property_names(&self) -> Vec<String> {
-        vec!["value".into()]
-    }
-
-    fn get_property(&self, name: &str) -> Option<Value> {
-        (name == "value").then_some(Value::Number(self.value as f64))
-    }
-
-    fn set_property(&mut self, name: &str, value: Value) -> bool {
-        if name == "value" {
-            self.value = value.as_i64().unwrap_or(0);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn method_names(&self) -> Vec<String> {
-        vec!["increment".into()]
-    }
-
-    fn invoke(&mut self, method: &str, args: &[Value]) -> Result<Value, String> {
-        if method == "increment" {
-            self.value += args.first().and_then(Value::as_i64).unwrap_or(1);
-            Ok(Value::Number(self.value as f64))
-        } else {
-            Err(format!("unknown method {method}"))
-        }
+impl Backend {
+    fn increment(&mut self, args: &[Value]) -> Result<Value, String> {
+        let value = self.value + args.first().and_then(Value::as_i64).unwrap_or(1);
+        self.set_value(value);
+        Ok(Value::Number(self.value as f64))
     }
 }
 
 #[test]
 fn rust_object_properties_and_methods() {
     let mut engine = QmlEngine::new();
-    let backend = engine.set_context_object("backend", Backend { value: 10 });
+    let backend = engine.set_context_object(
+        "backend",
+        Backend {
+            changes: 0,
+            value: 10,
+        },
+    );
     let root = engine
         .load_str(
             r#"
@@ -133,7 +115,7 @@ fn rust_object_properties_and_methods() {
         Value::String("Value: 15".into())
     );
 
-    backend.borrow_mut().value = 40;
+    backend.borrow_mut().set_value(40);
     engine.notify_external_changed();
     assert_eq!(engine.get_property(&root, "mirrored"), Value::Number(40.0));
     assert_eq!(
@@ -350,4 +332,45 @@ fn trailing_line_comments_do_not_break_bindings() {
         engine.get_property(&root, "color"),
         Value::Color(_)
     ));
+}
+
+#[test]
+fn failed_binding_evaluations_keep_defaults_and_report_warnings() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            import QtQuick 2.15
+            Rectangle {
+                width: 200
+                height: 100
+                property int fallback: 12
+                property int broken: missingSymbol + 1
+                property int healthy: fallback + 1
+                Rectangle {
+                    id: child
+                    width: missingWidth + 10
+                    height: 20
+                }
+            }
+            "##,
+        )
+        .expect("binding errors should not fail the document load");
+    assert_eq!(
+        engine.get_property(&root, "broken").as_f64().unwrap_or(0.0),
+        0.0,
+        "failed binding should keep its declared default"
+    );
+    assert_eq!(
+        engine.get_property(&root, "healthy"),
+        Value::Number(13.0),
+        "unrelated bindings should still evaluate"
+    );
+    let child = root.children()[0].clone();
+    assert_eq!(engine.get_property(&child, "width").as_f64(), Some(0.0));
+    let warning = engine.take_status_message().expect("binding warning");
+    assert!(
+        warning.contains("binding") && warning.contains("failed"),
+        "unexpected warning: {warning}"
+    );
 }

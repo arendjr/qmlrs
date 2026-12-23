@@ -227,12 +227,22 @@ impl ComponentInstance {
     }
 }
 
+/// Source location of the declaration that instantiated a reusable component.
+#[derive(Clone, Debug)]
+pub struct InstantiationSite {
+    pub source_file: Option<PathBuf>,
+    pub source_line: usize,
+    pub type_name: String,
+}
+
 pub(crate) struct ObjectData {
     pub id: u64,
     pub qml_id: Option<String>,
     pub type_name: String,
     /// Source line of the declaration that created this object (1-based).
     pub source_line: usize,
+    /// Call site for the root of a reusable component instance.
+    pub instantiation_site: Option<InstantiationSite>,
     pub properties: PropertyMap,
     pub bindings: HashMap<String, Binding>,
     pub handlers: HashMap<String, Vec<Handler>>,
@@ -336,6 +346,12 @@ impl QmlObject {
         self.inner.borrow().component.source_file.clone()
     }
 
+    /// Call site of the component declaration that instantiated this object, if
+    /// this object is the root of a reusable component.
+    pub fn instantiation_site(&self) -> Option<InstantiationSite> {
+        self.inner.borrow().instantiation_site.clone()
+    }
+
     pub fn has_property(&self, name: &str) -> bool {
         self.inner.borrow().properties.contains_key(name)
     }
@@ -437,7 +453,7 @@ impl QmlObject {
 pub trait QObject: 'static {
     fn type_name(&self) -> &'static str;
 
-    fn property_names(&self) -> Vec<String> {
+    fn property_names(&self) -> Vec<&'static str> {
         Vec::new()
     }
 
@@ -449,7 +465,7 @@ pub trait QObject: 'static {
         false
     }
 
-    fn method_names(&self) -> Vec<String> {
+    fn method_names(&self) -> Vec<&'static str> {
         Vec::new()
     }
 
@@ -457,13 +473,14 @@ pub trait QObject: 'static {
         Err(format!("unknown method '{method}'"))
     }
 
-    /// Property names mutated by the most recent [`QObject::invoke`] call.
+    /// Property names mutated since the last call, returned and cleared.
     ///
-    /// Returning `Some` lets the engine invalidate only the bindings that read
-    /// those properties.  The default (`None`) keeps the conservative behaviour
-    /// of invalidating every binding that reads this host object.
-    fn take_changed_properties(&mut self) -> Option<Vec<String>> {
-        None
+    /// The engine invalidates only the bindings that read these properties.
+    /// Types that use `#[derive(QObject)]` implement this automatically using
+    /// a private `#[qobject(changed_properties)]` bitmask field and should
+    /// mutate properties through the generated setters.
+    fn take_changed_properties(&mut self) -> Vec<&'static str> {
+        Vec::new()
     }
 }
 
@@ -551,15 +568,15 @@ impl ExternalObject {
         self.inner.borrow_mut().invoke(method, args)
     }
 
-    pub fn take_changed_properties(&self) -> Option<Vec<String>> {
+    pub fn take_changed_properties(&self) -> Vec<&'static str> {
         self.inner.borrow_mut().take_changed_properties()
     }
 
-    pub fn property_names(&self) -> Vec<String> {
+    pub fn property_names(&self) -> Vec<&'static str> {
         self.inner.borrow().property_names()
     }
 
-    pub fn method_names(&self) -> Vec<String> {
+    pub fn method_names(&self) -> Vec<&'static str> {
         self.inner.borrow().method_names()
     }
 }
