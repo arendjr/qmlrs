@@ -1708,12 +1708,12 @@ fn build_external_bridge(
         }
     }
     for name in names {
-        let is_method = external.method_names().iter().any(|m| m == &name);
+        let is_method = external.method_names().contains(&name);
         if is_method {
             let capture = ExternalMethodCapture {
                 state: StateCapture(state.clone()),
                 external: external.downgrade(),
-                method: name.clone(),
+                method: name.to_string(),
             };
             let function = NativeFunction::from_copy_closure_with_captures(
                 |_this, args, capture: &ExternalMethodCapture, context| {
@@ -1731,12 +1731,11 @@ fn build_external_bridge(
                     let changed = external.take_changed_properties();
                     {
                         let mut state = capture.state.0.borrow_mut();
-                        if let Some(names) = changed {
-                            for name in names {
-                                state.mark_dependents_dirty(external_id, &name);
+                        for name in changed {
+                            state.mark_dependents_dirty(external_id, name);
+                            if let Some(Value::Model(model)) = external.get_property(name) {
+                                state.mark_model_views_dirty(&model);
                             }
-                        } else {
-                            state.mark_external_dependents_dirty(external_id);
                         }
                     }
                     value_to_js(context, &capture.state.0, &result)
@@ -1754,7 +1753,7 @@ fn build_external_bridge(
             let capture = ExternalPropertyCapture {
                 state: StateCapture(state.clone()),
                 external: external.downgrade(),
-                property: name.clone(),
+                property: name.to_string(),
             };
             let getter_capture = capture.clone();
             let getter = NativeFunction::from_copy_closure_with_captures(

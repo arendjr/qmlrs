@@ -114,6 +114,7 @@ pub(crate) fn run(engine: QmlEngine, options: RunOptions) -> Result<()> {
         modifiers: ModifiersState::default(),
         last_frame: Instant::now(),
         frame_interval: Duration::from_secs_f64(1.0 / target_fps as f64),
+        window_title: String::new(),
         error: None,
     };
     event_loop
@@ -145,6 +146,7 @@ struct App {
     modifiers: ModifiersState,
     last_frame: Instant,
     frame_interval: Duration,
+    window_title: String,
     error: Option<Error>,
 }
 
@@ -177,6 +179,21 @@ impl App {
         if engine.get_property(&root, "height").as_f64() != Some(height) {
             let _ = engine.set_property(&root, "height", height);
         }
+    }
+
+    fn sync_window_title(&mut self, window: &Window) {
+        if self.options.title.is_some() {
+            return;
+        }
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let title = engine.window_properties().title;
+        if title.is_empty() || title == self.window_title {
+            return;
+        }
+        self.window_title = title.clone();
+        window.set_title(&title);
     }
 }
 
@@ -215,7 +232,7 @@ impl ApplicationHandler for App {
             winit::dpi::Size::Logical(LogicalSize::new(width as f64, height as f64))
         };
         let attributes = Window::default_attributes()
-            .with_title(title)
+            .with_title(title.clone())
             .with_inner_size(size);
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
@@ -241,6 +258,7 @@ impl ApplicationHandler for App {
             }
         }
         self.gpu = Some(gpu);
+        self.window_title = title;
         self.sync_root_size();
         window.request_redraw();
     }
@@ -299,6 +317,7 @@ impl ApplicationHandler for App {
                         return;
                     }
                 }
+                self.sync_window_title(&window);
                 let result = self.render();
                 if let Err(error) = result {
                     self.fail(event_loop, error);
@@ -577,14 +596,7 @@ impl ApplicationHandler for App {
         }
         if reloaded {
             self.sync_root_size();
-            if self.options.title.is_none() {
-                if let Some(engine) = self.engine.as_ref() {
-                    let title = engine.window_properties().title;
-                    if !title.is_empty() {
-                        window.set_title(&title);
-                    }
-                }
-            }
+            self.sync_window_title(&window);
             window.request_redraw();
         }
         let running = self

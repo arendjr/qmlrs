@@ -206,6 +206,9 @@ pub struct SceneText {
     pub cursor: Option<usize>,
     pub selection: Option<(usize, usize)>,
     pub selection_color: Color,
+    /// Character offset of `text` within the full document, used to map visible
+    /// carets back to document positions for virtualized editors.
+    pub char_offset: usize,
 }
 
 impl SceneText {
@@ -365,9 +368,15 @@ impl Scene {
     /// Caret positions for a text input/editor, in its local (untransformed)
     /// coordinate space relative to the item rectangle.
     pub fn text_carets(&self, node_id: u64) -> Option<&[TextCaret]> {
+        self.text_caret_layout(node_id).map(|(carets, _, _)| carets)
+    }
+
+    /// Caret layout together with the visible text rectangle and the character
+    /// offset of that visible slice inside the document.
+    pub fn text_caret_layout(&self, node_id: u64) -> Option<(&[TextCaret], Rect, usize)> {
         self.items.iter().find_map(|item| match item {
             SceneItem::Text { node_id: id, text } if *id == node_id && !text.carets.is_empty() => {
-                Some(text.carets.as_slice())
+                Some((text.carets.as_slice(), text.bounds, text.char_offset))
             }
             _ => None,
         })
@@ -1515,6 +1524,7 @@ impl<'a> Painter<'a> {
                         cursor: None,
                         selection: None,
                         selection_color: Color::TRANSPARENT,
+                        char_offset: 0,
                     };
                     self.scene.items.push(SceneItem::Text {
                         node_id,
@@ -1720,6 +1730,7 @@ impl<'a> Painter<'a> {
                                 .property("selectionColor")
                                 .and_then(color_value)
                                 .unwrap_or(Color::rgba(0.2, 0.45, 0.95, 0.35)),
+                            char_offset: char_start,
                         },
                     });
                 }
@@ -1889,6 +1900,7 @@ impl<'a> Painter<'a> {
                         cursor: None,
                         selection: None,
                         selection_color: Color::TRANSPARENT,
+                        char_offset: 0,
                     },
                 });
             }

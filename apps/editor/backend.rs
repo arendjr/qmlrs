@@ -20,20 +20,7 @@ pub fn install<H: BackendHost>(host: &mut H) {
 #[derive(Default, Clone)]
 struct SelectionProperty {
     name: String,
-    value: String,
     kind: String,
-}
-
-#[derive(Default, Clone)]
-struct SelectionInfo {
-    type_name: String,
-    qml_id: String,
-    source_line: usize,
-    source_file: String,
-    editable: bool,
-    container: bool,
-    bounds: [f64; 4],
-    properties: Vec<SelectionProperty>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -44,61 +31,147 @@ enum HoverSource {
     Hierarchy,
 }
 
+#[derive(QObject)]
+#[qobject(methods(
+    qml_set_root = "setRoot",
+    qml_new_file = "newFile",
+    qml_open_file = "openFile",
+    qml_save_file = "saveFile",
+    qml_update_preview = "updatePreview",
+    qml_poll_preview = "pollPreview",
+    qml_select_at = "selectAt",
+    qml_select_hierarchy = "selectHierarchy",
+    qml_toggle_hierarchy = "toggleHierarchy",
+    qml_hover_at = "hoverAt",
+    qml_hover_hierarchy = "hoverHierarchy",
+    qml_clear_hierarchy_hover = "clearHierarchyHover",
+    qml_clear_preview_hover = "clearPreviewHover",
+    qml_clear_hover = "clearHover",
+    qml_set_selected_property = "setSelectedProperty",
+    qml_set_selected_anchors = "setSelectedAnchors",
+    qml_insert_component = "insertComponent",
+    qml_parent_path = "parentPath",
+    qml_base_name = "baseName"
+))]
 struct EditorBackend {
-    root: PathBuf,
+    #[qobject(changed_properties)]
+    changes: u32,
+    #[qobject(name = "rootPath")]
+    root_path: String,
+    #[qobject(name = "currentFile")]
     current_file: String,
     status: String,
+    #[qobject(name = "lastError")]
     last_error: String,
+    #[qobject(name = "previewImage")]
     preview_image: String,
+    #[qobject(name = "previewError")]
     preview_error: String,
+    #[qobject(name = "previewWarning")]
+    preview_warning: String,
+    #[qobject(name = "previewAvailable")]
     preview_available: bool,
+    #[qobject(name = "previewPending")]
     preview_pending: bool,
+    #[qobject(name = "previewWidth")]
     preview_width: u32,
+    #[qobject(name = "previewHeight")]
     preview_height: u32,
+    #[qobject(name = "selectionType")]
+    selection_type: String,
+    #[qobject(name = "selectionId")]
+    selection_id: String,
+    #[qobject(name = "selectionLine")]
+    selection_line: usize,
+    #[qobject(name = "selectionFile")]
+    selection_file: String,
+    #[qobject(name = "selectionEditable")]
+    selection_editable: bool,
+    #[qobject(name = "selectionContainer")]
+    selection_container: bool,
+    #[qobject(name = "selectionBounds")]
+    selection_bounds: Vec<f64>,
+    #[qobject(name = "selectionRevision")]
     selection_revision: u64,
-    hover_revision: u64,
+    #[qobject(name = "propertyRows")]
+    property_rows: Vec<Value>,
+    #[qobject(name = "selectedIndex")]
+    selected_index: i64,
+    #[qobject(name = "hierarchyRows")]
+    hierarchy_rows: Vec<Value>,
+    #[qobject(name = "hierarchyRevision")]
     hierarchy_revision: u64,
-    hover_bounds: [f64; 4],
+    #[qobject(name = "hoverBounds")]
+    hover_bounds: Vec<f64>,
+    #[qobject(name = "hoverType")]
     hover_type: String,
+    #[qobject(name = "hoverId")]
     hover_id: String,
+    #[qobject(name = "hoverRevision")]
+    hover_revision: u64,
+    #[qobject(skip)]
+    root: PathBuf,
+    #[qobject(skip)]
     hover_source: HoverSource,
-    last_method: String,
     #[cfg(not(target_arch = "wasm32"))]
+    #[qobject(skip)]
     preview: preview::Preview,
     #[cfg(not(target_arch = "wasm32"))]
+    #[qobject(skip)]
     preview_objects: Vec<preview::PreviewObject>,
     #[cfg(not(target_arch = "wasm32"))]
+    #[qobject(skip)]
     selection: Option<usize>,
     #[cfg(not(target_arch = "wasm32"))]
+    #[qobject(skip)]
     hover_index: Option<usize>,
     #[cfg(not(target_arch = "wasm32"))]
+    #[qobject(skip)]
     collapsed: HashSet<String>,
-    selection_key: Option<(String, usize, String)>,
-    selection_info: SelectionInfo,
+    #[qobject(skip)]
+    selection_key: Option<(String, String, usize, String)>,
+    #[qobject(skip)]
+    selection_edit_type: String,
+    #[qobject(skip)]
+    selection_edit_line: usize,
+    #[qobject(skip)]
+    selection_properties: Vec<SelectionProperty>,
 }
 
 impl EditorBackend {
     fn new() -> Self {
         let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
-            root,
+            changes: 0,
+            root_path: root.display().to_string(),
             current_file: String::new(),
             status: String::new(),
             last_error: String::new(),
             preview_image: String::new(),
             preview_error: String::new(),
+            preview_warning: String::new(),
             preview_available: cfg!(not(target_arch = "wasm32")),
             preview_pending: false,
             preview_width: 0,
             preview_height: 0,
+            selection_type: String::new(),
+            selection_id: String::new(),
+            selection_line: 0,
+            selection_file: String::new(),
+            selection_editable: false,
+            selection_container: false,
+            selection_bounds: vec![0.0; 4],
             selection_revision: 0,
-            hover_revision: 0,
+            property_rows: Vec::new(),
+            selected_index: -1,
+            hierarchy_rows: Vec::new(),
             hierarchy_revision: 0,
-            hover_bounds: [0.0; 4],
+            hover_bounds: vec![0.0; 4],
             hover_type: String::new(),
             hover_id: String::new(),
+            hover_revision: 0,
+            root,
             hover_source: HoverSource::None,
-            last_method: String::new(),
             #[cfg(not(target_arch = "wasm32"))]
             preview: preview::Preview::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -110,7 +183,9 @@ impl EditorBackend {
             #[cfg(not(target_arch = "wasm32"))]
             collapsed: HashSet::new(),
             selection_key: None,
-            selection_info: SelectionInfo::default(),
+            selection_edit_type: String::new(),
+            selection_edit_line: 0,
+            selection_properties: Vec::new(),
         }
     }
 
@@ -126,14 +201,17 @@ impl EditorBackend {
     fn set_root(&mut self, path: &str) -> bool {
         let path = PathBuf::from(path);
         if !path.is_dir() {
-            self.last_error = format!("'{}' is not a directory", path.display());
-            self.status = self.last_error.clone();
+            let error = format!("'{}' is not a directory", path.display());
+            self.set_last_error(error.clone());
+            self.set_status(error);
             return false;
         }
-        self.root = fs::canonicalize(&path).unwrap_or(path);
-        self.current_file.clear();
-        self.last_error.clear();
-        self.status = "Ready".to_string();
+        let root = fs::canonicalize(&path).unwrap_or(path);
+        self.set_root_path(root.display().to_string());
+        self.root = root;
+        self.set_current_file(String::new());
+        self.set_last_error(String::new());
+        self.set_status("Ready".to_string());
         true
     }
 
@@ -141,14 +219,16 @@ impl EditorBackend {
         let resolved = self.resolve(path);
         match fs::read_to_string(&resolved) {
             Ok(text) => {
-                self.current_file = self.relative_path(&resolved);
-                self.last_error.clear();
-                self.status = format!("Loaded {}", resolved.display());
+                let relative = self.relative_path(&resolved);
+                self.set_current_file(relative);
+                self.set_last_error(String::new());
+                self.set_status(format!("Loaded {}", resolved.display()));
                 text
             }
             Err(error) => {
-                self.last_error = format!("Could not open {}: {error}", resolved.display());
-                self.status = self.last_error.clone();
+                let message = format!("Could not open {}: {error}", resolved.display());
+                self.set_last_error(message.clone());
+                self.set_status(message);
                 String::new()
             }
         }
@@ -165,30 +245,37 @@ impl EditorBackend {
         let resolved = self.resolve(path);
         if let Some(parent) = resolved.parent() {
             if let Err(error) = fs::create_dir_all(parent) {
-                self.last_error = format!("Could not create {}: {error}", parent.display());
-                self.status = self.last_error.clone();
+                let message = format!("Could not create {}: {error}", parent.display());
+                self.set_last_error(message.clone());
+                self.set_status(message);
                 return false;
             }
         }
         match fs::write(&resolved, text) {
             Ok(()) => {
-                self.current_file = self.relative_path(&resolved);
-                self.last_error.clear();
-                self.status = format!("Saved {} ({} bytes)", resolved.display(), text.len());
+                let relative = self.relative_path(&resolved);
+                self.set_current_file(relative);
+                self.set_last_error(String::new());
+                self.set_status(format!(
+                    "Saved {} ({} bytes)",
+                    resolved.display(),
+                    text.len()
+                ));
                 true
             }
             Err(error) => {
-                self.last_error = format!("Could not save {}: {error}", resolved.display());
-                self.status = self.last_error.clone();
+                let message = format!("Could not save {}: {error}", resolved.display());
+                self.set_last_error(message.clone());
+                self.set_status(message);
                 false
             }
         }
     }
 
     fn new_file(&mut self) -> String {
-        self.current_file.clear();
-        self.last_error.clear();
-        self.status = "New QML document — save it into the project".to_string();
+        self.set_current_file(String::new());
+        self.set_last_error(String::new());
+        self.set_status("New QML document — save it into the project".to_string());
         String::from(
             r##"import QtQuick 2.15
 import QtQuick.Window 2.15
@@ -214,10 +301,10 @@ Window {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (text, file_path);
-            self.preview_available = false;
-            self.preview_error =
-                "Live preview rendering is not available in the web build.".to_string();
-            self.status = self.preview_error.clone();
+            self.set_preview_available(false);
+            let message = "Live preview rendering is not available in the web build.".to_string();
+            self.set_preview_error(message.clone());
+            self.set_status(message);
             return false;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -233,25 +320,36 @@ Window {
                 .unwrap_or_default();
             self.preview
                 .request(text.to_string(), base_dir, self.root.clone(), source_name);
-            self.preview_pending = true;
-            self.preview_error.clear();
-            self.status = "Rendering preview…".to_string();
+            self.set_preview_pending(true);
+            self.set_preview_error(String::new());
+            self.set_preview_warning(String::new());
+            self.set_status("Rendering preview…".to_string());
             true
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn reselect(&mut self) {
-        if let Some((id, line, type_name)) = self.selection_key.clone() {
-            let found = if !id.is_empty() {
-                self.preview_objects
-                    .iter()
-                    .position(|object| object.qml_id == id)
-            } else {
-                self.preview_objects
-                    .iter()
-                    .position(|object| object.source_line == line && object.type_name == type_name)
-            };
+        if let Some((id, source_file, line, type_name)) = self.selection_key.clone() {
+            let found = self
+                .preview_objects
+                .iter()
+                .position(|object| {
+                    object.qml_id == id
+                        && object.source_file == source_file
+                        && object.source_line == line
+                        && object.type_name == type_name
+                })
+                .or_else(|| {
+                    if id.is_empty() {
+                        return None;
+                    }
+                    self.preview_objects.iter().position(|object| {
+                        object.qml_id == id
+                            && object.source_file == source_file
+                            && object.type_name == type_name
+                    })
+                });
             if let Some(index) = found {
                 self.selection = Some(index);
                 self.remember_selection();
@@ -270,35 +368,64 @@ Window {
     fn remember_selection(&mut self) {
         let object = self
             .selection
-            .and_then(|index| self.preview_objects.get(index));
-        self.selection_key = object.map(|object| {
+            .and_then(|index| self.preview_objects.get(index))
+            .cloned();
+        self.selection_key = object.as_ref().map(|object| {
             (
                 object.qml_id.clone(),
+                object.source_file.clone(),
                 object.source_line,
                 object.type_name.clone(),
             )
         });
-        self.selection_info = object
-            .map(|object| SelectionInfo {
-                type_name: object.type_name.clone(),
-                qml_id: object.qml_id.clone(),
-                source_line: object.source_line,
-                source_file: object.source_file.clone(),
-                editable: object.editable,
-                container: object.container,
-                bounds: object.bounds,
-                properties: object
-                    .properties
-                    .iter()
-                    .map(|property| SelectionProperty {
-                        name: property.name.clone(),
-                        value: property.value.clone(),
-                        kind: property.kind.clone(),
-                    })
-                    .collect(),
-            })
-            .unwrap_or_default();
-        self.selection_revision = self.selection_revision.wrapping_add(1);
+        if let Some(object) = object {
+            self.set_selection_type(object.type_name.clone());
+            self.selection_edit_type = object.edit_type_name.clone();
+            self.set_selection_id(object.qml_id.clone());
+            self.set_selection_line(object.source_line);
+            self.selection_edit_line = object.edit_source_line;
+            self.set_selection_file(object.source_file.clone());
+            self.set_selection_editable(object.editable);
+            self.set_selection_container(object.container);
+            self.set_selection_bounds(object.bounds.to_vec());
+            let property_rows = object
+                .properties
+                .iter()
+                .map(|property| {
+                    Value::map([
+                        ("name", Value::String(property.name.clone())),
+                        ("value", Value::String(property.value.clone())),
+                        ("kind", Value::String(property.kind.clone())),
+                        ("editable", Value::Bool(object.editable)),
+                    ])
+                })
+                .collect();
+            self.set_property_rows(property_rows);
+            self.selection_properties = object
+                .properties
+                .iter()
+                .map(|property| SelectionProperty {
+                    name: property.name.clone(),
+                    kind: property.kind.clone(),
+                })
+                .collect();
+        } else {
+            self.set_selection_type(String::new());
+            self.selection_edit_type.clear();
+            self.set_selection_id(String::new());
+            self.set_selection_line(0);
+            self.selection_edit_line = 0;
+            self.set_selection_file(String::new());
+            self.set_selection_editable(false);
+            self.set_selection_container(false);
+            self.set_selection_bounds(vec![0.0; 4]);
+            self.set_property_rows(Vec::new());
+            self.selection_properties.clear();
+        }
+        let revision = self.selection_revision.wrapping_add(1);
+        self.set_selection_revision(revision);
+        let selected_index = self.selection.map(|index| index as i64).unwrap_or(-1);
+        self.set_selected_index(selected_index);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -392,16 +519,26 @@ Window {
         } else {
             HoverSource::None
         };
-        if let Some(object) = index.and_then(|index| self.preview_objects.get(index)) {
-            self.hover_bounds = object.bounds;
-            self.hover_type = object.type_name.clone();
-            self.hover_id = object.qml_id.clone();
+        let hovered = index
+            .and_then(|index| self.preview_objects.get(index))
+            .map(|object| {
+                (
+                    object.bounds.to_vec(),
+                    object.type_name.clone(),
+                    object.qml_id.clone(),
+                )
+            });
+        if let Some((bounds, type_name, qml_id)) = hovered {
+            self.set_hover_bounds(bounds);
+            self.set_hover_type(type_name);
+            self.set_hover_id(qml_id);
         } else {
-            self.hover_bounds = [0.0; 4];
-            self.hover_type.clear();
-            self.hover_id.clear();
+            self.set_hover_bounds(vec![0.0; 4]);
+            self.set_hover_type(String::new());
+            self.set_hover_id(String::new());
         }
-        self.hover_revision = self.hover_revision.wrapping_add(1);
+        let revision = self.hover_revision.wrapping_add(1);
+        self.set_hover_revision(revision);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -416,12 +553,20 @@ Window {
         if !self.collapsed.remove(&key) {
             self.collapsed.insert(key);
         }
-        self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
+        let revision = self.hierarchy_revision.wrapping_add(1);
+        self.set_hierarchy_revision(revision);
+        self.refresh_hierarchy_rows();
         true
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn hierarchy_rows(&self) -> Vec<Value> {
+    fn refresh_hierarchy_rows(&mut self) {
+        let rows = self.build_hierarchy_rows();
+        self.set_hierarchy_rows(rows);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_hierarchy_rows(&self) -> Vec<Value> {
         let mut rows = Vec::new();
         let mut skip_below_depth: Option<usize> = None;
         for (index, object) in self.preview_objects.iter().enumerate() {
@@ -459,27 +604,35 @@ Window {
     fn poll_preview(&mut self) {
         #[cfg(target_arch = "wasm32")]
         {
-            self.preview_pending = false;
+            self.set_preview_pending(false);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(result) = self.preview.poll() {
             if !result.image.is_empty() {
-                self.preview_image = result.image;
+                self.set_preview_image(result.image);
             }
-            self.preview_available = result.available;
-            self.preview_error = result.error;
-            self.preview_width = result.width;
-            self.preview_height = result.height;
+            self.set_preview_available(result.available);
+            self.set_preview_error(result.error);
+            self.set_preview_warning(result.warning.clone());
+            self.set_preview_width(result.width);
+            self.set_preview_height(result.height);
             self.preview_objects = result.objects;
-            self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
+            let revision = self.hierarchy_revision.wrapping_add(1);
+            self.set_hierarchy_revision(revision);
+            self.refresh_hierarchy_rows();
             self.clear_hover();
             self.reselect();
-            self.status = if result.available {
-                result.note
+            let status = if result.available {
+                if result.warning.is_empty() {
+                    result.note
+                } else {
+                    format!("Preview warning: {}", result.warning)
+                }
             } else {
                 self.preview_error.clone()
             };
-            self.preview_pending = false;
+            self.set_status(status);
+            self.set_preview_pending(false);
         }
     }
 
@@ -489,56 +642,47 @@ Window {
         name: &str,
         value: &str,
     ) -> Result<String, String> {
-        if self.selection_info.type_name.is_empty() {
+        if self.selection_type.is_empty() {
             return Err("Select a component in the preview first".into());
         }
-        if !self.selection_info.editable {
+        if !self.selection_editable {
             return Err(format!(
                 "{} is defined in {} and cannot be edited here",
-                self.selection_info.type_name, self.selection_info.source_file
+                self.selection_type, self.selection_file
             ));
         }
         let kind = if is_anchor_name(name) {
             "anchor".to_string()
         } else {
-            self.selection_info
-                .properties
+            self.selection_properties
                 .iter()
                 .find(|property| property.name == name)
                 .map(|property| property.kind.clone())
                 .unwrap_or_else(|| design_kind(name).to_string())
         };
-        let updated = design::set_property(
-            source,
-            self.selection_info.source_line,
-            &self.selection_info.type_name,
-            name,
-            value,
-            &kind,
-        )?;
-        self.last_error.clear();
-        self.status = format!("Updated {name}");
+        let line = self.selection_edit_line;
+        let type_name = self.selection_edit_type.clone();
+        let updated = design::set_property(source, line, &type_name, name, value, &kind)?;
+        self.set_last_error(String::new());
+        self.set_status(format!("Updated {name}"));
         Ok(updated)
     }
 
     fn edit_selected_anchors(&mut self, source: &str, mode: &str) -> Result<String, String> {
-        if self.selection_info.type_name.is_empty() {
+        if self.selection_type.is_empty() {
             return Err("Select a component in the preview first".into());
         }
-        if !self.selection_info.editable {
+        if !self.selection_editable {
             return Err(format!(
                 "{} is defined in {} and cannot be edited here",
-                self.selection_info.type_name, self.selection_info.source_file
+                self.selection_type, self.selection_file
             ));
         }
-        let updated = design::set_anchor_preset(
-            source,
-            self.selection_info.source_line,
-            &self.selection_info.type_name,
-            mode,
-        )?;
-        self.last_error.clear();
-        self.status = format!("Applied {mode} anchors");
+        let line = self.selection_edit_line;
+        let type_name = self.selection_edit_type.clone();
+        let updated = design::set_anchor_preset(source, line, &type_name, mode)?;
+        self.set_last_error(String::new());
+        self.set_status(format!("Applied {mode} anchors"));
         Ok(updated)
     }
 
@@ -557,8 +701,8 @@ Window {
                 (target.source_line, target.type_name.clone())
             };
             let updated = design::insert_child(source, line, &type_name, snippet)?;
-            self.last_error.clear();
-            self.status = format!("Added component to {type_name}");
+            self.set_last_error(String::new());
+            self.set_status(format!("Added component to {type_name}"));
             Ok(updated)
         }
     }
@@ -608,342 +752,207 @@ fn is_anchor_name(name: &str) -> bool {
     )
 }
 
-impl QObject for EditorBackend {
-    fn type_name(&self) -> &'static str {
-        "EditorBackend"
+impl EditorBackend {
+    fn qml_set_root(&mut self, args: &[Value]) -> Result<Value, String> {
+        let path = args.first().map(Value::display_string).unwrap_or_default();
+        Ok(Value::Bool(self.set_root(&path)))
     }
 
-    fn property_names(&self) -> Vec<String> {
-        vec![
-            "rootPath".into(),
-            "currentFile".into(),
-            "status".into(),
-            "lastError".into(),
-            "previewImage".into(),
-            "previewError".into(),
-            "previewAvailable".into(),
-            "previewPending".into(),
-            "previewWidth".into(),
-            "previewHeight".into(),
-            "selectionType".into(),
-            "selectionId".into(),
-            "selectionLine".into(),
-            "selectionFile".into(),
-            "selectionEditable".into(),
-            "selectionContainer".into(),
-            "selectionBounds".into(),
-            "selectionRevision".into(),
-            "propertyRows".into(),
-            "selectedIndex".into(),
-            "hierarchyRows".into(),
-            "hierarchyRevision".into(),
-            "hoverBounds".into(),
-            "hoverType".into(),
-            "hoverId".into(),
-            "hoverRevision".into(),
-        ]
+    fn qml_new_file(&mut self, _args: &[Value]) -> Result<Value, String> {
+        Ok(Value::String(self.new_file()))
     }
 
-    fn get_property(&self, name: &str) -> Option<Value> {
-        match name {
-            "rootPath" => Some(Value::String(self.root.display().to_string())),
-            "currentFile" => Some(Value::String(self.current_file.clone())),
-            "status" => Some(Value::String(self.status.clone())),
-            "lastError" => Some(Value::String(self.last_error.clone())),
-            "previewImage" => Some(Value::String(self.preview_image.clone())),
-            "previewError" => Some(Value::String(self.preview_error.clone())),
-            "previewAvailable" => Some(Value::Bool(self.preview_available)),
-            "previewPending" => Some(Value::Bool(self.preview_pending)),
-            "previewWidth" => Some(Value::Number(self.preview_width as f64)),
-            "previewHeight" => Some(Value::Number(self.preview_height as f64)),
-            "selectionType" => Some(Value::String(self.selection_info.type_name.clone())),
-            "selectionId" => Some(Value::String(self.selection_info.qml_id.clone())),
-            "selectionLine" => Some(Value::Number(self.selection_info.source_line as f64)),
-            "selectionFile" => Some(Value::String(self.selection_info.source_file.clone())),
-            "selectionEditable" => Some(Value::Bool(self.selection_info.editable)),
-            "selectionContainer" => Some(Value::Bool(self.selection_info.container)),
-            "selectionBounds" => Some(Value::List(
-                self.selection_info
-                    .bounds
-                    .into_iter()
-                    .map(Value::Number)
-                    .collect(),
-            )),
-            "selectionRevision" => Some(Value::Number(self.selection_revision as f64)),
-            "selectedIndex" => {
-                #[cfg(not(target_arch = "wasm32"))]
-                let index = self.selection.map(|index| index as f64).unwrap_or(-1.0);
-                #[cfg(target_arch = "wasm32")]
-                let index = -1.0;
-                Some(Value::Number(index))
-            }
-            "hierarchyRows" => Some(Value::List({
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    self.hierarchy_rows()
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    Vec::new()
-                }
-            })),
-            "hierarchyRevision" => Some(Value::Number(self.hierarchy_revision as f64)),
-            "hoverBounds" => Some(Value::List(
-                self.hover_bounds.into_iter().map(Value::Number).collect(),
-            )),
-            "hoverType" => Some(Value::String(self.hover_type.clone())),
-            "hoverId" => Some(Value::String(self.hover_id.clone())),
-            "hoverRevision" => Some(Value::Number(self.hover_revision as f64)),
-            "propertyRows" => Some(Value::List(
-                self.selection_info
-                    .properties
-                    .iter()
-                    .map(|property| {
-                        Value::map([
-                            ("name", Value::String(property.name.clone())),
-                            ("value", Value::String(property.value.clone())),
-                            ("kind", Value::String(property.kind.clone())),
-                            ("editable", Value::Bool(self.selection_info.editable)),
-                        ])
-                    })
-                    .collect(),
-            )),
-            _ => None,
+    fn qml_open_file(&mut self, args: &[Value]) -> Result<Value, String> {
+        let path = args.first().map(Value::display_string).unwrap_or_default();
+        Ok(Value::String(self.open_file(&path)))
+    }
+
+    fn qml_save_file(&mut self, args: &[Value]) -> Result<Value, String> {
+        let path = args.first().map(Value::display_string).unwrap_or_default();
+        let text = args.get(1).map(Value::display_string).unwrap_or_default();
+        Ok(Value::Bool(self.save_file(&path, &text)))
+    }
+
+    fn qml_update_preview(&mut self, args: &[Value]) -> Result<Value, String> {
+        let text = args.first().map(Value::display_string).unwrap_or_default();
+        let path = args.get(1).map(Value::display_string).unwrap_or_default();
+        Ok(Value::Bool(self.update_preview(&text, &path)))
+    }
+
+    fn qml_poll_preview(&mut self, _args: &[Value]) -> Result<Value, String> {
+        self.poll_preview();
+        Ok(Value::Bool(!self.preview_pending))
+    }
+
+    fn qml_select_at(&mut self, args: &[Value]) -> Result<Value, String> {
+        let x = args.first().and_then(Value::as_f64).unwrap_or(0.0);
+        let y = args.get(1).and_then(Value::as_f64).unwrap_or(0.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(Value::Bool(self.select_at(x, y)))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (x, y);
+            Ok(Value::Bool(false))
         }
     }
 
-    fn method_names(&self) -> Vec<String> {
-        vec![
-            "setRoot".into(),
-            "newFile".into(),
-            "openFile".into(),
-            "saveFile".into(),
-            "updatePreview".into(),
-            "pollPreview".into(),
-            "selectAt".into(),
-            "selectHierarchy".into(),
-            "toggleHierarchy".into(),
-            "hoverAt".into(),
-            "hoverHierarchy".into(),
-            "clearHierarchyHover".into(),
-            "clearPreviewHover".into(),
-            "clearHover".into(),
-            "setSelectedProperty".into(),
-            "setSelectedAnchors".into(),
-            "insertComponent".into(),
-            "parentPath".into(),
-            "baseName".into(),
-        ]
-    }
-
-    fn invoke(&mut self, method: &str, args: &[Value]) -> std::result::Result<Value, String> {
-        self.last_method = method.to_string();
-        match method {
-            "setRoot" => {
-                let path = args.first().map(Value::display_string).unwrap_or_default();
-                Ok(Value::Bool(self.set_root(&path)))
-            }
-            "newFile" => Ok(Value::String(self.new_file())),
-            "openFile" => {
-                let path = args.first().map(Value::display_string).unwrap_or_default();
-                Ok(Value::String(self.open_file(&path)))
-            }
-            "saveFile" => {
-                let path = args.first().map(Value::display_string).unwrap_or_default();
-                let text = args.get(1).map(Value::display_string).unwrap_or_default();
-                Ok(Value::Bool(self.save_file(&path, &text)))
-            }
-            "updatePreview" => {
-                let text = args.first().map(Value::display_string).unwrap_or_default();
-                let path = args.get(1).map(Value::display_string).unwrap_or_default();
-                Ok(Value::Bool(self.update_preview(&text, &path)))
-            }
-            "pollPreview" => {
-                self.poll_preview();
-                Ok(Value::Bool(!self.preview_pending))
-            }
-            "selectAt" => {
-                let x = args.first().and_then(Value::as_f64).unwrap_or(0.0);
-                let y = args.get(1).and_then(Value::as_f64).unwrap_or(0.0);
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    Ok(Value::Bool(self.select_at(x, y)))
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = (x, y);
-                    Ok(Value::Bool(false))
-                }
-            }
-            "selectHierarchy" => {
-                let index = args.first().and_then(Value::as_f64).unwrap_or(-1.0);
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    Ok(Value::Bool(
-                        index >= 0.0 && self.select_index(index as usize),
-                    ))
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = index;
-                    Ok(Value::Bool(false))
-                }
-            }
-            "toggleHierarchy" => {
-                let index = args.first().and_then(Value::as_f64).unwrap_or(-1.0);
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    Ok(Value::Bool(
-                        index >= 0.0 && self.toggle_hierarchy(index as usize),
-                    ))
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = index;
-                    Ok(Value::Bool(false))
-                }
-            }
-            "hoverAt" => {
-                let x = args.first().and_then(Value::as_f64).unwrap_or(0.0);
-                let y = args.get(1).and_then(Value::as_f64).unwrap_or(0.0);
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    Ok(Value::Bool(self.hover_at(x, y)))
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = (x, y);
-                    Ok(Value::Bool(false))
-                }
-            }
-            "hoverHierarchy" => {
-                let index = args.first().and_then(Value::as_f64).unwrap_or(-1.0);
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    Ok(Value::Bool(
-                        index >= 0.0 && self.hover_hierarchy(index as usize),
-                    ))
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = index;
-                    Ok(Value::Bool(false))
-                }
-            }
-            "clearHierarchyHover" => {
-                let index = args.first().and_then(Value::as_f64).unwrap_or(-1.0);
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    Ok(Value::Bool(
-                        index >= 0.0 && self.clear_hierarchy_hover(index as usize),
-                    ))
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = index;
-                    Ok(Value::Bool(false))
-                }
-            }
-            "clearPreviewHover" => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    Ok(Value::Bool(self.clear_preview_hover()))
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    Ok(Value::Bool(false))
-                }
-            }
-            "clearHover" => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    Ok(Value::Bool(self.clear_hover()))
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    Ok(Value::Bool(false))
-                }
-            }
-            "setSelectedProperty" => {
-                let source = args.first().map(Value::display_string).unwrap_or_default();
-                let name = args.get(1).map(Value::display_string).unwrap_or_default();
-                let value = args.get(2).map(Value::display_string).unwrap_or_default();
-                match self.edit_selected_property(&source, &name, &value) {
-                    Ok(updated) => Ok(Value::String(updated)),
-                    Err(error) => {
-                        self.last_error = error.clone();
-                        self.status = error;
-                        Ok(Value::String(String::new()))
-                    }
-                }
-            }
-            "insertComponent" => {
-                let source = args.first().map(Value::display_string).unwrap_or_default();
-                let snippet = args.get(1).map(Value::display_string).unwrap_or_default();
-                match self.insert_selected_component(&source, &snippet) {
-                    Ok(updated) => Ok(Value::String(updated)),
-                    Err(error) => {
-                        self.last_error = error.clone();
-                        self.status = error;
-                        Ok(Value::String(String::new()))
-                    }
-                }
-            }
-            "setSelectedAnchors" => {
-                let source = args.first().map(Value::display_string).unwrap_or_default();
-                let mode = args.get(1).map(Value::display_string).unwrap_or_default();
-                match self.edit_selected_anchors(&source, &mode) {
-                    Ok(updated) => Ok(Value::String(updated)),
-                    Err(error) => {
-                        self.last_error = error.clone();
-                        self.status = error;
-                        Ok(Value::String(String::new()))
-                    }
-                }
-            }
-            "parentPath" => {
-                let path = args.first().map(Value::display_string).unwrap_or_default();
-                let resolved = self.resolve(&path);
-                let parent = resolved
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| self.root.clone());
-                Ok(Value::String(parent.display().to_string()))
-            }
-            "baseName" => {
-                let path = args.first().map(Value::display_string).unwrap_or_default();
-                let resolved = self.resolve(&path);
-                Ok(Value::String(
-                    resolved
-                        .file_name()
-                        .map(|name| name.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                ))
-            }
-            _ => Err(format!("unknown editor method '{method}'")),
+    fn qml_select_hierarchy(&mut self, args: &[Value]) -> Result<Value, String> {
+        let index = args.first().and_then(Value::as_f64).unwrap_or(-1.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(Value::Bool(
+                index >= 0.0 && self.select_index(index as usize),
+            ))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = index;
+            Ok(Value::Bool(false))
         }
     }
 
-    fn take_changed_properties(&mut self) -> Option<Vec<String>> {
-        let names: &[&str] = match self.last_method.as_str() {
-            "setRoot" => &["rootPath", "currentFile", "status", "lastError"],
-            "newFile" => &["currentFile", "status", "lastError"],
-            "openFile" => &["currentFile", "status", "lastError"],
-            "saveFile" => &["currentFile", "status", "lastError"],
-            "updatePreview" => &["previewPending", "previewError", "status"],
-            "pollPreview" => &[
-                "previewImage",
-                "previewError",
-                "previewAvailable",
-                "previewPending",
-                "status",
-            ],
-            "setSelectedProperty" | "insertComponent" | "setSelectedAnchors" => {
-                &["status", "lastError"]
+    fn qml_toggle_hierarchy(&mut self, args: &[Value]) -> Result<Value, String> {
+        let index = args.first().and_then(Value::as_f64).unwrap_or(-1.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(Value::Bool(
+                index >= 0.0 && self.toggle_hierarchy(index as usize),
+            ))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = index;
+            Ok(Value::Bool(false))
+        }
+    }
+
+    fn qml_hover_at(&mut self, args: &[Value]) -> Result<Value, String> {
+        let x = args.first().and_then(Value::as_f64).unwrap_or(0.0);
+        let y = args.get(1).and_then(Value::as_f64).unwrap_or(0.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(Value::Bool(self.hover_at(x, y)))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (x, y);
+            Ok(Value::Bool(false))
+        }
+    }
+
+    fn qml_hover_hierarchy(&mut self, args: &[Value]) -> Result<Value, String> {
+        let index = args.first().and_then(Value::as_f64).unwrap_or(-1.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(Value::Bool(
+                index >= 0.0 && self.hover_hierarchy(index as usize),
+            ))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = index;
+            Ok(Value::Bool(false))
+        }
+    }
+
+    fn qml_clear_hierarchy_hover(&mut self, args: &[Value]) -> Result<Value, String> {
+        let index = args.first().and_then(Value::as_f64).unwrap_or(-1.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(Value::Bool(
+                index >= 0.0 && self.clear_hierarchy_hover(index as usize),
+            ))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = index;
+            Ok(Value::Bool(false))
+        }
+    }
+
+    fn qml_clear_preview_hover(&mut self, _args: &[Value]) -> Result<Value, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(Value::Bool(self.clear_preview_hover()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(Value::Bool(false))
+        }
+    }
+
+    fn qml_clear_hover(&mut self, _args: &[Value]) -> Result<Value, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(Value::Bool(self.clear_hover()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(Value::Bool(false))
+        }
+    }
+
+    fn qml_set_selected_property(&mut self, args: &[Value]) -> Result<Value, String> {
+        let source = args.first().map(Value::display_string).unwrap_or_default();
+        let name = args.get(1).map(Value::display_string).unwrap_or_default();
+        let value = args.get(2).map(Value::display_string).unwrap_or_default();
+        match self.edit_selected_property(&source, &name, &value) {
+            Ok(updated) => Ok(Value::String(updated)),
+            Err(error) => {
+                self.set_last_error(error.clone());
+                self.set_status(error);
+                Ok(Value::String(String::new()))
             }
-            _ => &[],
-        };
-        Some(names.iter().map(|name| (*name).to_string()).collect())
+        }
+    }
+
+    fn qml_set_selected_anchors(&mut self, args: &[Value]) -> Result<Value, String> {
+        let source = args.first().map(Value::display_string).unwrap_or_default();
+        let mode = args.get(1).map(Value::display_string).unwrap_or_default();
+        match self.edit_selected_anchors(&source, &mode) {
+            Ok(updated) => Ok(Value::String(updated)),
+            Err(error) => {
+                self.set_last_error(error.clone());
+                self.set_status(error);
+                Ok(Value::String(String::new()))
+            }
+        }
+    }
+
+    fn qml_insert_component(&mut self, args: &[Value]) -> Result<Value, String> {
+        let source = args.first().map(Value::display_string).unwrap_or_default();
+        let snippet = args.get(1).map(Value::display_string).unwrap_or_default();
+        match self.insert_selected_component(&source, &snippet) {
+            Ok(updated) => Ok(Value::String(updated)),
+            Err(error) => {
+                self.set_last_error(error.clone());
+                self.set_status(error);
+                Ok(Value::String(String::new()))
+            }
+        }
+    }
+
+    fn qml_parent_path(&mut self, args: &[Value]) -> Result<Value, String> {
+        let path = args.first().map(Value::display_string).unwrap_or_default();
+        let resolved = self.resolve(&path);
+        let parent = resolved
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.root.clone());
+        Ok(Value::String(parent.display().to_string()))
+    }
+
+    fn qml_base_name(&mut self, args: &[Value]) -> Result<Value, String> {
+        let path = args.first().map(Value::display_string).unwrap_or_default();
+        let resolved = self.resolve(&path);
+        Ok(Value::String(
+            resolved
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        ))
     }
 }
 
@@ -980,9 +989,11 @@ mod preview {
     #[derive(Clone, Default)]
     pub struct PreviewObject {
         pub type_name: String,
+        pub edit_type_name: String,
         pub qml_id: String,
         pub source_file: String,
         pub source_line: usize,
+        pub edit_source_line: usize,
         pub depth: usize,
         pub editable: bool,
         pub visible: bool,
@@ -1000,6 +1011,7 @@ mod preview {
         pub image: String,
         pub note: String,
         pub error: String,
+        pub warning: String,
         pub available: bool,
         pub width: u32,
         pub height: u32,
@@ -1201,9 +1213,11 @@ mod preview {
             image: String::new(),
             note: String::new(),
             error,
+            warning: String::new(),
             available: false,
             ..RenderResult::default()
         };
+        let mut warnings = Vec::new();
         let mut engine = QmlEngine::new();
         // The preview should still show the rest of a document when it refers
         // to native, third-party or otherwise unavailable QML types.
@@ -1213,6 +1227,7 @@ mod preview {
         if let Err(error) = engine.load_str_with_base(&request.source, &request.base_dir) {
             return failed(format!("Preview error:\n{error}"));
         }
+        collect_preview_warnings(&mut engine, &mut warnings);
 
         let root = engine.root();
         let is_window = root
@@ -1226,6 +1241,7 @@ mod preview {
                 // before measuring the component.
                 let _ = engine.scene_shared();
             }
+            collect_preview_warnings(&mut engine, &mut warnings);
         }
 
         let window = engine.window_properties();
@@ -1278,6 +1294,7 @@ mod preview {
             }
         }
         let scene = engine.scene_shared();
+        collect_preview_warnings(&mut engine, &mut warnings);
         let mut scene = (*scene).clone();
         if !is_window {
             if let Some(root) = engine.root() {
@@ -1332,10 +1349,19 @@ mod preview {
                 objects.len()
             ),
             error: String::new(),
+            warning: warnings.join("\n"),
             available: true,
             width,
             height,
             objects,
+        }
+    }
+
+    fn collect_preview_warnings(engine: &mut QmlEngine, warnings: &mut Vec<String>) {
+        while let Some(message) = engine.take_status_message() {
+            if !warnings.iter().any(|existing| existing == &message) {
+                warnings.push(message);
+            }
         }
     }
 
@@ -1349,7 +1375,7 @@ mod preview {
                 .or_insert(bounds);
         }
         let mut objects = Vec::new();
-        collect_objects(root, 0, None, 0, &item_bounds, &mut objects);
+        collect_objects(root, 0, None, "0", &item_bounds, None, &mut objects);
         let mut child_counts = vec![0usize; objects.len()];
         for object in &objects {
             if let Some(parent) = object.parent {
@@ -1362,34 +1388,76 @@ mod preview {
         objects
     }
 
+    #[derive(Clone)]
+    struct EditTarget {
+        source_line: usize,
+        type_name: String,
+        editable: bool,
+        node: QmlObject,
+    }
+
+    fn edit_target_for(node: &QmlObject, inherited: Option<&EditTarget>) -> EditTarget {
+        let source_file = node.source_file();
+        if source_file.is_none() {
+            return EditTarget {
+                source_line: node.source_line(),
+                type_name: node.type_name(),
+                editable: node.source_line() > 0,
+                node: node.clone(),
+            };
+        }
+        if let Some(site) = node.instantiation_site() {
+            return EditTarget {
+                source_line: site.source_line,
+                type_name: site.type_name,
+                editable: site.source_file.is_none() && site.source_line > 0,
+                node: node.clone(),
+            };
+        }
+        let embedded = source_file
+            .as_ref()
+            .is_some_and(|path| path.to_string_lossy().starts_with('<'));
+        if embedded {
+            if let Some(target) = inherited {
+                return target.clone();
+            }
+        }
+        EditTarget {
+            source_line: node.source_line(),
+            type_name: node.type_name(),
+            editable: false,
+            node: node.clone(),
+        }
+    }
+
     fn collect_objects(
         node: &QmlObject,
         depth: usize,
         parent: Option<usize>,
-        ordinal: usize,
+        path: &str,
         item_bounds: &HashMap<u64, Rect>,
+        inherited: Option<&EditTarget>,
         objects: &mut Vec<PreviewObject>,
     ) {
         let type_name = node.type_name();
+        let target = edit_target_for(node, inherited);
         let mut next_depth = depth;
         let mut next_parent = parent;
         if is_design_node(&type_name) {
             let bounds = subtree_bounds(node, item_bounds).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
             let qml_id = node.id().unwrap_or_default();
             let source_line = node.source_line();
-            let key = if qml_id.is_empty() {
-                format!("line:{source_line}:{type_name}:{ordinal}")
-            } else {
-                format!("id:{qml_id}")
-            };
+            let key = format!("{path}:{type_name}:{qml_id}:{source_line}");
             let index = objects.len();
             objects.push(PreviewObject {
                 type_name: type_name.clone(),
+                edit_type_name: target.type_name.clone(),
                 qml_id,
                 source_file: node.source_label(),
                 source_line,
+                edit_source_line: target.source_line,
                 depth,
-                editable: node.source_file().is_none() && source_line > 0,
+                editable: target.editable,
                 visible: node.property("visible").as_bool().unwrap_or(true),
                 container: is_container(&type_name),
                 has_children: false,
@@ -1401,7 +1469,7 @@ mod preview {
                     bounds.width as f64,
                     bounds.height as f64,
                 ],
-                properties: preview_properties(node),
+                properties: preview_properties(&target.node, &target.type_name),
             });
             next_depth = depth + 1;
             next_parent = Some(index);
@@ -1410,12 +1478,14 @@ mod preview {
             return;
         }
         for (ordinal, child) in node.children().into_iter().enumerate() {
+            let child_path = format!("{path}.{ordinal}");
             collect_objects(
                 &child,
                 next_depth,
                 next_parent,
-                ordinal,
+                &child_path,
                 item_bounds,
+                Some(&target),
                 objects,
             );
         }
@@ -1524,9 +1594,8 @@ mod preview {
         )
     }
 
-    fn preview_properties(node: &QmlObject) -> Vec<PreviewProperty> {
-        let type_name = node.type_name();
-        let candidates: &[&str] = match type_name.as_str() {
+    fn preview_properties(node: &QmlObject, type_name: &str) -> Vec<PreviewProperty> {
+        let candidates: &[&str] = match type_name {
             "Rectangle" => &[
                 "x",
                 "y",
@@ -1585,6 +1654,29 @@ mod preview {
                 "color",
                 "font.pixelSize",
                 "font.family",
+                "opacity",
+                "anchors.fill",
+                "anchors.centerIn",
+                "anchors.left",
+                "anchors.right",
+                "anchors.top",
+                "anchors.bottom",
+                "anchors.horizontalCenter",
+                "anchors.verticalCenter",
+                "anchors.margins",
+            ],
+            "TextField" | "TextArea" => &[
+                "text",
+                "placeholderText",
+                "readOnly",
+                "x",
+                "y",
+                "width",
+                "height",
+                "font.pixelSize",
+                "font.family",
+                "font.bold",
+                "font.italic",
                 "opacity",
                 "anchors.fill",
                 "anchors.centerIn",

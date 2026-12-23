@@ -25,6 +25,17 @@ Control {
             input.text = root.valueText;
     }
 
+    function stepValue(delta) {
+        if (!root.editable || root.kind !== "number" || input.text.trim().length === 0)
+            return;
+        const current = Number(input.text);
+        const next = current + delta;
+        if (next !== next || next === Infinity || next === -Infinity)
+            return;
+        input.text = String(next);
+        root.edited(input.text);
+    }
+
     Component.onCompleted: root.reload()
     onRowChanged: {
         root.pickerOpen = false;
@@ -102,6 +113,18 @@ Control {
         font.pixelSize: 11
         verticalAlignment: Text.AlignVCenter
         visible: !input.activeFocus
+    }
+
+    Shortcut {
+        sequence: "Up"
+        enabled: input.activeFocus && root.editable && root.kind === "number"
+        onActivated: root.stepValue(1)
+    }
+
+    Shortcut {
+        sequence: "Down"
+        enabled: input.activeFocus && root.editable && root.kind === "number"
+        onActivated: root.stepValue(-1)
     }
 
     MouseArea {

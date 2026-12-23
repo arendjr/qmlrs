@@ -15,8 +15,8 @@ use crate::error::{Error, Result};
 use crate::js;
 use crate::model::{model_from_value, ModelHandle, QmlListModel};
 use crate::object::{
-    Binding, ComponentInstance, Dependency, ExternalObject, ExtraScope, Handler, ObjectData,
-    PendingAssignment, PropertySlot, QObject, QmlFunction, QmlObject, RustObject,
+    Binding, ComponentInstance, Dependency, ExternalObject, ExtraScope, Handler, InstantiationSite,
+    ObjectData, PendingAssignment, PropertySlot, QObject, QmlFunction, QmlObject, RustObject,
 };
 use crate::parser::{self, Assignment, ObjectDecl, PropertyDeclaration, PropertyKind, ValueExpr};
 use crate::value::{coerce, Color, Value};
@@ -396,19 +396,30 @@ impl EngineState {
         }
     }
 
-    /// Mark every binding that read a property of a Rust host object dirty.
+    /// Mark views bound to `model` dirty so their delegates are rebuilt.
     ///
-    /// Host objects use a separate ID range and therefore can share the
-    /// dependency graph used for QML object properties.
-    pub fn mark_external_dependents_dirty(&mut self, external: u64) {
-        let keys: Vec<(u64, String)> = self
-            .reverse_dependencies
-            .keys()
-            .filter(|(node, _)| *node == external)
-            .cloned()
+    /// Host objects report a model property as changed when its contents were
+    /// mutated behind the handle; re-evaluating the binding yields the same
+    /// handle, so the view must be refreshed explicitly.
+    pub fn mark_model_views_dirty(&mut self, model: &ModelHandle) {
+        let views: Vec<u64> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                matches!(
+                    node.type_name().as_str(),
+                    "Repeater" | "ListView" | "TreeView"
+                )
+            })
+            .filter(|(_, node)| {
+                model_from_value(&node.property("model"))
+                    .map(|view_model| view_model.same_model(model))
+                    .unwrap_or(false)
+            })
+            .map(|(id, _)| *id)
             .collect();
-        for (node, property) in keys {
-            self.mark_dependents_dirty(node, &property);
+        for id in views {
+            self.dirty_views.insert(id);
         }
     }
 
@@ -1050,7 +1061,7 @@ impl QmlEngine {
         };
         // Internal bridge used by the embedded `FileDialog` component.
         #[cfg(feature = "file-dialog")]
-        engine.set_context_object("__qmlFileSystem", crate::fs::FileSystemApi);
+        engine.set_context_object("__qmlFileSystem", crate::fs::FileSystemApi::new());
         engine
     }
 
@@ -1310,8 +1321,24 @@ impl QmlEngine {
     }
 
     pub fn notify_external_changed(&mut self) {
-        self.state.borrow_mut().bump_revision();
-        self.invalidate_all();
+        {
+            let mut state = self.state.borrow_mut();
+            let externals: Vec<(u64, ExternalObject)> = state
+                .externals
+                .iter()
+                .map(|(id, external)| (*id, external.clone()))
+                .collect();
+            for (id, external) in externals {
+                for name in external.take_changed_properties() {
+                    state.mark_dependents_dirty(id, name);
+                    if let Some(Value::Model(model)) = external.get_property(name) {
+                        state.mark_model_views_dirty(&model);
+                    }
+                }
+            }
+            state.bump_revision();
+        }
+        self.flush().ok();
     }
 
     pub fn notify_models_changed(&mut self) {
@@ -1818,6 +1845,7 @@ impl QmlEngine {
             qml_id: None,
             type_name: type_name.clone(),
             source_line: decl.line,
+            instantiation_site: None,
             properties,
             bindings: HashMap::new(),
             handlers: HashMap::new(),
@@ -2060,6 +2088,11 @@ impl QmlEngine {
         component: &Rc<ComponentInstance>,
         extra: Rc<ExtraScope>,
     ) -> Result<()> {
+        object.inner.borrow_mut().instantiation_site = Some(InstantiationSite {
+            source_file: component.source_file.clone(),
+            source_line: decl.line,
+            type_name: decl.type_name.clone(),
+        });
         if let Some(assignment) = decl.assignment("id") {
             if let ValueExpr::Binding(source) = &assignment.value {
                 let candidate = source.trim();
@@ -2925,8 +2958,14 @@ impl QmlEngine {
                     node.source_label(),
                     binding.line
                 );
-                self.status_message = Some(message.clone());
-                Err(Error::runtime(message))
+                self.status_message = Some(message);
+                // Keep the property's default or previous value, and remember
+                // the dependencies read so far so the binding can recover if
+                // they change later.
+                self.state
+                    .borrow_mut()
+                    .replace_dependencies(target, dependencies);
+                Ok(())
             }
         }
     }
@@ -4966,6 +5005,7 @@ impl QmlEngine {
         }
         let text = node.property("text").display_string();
         let char_count = text.chars().count();
+        let read_only = node.property("readOnly").as_bool().unwrap_or(false);
         let cursor = node
             .property("cursorPosition")
             .as_i64()
@@ -5014,6 +5054,9 @@ impl QmlEngine {
         }
 
         if matches!(key, "Tab") && node.type_name() == "TextEdit" {
+            if read_only {
+                return Ok(false);
+            }
             let (start, end) = selection.unwrap_or((cursor, cursor));
             self.state
                 .borrow_mut()
@@ -5031,6 +5074,9 @@ impl QmlEngine {
             _ => None,
         };
         if let Some((start, end)) = edit_range {
+            if read_only {
+                return Ok(false);
+            }
             if start != end || matches!(key, "Return" | "Enter") {
                 let replacement = if matches!(key, "Return" | "Enter") {
                     "\n"
@@ -6092,12 +6138,12 @@ fn text_index_in_scene(
     x: f32,
     y: f32,
 ) -> usize {
-    let Some(carets) = scene.text_carets(area.node_id) else {
+    let Some((carets, bounds, char_offset)) = scene.text_caret_layout(area.node_id) else {
         return 0;
     };
     let (local_x, local_y) = area.transform.inverse().apply(x, y);
-    let relative_x = local_x - area.bounds.x;
-    let relative_y = local_y - area.bounds.y;
+    let relative_x = local_x - bounds.x;
+    let relative_y = local_y - bounds.y;
     let mut best: Option<(f32, usize)> = None;
     for caret in carets {
         let vertical_penalty =
@@ -6111,7 +6157,8 @@ fn text_index_in_scene(
             best = Some((score, caret.index));
         }
     }
-    best.map(|(_, index)| index).unwrap_or(0)
+    best.map(|(_, index)| index + char_offset)
+        .unwrap_or(char_offset)
 }
 
 fn is_js_script_import(import: &parser::Import) -> bool {

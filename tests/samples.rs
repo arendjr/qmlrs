@@ -709,40 +709,33 @@ impl ListModel for SampleModel {
     }
 }
 
+#[derive(QObject)]
+#[qobject(name = "TodoBackend", methods(add, toggle))]
 struct SampleBackend {
-    model: Rc<RefCell<SampleModel>>,
+    #[qobject(readonly)]
+    todos: ModelHandle,
 }
 
-impl QObject for SampleBackend {
-    fn type_name(&self) -> &'static str {
-        "TodoBackend"
-    }
-    fn property_names(&self) -> Vec<String> {
-        vec!["todos".into()]
-    }
-    fn get_property(&self, name: &str) -> Option<Value> {
-        (name == "todos").then(|| Value::Model(ModelHandle::from_model(self.model.clone())))
-    }
-    fn method_names(&self) -> Vec<String> {
-        vec!["add".into(), "toggle".into()]
-    }
-    fn invoke(&mut self, method: &str, _args: &[Value]) -> Result<Value, String> {
-        match method {
-            "add" | "toggle" => Ok(Value::Undefined),
-            _ => Err(format!("unknown method {method}")),
+impl SampleBackend {
+    fn new() -> Self {
+        Self {
+            todos: ModelHandle::from_model(Rc::new(RefCell::new(SampleModel))),
         }
+    }
+
+    fn add(&mut self, _args: &[Value]) -> Result<Value, String> {
+        Ok(Value::Undefined)
+    }
+
+    fn toggle(&mut self, _args: &[Value]) -> Result<Value, String> {
+        Ok(Value::Undefined)
     }
 }
 
 #[test]
 fn todo_example_loads_with_rust_backend() {
     let mut engine = engine();
-    engine.set_context_object(
-        "backend",
-        SampleBackend {
-            model: Rc::new(RefCell::new(SampleModel)),
-        },
-    );
+    engine.set_context_object("backend", SampleBackend::new());
     engine
         .load_file("examples/todo/Main.qml")
         .expect("todo sample loads");
@@ -764,12 +757,7 @@ fn todo_example_loads_with_rust_backend() {
 #[test]
 fn todo_example_renders_delegate_rows_as_pixels() {
     let mut engine = engine();
-    engine.set_context_object(
-        "backend",
-        SampleBackend {
-            model: Rc::new(RefCell::new(SampleModel)),
-        },
-    );
+    engine.set_context_object("backend", SampleBackend::new());
     engine
         .load_file("examples/todo/Main.qml")
         .expect("todo sample loads");

@@ -368,8 +368,38 @@ impl From<bool> for Value {
         Self::Bool(value)
     }
 }
+impl From<i8> for Value {
+    fn from(value: i8) -> Self {
+        Self::Number(value as f64)
+    }
+}
+impl From<i16> for Value {
+    fn from(value: i16) -> Self {
+        Self::Number(value as f64)
+    }
+}
 impl From<i32> for Value {
     fn from(value: i32) -> Self {
+        Self::Number(value as f64)
+    }
+}
+impl From<i64> for Value {
+    fn from(value: i64) -> Self {
+        Self::Number(value as f64)
+    }
+}
+impl From<isize> for Value {
+    fn from(value: isize) -> Self {
+        Self::Number(value as f64)
+    }
+}
+impl From<u8> for Value {
+    fn from(value: u8) -> Self {
+        Self::Number(value as f64)
+    }
+}
+impl From<u16> for Value {
+    fn from(value: u16) -> Self {
         Self::Number(value as f64)
     }
 }
@@ -378,8 +408,13 @@ impl From<u32> for Value {
         Self::Number(value as f64)
     }
 }
-impl From<i64> for Value {
-    fn from(value: i64) -> Self {
+impl From<u64> for Value {
+    fn from(value: u64) -> Self {
+        Self::Number(value as f64)
+    }
+}
+impl From<usize> for Value {
+    fn from(value: usize) -> Self {
         Self::Number(value as f64)
     }
 }
@@ -424,6 +459,117 @@ impl<T: Into<Value>> From<Option<T>> for Value {
 impl<T: Into<Value>> From<Vec<T>> for Value {
     fn from(value: Vec<T>) -> Self {
         Self::List(value.into_iter().map(Into::into).collect())
+    }
+}
+
+/// Conversion from a QML [`Value`] into a Rust property type.
+///
+/// Used by `#[derive(QObject)]` when QML assigns to a writable property.
+/// Implement this trait for custom property types; qmlrs provides
+/// implementations for primitives, strings, colors, options, lists, QML
+/// objects and models.
+pub trait FromValue: Sized {
+    fn from_value(value: Value) -> Option<Self>;
+}
+
+impl FromValue for Value {
+    fn from_value(value: Value) -> Option<Self> {
+        Some(value)
+    }
+}
+
+impl FromValue for bool {
+    fn from_value(value: Value) -> Option<Self> {
+        value.as_bool()
+    }
+}
+
+macro_rules! from_value_int {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl FromValue for $ty {
+                fn from_value(value: Value) -> Option<Self> {
+                    <$ty>::try_from(value.as_i64()?).ok()
+                }
+            }
+        )*
+    };
+}
+
+from_value_int!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+impl FromValue for f32 {
+    fn from_value(value: Value) -> Option<Self> {
+        value.as_f64().map(|number| number as f32)
+    }
+}
+
+impl FromValue for f64 {
+    fn from_value(value: Value) -> Option<Self> {
+        value.as_f64()
+    }
+}
+
+impl FromValue for String {
+    fn from_value(value: Value) -> Option<Self> {
+        match value {
+            Value::String(string) => Some(string),
+            Value::Undefined | Value::Null => Some(String::new()),
+            other => Some(other.display_string()),
+        }
+    }
+}
+
+impl FromValue for Rc<str> {
+    fn from_value(value: Value) -> Option<Self> {
+        String::from_value(value).map(Rc::from)
+    }
+}
+
+impl FromValue for Color {
+    fn from_value(value: Value) -> Option<Self> {
+        match value {
+            Value::Color(color) => Some(color),
+            Value::String(string) => Color::parse(&string),
+            _ => None,
+        }
+    }
+}
+
+impl FromValue for QmlObject {
+    fn from_value(value: Value) -> Option<Self> {
+        match value {
+            Value::Object(object) => Some(object),
+            _ => None,
+        }
+    }
+}
+
+impl FromValue for ModelHandle {
+    fn from_value(value: Value) -> Option<Self> {
+        match value {
+            Value::Model(model) => Some(model),
+            _ => None,
+        }
+    }
+}
+
+impl<T: FromValue> FromValue for Option<T> {
+    fn from_value(value: Value) -> Option<Self> {
+        match value {
+            Value::Undefined | Value::Null => Some(None),
+            other => T::from_value(other).map(Some),
+        }
+    }
+}
+
+impl<T: FromValue> FromValue for Vec<T> {
+    fn from_value(value: Value) -> Option<Self> {
+        match value {
+            Value::List(values) => values.into_iter().map(T::from_value).collect(),
+            Value::Undefined | Value::Null => Some(Vec::new()),
+            _ => None,
+        }
     }
 }
 

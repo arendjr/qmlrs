@@ -318,48 +318,68 @@ Roles are available by name in delegates, alongside `index` and `modelData`.
 
 ### Rust objects
 
-Implement `QObject` and install an instance as a context object. QML sees live
-accessor properties and callable methods:
+Derive `QObject` for an annotated struct and install an instance as a context
+object. QML sees live accessor properties and callable methods:
 
 ```rust
 use qmlrs::{QObject, QmlEngine, Value};
 
-struct Backend { count: i64 }
+#[derive(Default, QObject)]
+#[qobject(methods(increment, reset = "resetAll"))]
+struct Backend {
+    #[qobject(changed_properties)]
+    changes: u32,              // private change bitmask
+    count: i64,                // property "count"
+    #[qobject(name = "title")]
+    label: String,             // property "title"
+    #[qobject(readonly)]
+    version: String,           // visible to QML, but not writable
+    #[qobject(skip)]
+    inner: InnerState,         // kept private
+}
 
-impl QObject for Backend {
-    fn type_name(&self) -> &'static str { "Backend" }
-    fn property_names(&self) -> Vec<String> { vec!["count".into()] }
-    fn get_property(&self, name: &str) -> Option<Value> {
-        (name == "count").then_some(Value::Number(self.count as f64))
+impl Backend {
+    // Methods listed in `methods(...)` match `QObject::invoke`.
+    fn increment(&mut self, args: &[Value]) -> Result<Value, String> {
+        let count = self.count + args.first().and_then(Value::as_i64).unwrap_or(1);
+        self.set_count(count);
+        Ok(Value::Number(count as f64))
     }
-    fn method_names(&self) -> Vec<String> { vec!["increment".into()] }
-    fn invoke(&mut self, method: &str, _: &[Value]) -> Result<Value, String> {
-        if method == "increment" {
-            self.count += 1;
-            Ok(Value::Number(self.count as f64))
-        } else {
-            Err("unknown method".into())
-        }
+
+    fn reset(&mut self, _: &[Value]) -> Result<Value, String> {
+        self.set_count(0);
+        Ok(Value::Undefined)
     }
 }
 
 let mut engine = QmlEngine::new();
-let backend = engine.set_context_object("backend", Backend { count: 0 });
+let backend = engine.set_context_object("backend", Backend::default());
 engine.load_str(r#"
     import QtQuick 2.15
     Text { text: "Count: " + backend.count }
 "#)?;
 ```
 
-Mutations made through QML automatically invalidate bindings. Mutations made
-directly from Rust should be followed by `engine.notify_external_changed()`.
+Every field is exposed unless marked `#[qobject(skip)]`. Property types must
+implement `Clone + Into<Value>` and, when writable, `FromValue`; implementations
+for booleans, numbers, strings, colors, options, lists, QML objects and models
+are provided. A field annotated with `#[qobject(handle = "todos")]` is exposed
+under that property name as a `ModelHandle` built from its `Rc<RefCell<T>>`
+value, and gets a generated `mark_todos_changed()` method that sets its change
+bit.
 
-Host method calls are conservative by default: every binding that reads the
-object is invalidated, because the host may have changed any property. Objects
-with frequently called methods can implement `take_changed_properties` and
-return the property names mutated by the last `invoke` call; the engine then
-invalidates only bindings that read those properties. This is used by qmlrs
-Studio to keep hover and selection interactions inside the 120 fps budget.
+A struct with any writable or handle property must declare exactly one private unsigned
+integer field annotated with `#[qobject(changed_properties)]`; by convention it
+is `changes: u32` (use `u64` if more than 32 writable properties are needed).
+This field is used as a bitmask by the macro to keep track of changed
+properties. For each writable property the macro also generates an `#[inline]`
+setter named `set_<field>`; Rust code must use these setters instead of
+assigning the field directly so the engine can invalidate the affected bindings.
+Structs with only `readonly` and `skip` fields do not need a
+`changed_properties` field and do not have an associated setter.
+
+Rust must also call `engine.notify_external_changed()` at some point after
+calling any of the setters.
 
 ### JavaScript modules
 

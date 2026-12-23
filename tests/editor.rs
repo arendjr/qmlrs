@@ -136,6 +136,14 @@ Window {
     engine
         .invoke(&root, "openPath", &[Value::String("Scripted.qml".into())])
         .expect("scripted file opens");
+    assert!(
+        engine
+            .get_property(&root, "title")
+            .display_string()
+            .contains("Scripted.qml"),
+        "window title should reflect the open file: {}",
+        engine.get_property(&root, "title").display_string()
+    );
 
     let code = find_by_id(&root, "input").expect("editor TextEdit is present");
     let initial = engine.get_property(&code, "text").display_string();
@@ -1684,6 +1692,35 @@ fn editor_code_editor_scrolls_with_flickable_and_highlights_long_documents() {
         "syntax highlighting disappeared after scrolling to the end of a long document"
     );
 
+    // Clicking at the viewport position must map through the scroll offset to
+    // the correct document line.
+    let input_area = scene
+        .input_areas
+        .iter()
+        .find(|area| area.node_id == input.node_id() && area.kind == InputKind::TextInput)
+        .cloned()
+        .expect("CodeEditor TextEdit input area");
+    let line_height = editor.property("lineHeight").as_f64().unwrap_or(17.5);
+    let click_x = input_area.bounds.x + 2.0;
+    let click_y = area.bounds.center_y();
+    let expected_line =
+        ((f64::from(click_y) - f64::from(input_area.bounds.y)) / line_height).floor() as usize;
+    assert!(engine.pointer_pressed(click_x, click_y).unwrap());
+    engine.pointer_released(click_x, click_y).unwrap();
+    let cursor_position = engine
+        .get_property(&input, "cursorPosition")
+        .as_f64()
+        .unwrap() as usize;
+    let actual_line = source
+        .chars()
+        .take(cursor_position)
+        .filter(|ch| *ch == '\n')
+        .count();
+    assert_eq!(
+        actual_line, expected_line,
+        "clicking a scrolled code editor selected the wrong line (cursor {cursor_position})"
+    );
+
     // PageUp/PageDown fall back to the document bounds inside the editor.
     engine.focus_node(input.node_id()).unwrap();
     let first_property = source.find("property int value0").unwrap() as f64;
@@ -1703,6 +1740,284 @@ fn editor_code_editor_scrolls_with_flickable_and_highlights_long_documents() {
     assert_eq!(
         engine.get_property(&input, "cursorPosition"),
         Value::Number(source.len() as f64)
+    );
+}
+
+#[test]
+fn editor_preview_renders_with_warning_for_failed_bindings() {
+    std::env::set_var("QMLRS_DISABLE_NATIVE_DIALOGS", "1");
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("Broken.qml"),
+        r##"import QtQuick 2.15
+Rectangle {
+    width: 240
+    height: 140
+    color: "#101820"
+    Rectangle {
+        x: 20
+        y: 20
+        width: missingWidth + 40
+        height: 30
+        color: "#ff0000"
+    }
+    Rectangle {
+        x: 20
+        y: 70
+        width: 80
+        height: 30
+        color: "#2cde85"
+    }
+}
+"##,
+    );
+
+    let mut engine = QmlEngine::new();
+    editor_backend::install(&mut engine);
+    editor_components::install(&mut engine);
+    engine.add_import_path("apps/editor/components");
+    let root = engine
+        .load_file("apps/editor/Main.qml")
+        .expect("editor application loads");
+    engine
+        .invoke(
+            &root,
+            "setRoot",
+            &[Value::String(project.path().display().to_string())],
+        )
+        .unwrap();
+    engine
+        .invoke(&root, "openPath", &[Value::String("Broken.qml".into())])
+        .unwrap();
+    assert!(
+        poll_preview_until_ready(
+            &mut engine,
+            &root,
+            240.0,
+            std::time::Duration::from_secs(20)
+        ),
+        "preview with a failed binding did not render: {}",
+        engine
+            .get_property(&root, "previewErrorText")
+            .display_string()
+    );
+    assert_eq!(
+        engine
+            .get_property(&root, "previewErrorText")
+            .display_string(),
+        "",
+        "binding failures should be warnings, not fatal preview errors"
+    );
+    let warning = engine
+        .get_property(&root, "previewWarningText")
+        .display_string();
+    assert!(
+        warning.contains("binding") && warning.contains("failed"),
+        "expected a binding warning in the preview, got: {warning:?}"
+    );
+    assert_eq!(
+        engine.get_property(&root, "previewReady"),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        engine.get_property(&root, "previewWidth").as_f64(),
+        Some(240.0)
+    );
+    assert_eq!(
+        engine.get_property(&root, "previewHeight").as_f64(),
+        Some(140.0)
+    );
+    let image = engine.get_property(&root, "previewSource").display_string();
+    assert!(
+        !image.is_empty() && Path::new(&image).is_file(),
+        "preview image was not rendered: {image:?}"
+    );
+}
+
+fn find_property_field(node: &QmlObject, name: &str) -> Option<QmlObject> {
+    if node.has_property("row") && node.has_property("kind") {
+        if let Value::Map(row) = node.property("row") {
+            if row.get("name").map(Value::display_string).as_deref() == Some(name) {
+                return Some(node.clone());
+            }
+        }
+    }
+    for child in node.children() {
+        if let Some(found) = find_property_field(&child, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[test]
+fn editor_edits_embedded_control_properties_at_the_call_site() {
+    std::env::set_var("QMLRS_DISABLE_NATIVE_DIALOGS", "1");
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("Field.qml"),
+        r##"import QtQuick 2.15
+import QtQuick.Controls 2.15
+
+Rectangle {
+    width: 240
+    height: 140
+    color: "#101820"
+
+    TextField {
+        id: input
+        x: 20
+        y: 20
+        width: 140
+        height: 32
+        text: "Hello"
+        font.pixelSize: 11
+    }
+}
+"##,
+    );
+
+    let mut engine = QmlEngine::new();
+    editor_backend::install(&mut engine);
+    editor_components::install(&mut engine);
+    engine.add_import_path("apps/editor/components");
+    let root = engine
+        .load_file("apps/editor/Main.qml")
+        .expect("editor application loads");
+    engine
+        .invoke(
+            &root,
+            "setRoot",
+            &[Value::String(project.path().display().to_string())],
+        )
+        .unwrap();
+    engine
+        .invoke(&root, "openPath", &[Value::String("Field.qml".into())])
+        .unwrap();
+    assert!(
+        poll_preview_until_ready(
+            &mut engine,
+            &root,
+            240.0,
+            std::time::Duration::from_secs(20)
+        ),
+        "TextField preview did not render: {}",
+        engine
+            .get_property(&root, "previewErrorText")
+            .display_string()
+    );
+
+    // The inner TextInput of an embedded control maps back to the TextField
+    // declaration in the file being edited, so it must remain editable.
+    let hierarchy = engine.get_property(&root, "hierarchyRows");
+    let Value::List(rows) = hierarchy else {
+        panic!("hierarchy rows are not a list");
+    };
+    let input_index = rows
+        .iter()
+        .find_map(|row| match row {
+            Value::Map(values)
+                if values.get("type").map(Value::display_string).as_deref()
+                    == Some("TextInput")
+                    && values.get("id").map(Value::display_string).as_deref() == Some("input") =>
+            {
+                values.get("index").and_then(Value::as_f64)
+            }
+            _ => None,
+        })
+        .expect("embedded TextInput hierarchy row");
+    engine
+        .invoke(&root, "selectHierarchy", &[Value::Number(input_index)])
+        .unwrap();
+    assert_eq!(
+        engine.get_property(&root, "selectedType"),
+        Value::String("TextInput".into())
+    );
+    assert_eq!(
+        engine.get_property(&root, "selectedEditable"),
+        Value::Bool(true)
+    );
+    let property_rows = engine.get_property(&root, "propertyRows");
+    let Value::List(property_rows) = property_rows else {
+        panic!("property rows are not a list");
+    };
+    assert!(
+        property_rows
+            .iter()
+            .any(|row| matches!(row, Value::Map(values)
+            if values.get("name").map(Value::display_string).as_deref() == Some("font.pixelSize")
+                && values.get("value").map(Value::display_string).as_deref() == Some("11")
+                && values.get("editable") == Some(&Value::Bool(true)))),
+        "embedded control property was not exposed as editable: {property_rows:?}"
+    );
+
+    // Re-rendering must keep the inner TextInput selected rather than jumping
+    // to the outer Control that shares its id.
+    assert!(poll_preview_until_ready(
+        &mut engine,
+        &root,
+        240.0,
+        std::time::Duration::from_secs(20)
+    ));
+    assert_eq!(
+        engine.get_property(&root, "selectedType"),
+        Value::String("TextInput".into())
+    );
+
+    engine
+        .invoke(
+            &root,
+            "applyProperty",
+            &[
+                Value::String("font.pixelSize".into()),
+                Value::String("14".into()),
+            ],
+        )
+        .unwrap();
+    let code_editor = find_by_id(&root, "codeEditor").expect("code editor");
+    let code_input = find_by_id(&code_editor, "input").expect("code input");
+    let text = engine.get_property(&code_input, "text").display_string();
+    assert!(
+        text.contains("font.pixelSize: 14"),
+        "editing the embedded TextInput did not update the TextField call site:\n{text}"
+    );
+    // Wait for the preview worker to finish re-rendering the updated source.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        engine.invoke(&root, "pollPreview", &[]).unwrap();
+        let ready = matches!(engine.get_property(&root, "propertyRows"), Value::List(rows)
+            if rows.iter().any(|row| matches!(row, Value::Map(values)
+                if values.get("name").map(Value::display_string).as_deref() == Some("font.pixelSize")
+                    && values.get("value").map(Value::display_string).as_deref() == Some("14"))));
+        if ready {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "preview did not update the edited embedded property"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Arrow Up/Down steps numeric values by one from the focused property field.
+    let field = find_property_field(&root, "font.pixelSize").expect("font size property field");
+    let input = find_by_type(&field, "TextInput").expect("property field input");
+    engine.focus_node(input.node_id()).unwrap();
+    assert!(engine
+        .handle_shortcut("Up", false, false, false, false, false)
+        .unwrap());
+    let text = engine.get_property(&code_input, "text").display_string();
+    assert!(
+        text.contains("font.pixelSize: 15"),
+        "arrow up did not increment the numeric property:\n{text}"
+    );
+    assert!(engine
+        .handle_shortcut("Down", false, false, false, false, false)
+        .unwrap());
+    let text = engine.get_property(&code_input, "text").display_string();
+    assert!(
+        text.contains("font.pixelSize: 14"),
+        "arrow down did not decrement the numeric property:\n{text}"
     );
 }
 

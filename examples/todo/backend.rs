@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use qmlrs::{BackendHost, ListModel, ModelHandle, QObject, Value};
+use qmlrs::{BackendHost, ListModel, QObject, Value};
 
 #[derive(Debug, Clone)]
 struct Todo {
@@ -57,7 +57,12 @@ impl ListModel for TodoModel {
     }
 }
 
+#[derive(QObject)]
+#[qobject(methods(add, toggle))]
 struct TodoBackend {
+    #[qobject(changed_properties)]
+    changes: u32,
+    #[qobject(handle = "todos")]
     model: Rc<RefCell<TodoModel>>,
 }
 
@@ -80,55 +85,38 @@ impl TodoBackend {
             ],
         };
         Self {
+            changes: 0,
             model: Rc::new(RefCell::new(model)),
         }
     }
-}
 
-impl QObject for TodoBackend {
-    fn type_name(&self) -> &'static str {
-        "TodoBackend"
-    }
-
-    fn property_names(&self) -> Vec<String> {
-        vec!["todos".into()]
-    }
-
-    fn get_property(&self, name: &str) -> Option<Value> {
-        (name == "todos").then(|| Value::Model(ModelHandle::from_model(self.model.clone())))
-    }
-
-    fn method_names(&self) -> Vec<String> {
-        vec!["add".into(), "toggle".into()]
-    }
-
-    fn invoke(&mut self, method: &str, args: &[Value]) -> std::result::Result<Value, String> {
-        match method {
-            "add" => {
-                let title = args.first().map(Value::display_string).unwrap_or_default();
-                if title.trim().is_empty() {
-                    return Err("todo title cannot be empty".into());
-                }
-                self.model.borrow_mut().todos.push(Todo {
-                    title: title.trim().to_string(),
-                    done: false,
-                });
-                Ok(Value::Undefined)
-            }
-            "toggle" => {
-                let index = args.first().and_then(Value::as_i64).unwrap_or(-1);
-                let mut model = self.model.borrow_mut();
-                let Some(todo) = usize::try_from(index)
-                    .ok()
-                    .and_then(|index| model.todos.get_mut(index))
-                else {
-                    return Err(format!("no todo at index {index}"));
-                };
-                todo.done = !todo.done;
-                Ok(Value::Undefined)
-            }
-            _ => Err(format!("unknown method '{method}'")),
+    fn add(&mut self, args: &[Value]) -> std::result::Result<Value, String> {
+        let title = args.first().map(Value::display_string).unwrap_or_default();
+        if title.trim().is_empty() {
+            return Err("todo title cannot be empty".into());
         }
+        self.model.borrow_mut().todos.push(Todo {
+            title: title.trim().to_string(),
+            done: false,
+        });
+        self.mark_todos_changed();
+        Ok(Value::Undefined)
+    }
+
+    fn toggle(&mut self, args: &[Value]) -> std::result::Result<Value, String> {
+        let index = args.first().and_then(Value::as_i64).unwrap_or(-1);
+        {
+            let mut model = self.model.borrow_mut();
+            let Some(todo) = usize::try_from(index)
+                .ok()
+                .and_then(|index| model.todos.get_mut(index))
+            else {
+                return Err(format!("no todo at index {index}"));
+            };
+            todo.done = !todo.done;
+        }
+        self.mark_todos_changed();
+        Ok(Value::Undefined)
     }
 }
 

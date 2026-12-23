@@ -5418,6 +5418,7 @@ dependencies = [
  "image",
  "indexmap 2.15.0",
  "pollster",
+ "qmlrs-macros",
  "rustls",
  "servo",
  "superui_boa_engine",
@@ -5428,6 +5429,15 @@ dependencies = [
  "url",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "qmlrs-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

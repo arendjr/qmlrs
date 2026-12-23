@@ -52,6 +52,7 @@ image = { version = "0.25", default-features = false, features = [
 toml = "0.8"
 indexmap = "2.7"
 pollster = { version = "0.4", optional = true }
+qmlrs-macros = { path = "crates/qmlrs-macros" }
 thiserror = "2"
 wgpu = { version = "25", optional = true, default-features = false, features = [
     "dx12",
