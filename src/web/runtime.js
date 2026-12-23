@@ -723,6 +723,12 @@ const QmlRs = (() => {
           };
         }
       }
+      if (this.type === "TextInput" || this.type === "TextEdit") {
+        if (name === "selectAll") return () => selectTextInput(this);
+        if (name === "copy") return () => copyTextInputSelection(this);
+        if (name === "cut") return () => cutTextInputSelection(this);
+        if (name === "paste") return () => pasteTextInput(this);
+      }
       if (
         name === "anchors" ||
         name === "font" ||
@@ -2411,6 +2417,63 @@ const QmlRs = (() => {
     if (shape === 20) return "move";
     if (shape === 21) return "alias";
     return "default";
+  }
+
+  function textInputElement(node) {
+    return node._input || node.element;
+  }
+
+  function replaceTextInputSelection(node, replacement) {
+    const input = textInputElement(node);
+    if (!input) return;
+    const value = String(input.value || "");
+    const start = input.selectionStart ?? value.length;
+    const end = input.selectionEnd ?? start;
+    const next = value.substring(0, start) + replacement + value.substring(end);
+    input.value = next;
+    node.set("text", next);
+    const cursor = start + replacement.length;
+    input.selectionStart = input.selectionEnd = cursor;
+  }
+
+  function selectTextInput(node) {
+    const input = textInputElement(node);
+    if (!input) return;
+    input.focus();
+    input.select();
+  }
+
+  function copyTextInputSelection(node) {
+    const input = textInputElement(node);
+    if (!input) return;
+    const value = String(input.value || "");
+    const start = input.selectionStart ?? 0;
+    const end = input.selectionEnd ?? start;
+    const selected = value.substring(start, end);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(selected).catch(() => {});
+    }
+  }
+
+  function cutTextInputSelection(node) {
+    const input = textInputElement(node);
+    if (!input || input.readOnly) return;
+    copyTextInputSelection(node);
+    replaceTextInputSelection(node, "");
+  }
+
+  function pasteTextInput(node) {
+    const input = textInputElement(node);
+    if (!input || input.readOnly) return;
+    if (!navigator.clipboard || !navigator.clipboard.readText) return;
+    navigator.clipboard
+      .readText()
+      .then((clipboard) => {
+        if (!clipboard) return;
+        const value = node.type === "TextInput" ? clipboard.replace(/\r\n?/g, " ") : clipboard;
+        replaceTextInputSelection(node, value);
+      })
+      .catch(() => {});
   }
 
   function renderTextInput(node, element, style) {

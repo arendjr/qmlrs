@@ -10,7 +10,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
-use crate::engine::QmlEngine;
+use crate::engine::{ClipboardBackend, QmlEngine};
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone)]
@@ -125,6 +125,18 @@ pub(crate) fn run(engine: QmlEngine, options: RunOptions) -> Result<()> {
     Ok(())
 }
 
+struct SystemClipboard(arboard::Clipboard);
+
+impl ClipboardBackend for SystemClipboard {
+    fn get_text(&mut self) -> Option<String> {
+        self.0.get_text().ok()
+    }
+
+    fn set_text(&mut self, text: &str) {
+        let _ = self.0.set_text(text.to_string());
+    }
+}
+
 struct App {
     engine: Option<QmlEngine>,
     options: RunOptions,
@@ -222,6 +234,11 @@ impl ApplicationHandler for App {
         #[cfg(feature = "webview")]
         if let Some(engine) = self.engine.as_mut() {
             engine.set_scale_factor(gpu.scale_factor);
+        }
+        if let Some(engine) = self.engine.as_mut() {
+            if let Ok(clipboard) = arboard::Clipboard::new() {
+                engine.set_clipboard_backend(Box::new(SystemClipboard(clipboard)));
+            }
         }
         self.gpu = Some(gpu);
         self.sync_root_size();
@@ -490,10 +507,18 @@ impl ApplicationHandler for App {
                         Key::Named(NamedKey::End) => Some("End"),
                         Key::Named(NamedKey::Enter) => Some("Enter"),
                         Key::Named(NamedKey::Escape) => Some("Escape"),
-                        Key::Character(text)
-                            if control && text.as_str().eq_ignore_ascii_case("a") =>
-                        {
-                            Some("SelectAll")
+                        Key::Character(text) if control || meta => {
+                            if text.as_str().eq_ignore_ascii_case("a") {
+                                Some("SelectAll")
+                            } else if text.as_str().eq_ignore_ascii_case("c") {
+                                Some("Copy")
+                            } else if text.as_str().eq_ignore_ascii_case("x") {
+                                Some("Cut")
+                            } else if text.as_str().eq_ignore_ascii_case("v") {
+                                Some("Paste")
+                            } else {
+                                None
+                            }
                         }
                         _ => None,
                     };

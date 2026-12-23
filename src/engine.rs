@@ -158,6 +158,12 @@ pub(crate) struct TimerCommand {
     pub was_running: bool,
 }
 
+/// Host-side clipboard used by text inputs when one is available.
+pub(crate) trait ClipboardBackend {
+    fn get_text(&mut self) -> Option<String>;
+    fn set_text(&mut self, text: &str);
+}
+
 /// Host objects use a separate ID range so their dependency keys cannot
 /// collide with QML object IDs in the shared reverse-dependency map.
 const EXTERNAL_ID_BASE: u64 = 1 << 32;
@@ -187,6 +193,9 @@ pub(crate) struct EngineState {
     pub dirty_views: HashSet<u64>,
     pub all_views_dirty: bool,
     pub quit_requested: bool,
+    pub clipboard_text: String,
+    clipboard_backend: Option<Box<dyn ClipboardBackend>>,
+    pub selection_anchors: HashMap<u64, usize>,
     pub scope_cache: HashMap<(u64, usize), JsObject>,
     pub bridge_cache: HashMap<u64, JsObject>,
     pub group_bridge_cache: HashMap<(u64, String), JsObject>,
@@ -226,6 +235,9 @@ impl Default for EngineState {
             dirty_views: HashSet::new(),
             all_views_dirty: false,
             quit_requested: false,
+            clipboard_text: String::new(),
+            clipboard_backend: None,
+            selection_anchors: HashMap::new(),
             scope_cache: HashMap::new(),
             bridge_cache: HashMap::new(),
             group_bridge_cache: HashMap::new(),
@@ -629,6 +641,189 @@ impl EngineState {
         }
         self.nodes.remove(&id);
     }
+
+    pub(crate) fn set_clipboard_text(&mut self, text: &str) {
+        self.clipboard_text = text.to_string();
+        if let Some(backend) = self.clipboard_backend.as_mut() {
+            backend.set_text(text);
+        }
+    }
+
+    pub(crate) fn clipboard_text(&mut self) -> String {
+        if let Some(backend) = self.clipboard_backend.as_mut() {
+            if let Some(text) = backend.get_text() {
+                self.clipboard_text = text.clone();
+                return text;
+            }
+        }
+        self.clipboard_text.clone()
+    }
+
+    pub(crate) fn set_clipboard_backend(&mut self, backend: Box<dyn ClipboardBackend>) {
+        self.clipboard_backend = Some(backend);
+    }
+
+    pub(crate) fn update_text_selection(
+        &mut self,
+        node: &QmlObject,
+        start: usize,
+        end: usize,
+        cursor: usize,
+    ) -> Result<()> {
+        let text = node.property("text").display_string();
+        let char_count = text.chars().count();
+        let start = start.min(char_count);
+        let end = end.min(char_count).max(start);
+        let cursor = cursor.min(char_count);
+        let selected = if start < end {
+            let start_byte = char_byte_index(&text, start);
+            let end_byte = char_byte_index(&text, end);
+            text[start_byte..end_byte].to_string()
+        } else {
+            String::new()
+        };
+        let has_selection = start < end;
+        self.set_property_value(
+            node,
+            "cursorPosition",
+            Value::Number(cursor as f64),
+            false,
+            true,
+        )?;
+        self.set_property_value(
+            node,
+            "selectionStart",
+            Value::Number(if has_selection { start as f64 } else { -1.0 }),
+            false,
+            true,
+        )?;
+        self.set_property_value(
+            node,
+            "selectionEnd",
+            Value::Number(if has_selection { end as f64 } else { -1.0 }),
+            false,
+            true,
+        )?;
+        self.set_property_value(node, "selectedText", Value::String(selected), false, true)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_text_cursor(
+        &mut self,
+        node: &QmlObject,
+        cursor: usize,
+        extend: bool,
+    ) -> Result<()> {
+        let char_count = node.property("text").display_string().chars().count();
+        let cursor = cursor.min(char_count);
+        let old_cursor = node
+            .property("cursorPosition")
+            .as_i64()
+            .unwrap_or(cursor as i64)
+            .clamp(0, char_count as i64) as usize;
+        if extend {
+            let anchor = *self
+                .selection_anchors
+                .entry(node.node_id())
+                .or_insert(old_cursor);
+            let (start, end) = (anchor.min(cursor), anchor.max(cursor));
+            self.update_text_selection(node, start, end, cursor)
+        } else {
+            self.selection_anchors.remove(&node.node_id());
+            self.update_text_selection(node, cursor, cursor, cursor)
+        }
+    }
+
+    pub(crate) fn edit_text(
+        &mut self,
+        node: &QmlObject,
+        start: usize,
+        end: usize,
+        replacement: &str,
+    ) -> Result<()> {
+        let mut text = node.property("text").display_string();
+        let char_count = text.chars().count();
+        let start = start.min(char_count);
+        let end = end.min(char_count).max(start);
+        let start_byte = char_byte_index(&text, start);
+        let end_byte = char_byte_index(&text, end);
+        text.replace_range(start_byte..end_byte, replacement);
+        let cursor = start + replacement.chars().count();
+        let node_id = node.node_id();
+        self.set_property_value(node, "text", Value::String(text), false, true)?;
+        self.selection_anchors.remove(&node_id);
+        self.update_text_selection(node, cursor, cursor, cursor)?;
+        Ok(())
+    }
+
+    pub(crate) fn replace_selection(&mut self, node: &QmlObject, text: &str) -> Result<()> {
+        let value = node.property("text").display_string();
+        let cursor = node
+            .property("cursorPosition")
+            .as_i64()
+            .unwrap_or(value.chars().count() as i64)
+            .clamp(0, value.chars().count() as i64) as usize;
+        let (start, end) = text_selection_range(node).unwrap_or((cursor, cursor));
+        self.edit_text(node, start, end, text)
+    }
+
+    pub(crate) fn select_all_text(&mut self, node: &QmlObject) -> Result<()> {
+        let char_count = node.property("text").display_string().chars().count();
+        self.selection_anchors.insert(node.node_id(), 0);
+        self.set_text_cursor(node, char_count, true)
+    }
+
+    pub(crate) fn copy_selection(&mut self, node: &QmlObject) -> bool {
+        let Some((start, end)) = text_selection_range(node) else {
+            return false;
+        };
+        let text = node.property("text").display_string();
+        let char_count = text.chars().count();
+        let start = start.min(char_count);
+        let end = end.min(char_count);
+        if start >= end {
+            return false;
+        }
+        let start_byte = char_byte_index(&text, start);
+        let end_byte = char_byte_index(&text, end);
+        self.set_clipboard_text(&text[start_byte..end_byte]);
+        true
+    }
+
+    pub(crate) fn cut_selection(&mut self, node: &QmlObject) -> Result<bool> {
+        if node.property("readOnly").as_bool().unwrap_or(false) {
+            return Ok(false);
+        }
+        let Some((start, end)) = text_selection_range(node) else {
+            return Ok(false);
+        };
+        let text = node.property("text").display_string();
+        let char_count = text.chars().count();
+        let start = start.min(char_count);
+        let end = end.min(char_count);
+        if start >= end {
+            return Ok(false);
+        }
+        let start_byte = char_byte_index(&text, start);
+        let end_byte = char_byte_index(&text, end);
+        let selected = text[start_byte..end_byte].to_string();
+        self.set_clipboard_text(&selected);
+        self.edit_text(node, start, end, "")?;
+        Ok(true)
+    }
+
+    pub(crate) fn paste_clipboard(&mut self, node: &QmlObject) -> Result<bool> {
+        if node.property("readOnly").as_bool().unwrap_or(false) {
+            return Ok(false);
+        }
+        let clipboard = self.clipboard_text();
+        let text = sanitize_pasted_text(node, &clipboard);
+        if text.is_empty() {
+            return Ok(false);
+        }
+        self.replace_selection(node, &text)?;
+        Ok(true)
+    }
 }
 
 type WhenOwnerCache = Vec<(QmlObject, Vec<(QmlObject, String)>)>;
@@ -690,7 +885,6 @@ pub struct QmlEngine {
     when_owner_cache: Option<WhenOwnerCache>,
     when_owner_count: usize,
     animation_bindings: HashMap<(u64, String), AnimationBindingCapture>,
-    selection_anchors: HashMap<u64, usize>,
     text_drag: Option<u64>,
     frame_counters: HashMap<u64, (f64, u32)>,
     #[cfg(feature = "renderer")]
@@ -825,7 +1019,6 @@ impl QmlEngine {
             when_owner_cache: None,
             when_owner_count: 0,
             animation_bindings: HashMap::new(),
-            selection_anchors: HashMap::new(),
             text_drag: None,
             frame_counters: HashMap::new(),
             #[cfg(feature = "renderer")]
@@ -1454,7 +1647,7 @@ impl QmlEngine {
         self.state_owned.clear();
         self.when_states.clear();
         self.animation_bindings.clear();
-        self.selection_anchors.clear();
+        self.state.borrow_mut().selection_anchors.clear();
         self.text_drag = None;
         #[cfg(feature = "renderer")]
         {
@@ -3492,6 +3685,28 @@ impl QmlEngine {
     }
 
     pub fn invoke(&mut self, object: &QmlObject, method: &str, args: &[Value]) -> Result<Value> {
+        if matches!(object.type_name().as_str(), "TextInput" | "TextEdit")
+            && matches!(method, "copy" | "cut" | "paste" | "selectAll")
+        {
+            {
+                let mut state = self.state.borrow_mut();
+                match method {
+                    "copy" => {
+                        state.copy_selection(object);
+                    }
+                    "cut" => {
+                        state.cut_selection(object)?;
+                    }
+                    "paste" => {
+                        state.paste_clipboard(object)?;
+                    }
+                    "selectAll" => state.select_all_text(object)?,
+                    _ => unreachable!(),
+                }
+            }
+            self.flush()?;
+            return Ok(Value::Undefined);
+        }
         let function = object
             .data()
             .functions
@@ -4035,9 +4250,15 @@ impl QmlEngine {
                     return Ok(false);
                 };
                 let index = text_index_in_scene(&self.scene(), &area, x, y);
-                self.set_text_cursor(&node, index, shift)?;
+                self.state
+                    .borrow_mut()
+                    .set_text_cursor(&node, index, shift)?;
                 if node.property("selectByMouse").as_bool().unwrap_or(true) {
-                    self.selection_anchors.entry(area.node_id).or_insert(index);
+                    self.state
+                        .borrow_mut()
+                        .selection_anchors
+                        .entry(area.node_id)
+                        .or_insert(index);
                     self.text_drag = Some(area.node_id);
                 } else {
                     self.text_drag = None;
@@ -4235,7 +4456,9 @@ impl QmlEngine {
         if let Some((id, index)) = text_update {
             let node = { self.state.borrow().node(id) };
             if let Some(node) = node {
-                self.set_text_cursor(&node, index, true)?;
+                self.state
+                    .borrow_mut()
+                    .set_text_cursor(&node, index, true)?;
                 changed = true;
             }
         }
@@ -4626,102 +4849,23 @@ impl QmlEngine {
         self.flush()
     }
 
-    #[cfg(feature = "renderer")]
-    fn update_text_selection(
-        &mut self,
-        node: &QmlObject,
-        start: usize,
-        end: usize,
-        cursor: usize,
-    ) -> Result<()> {
-        let text = node.property("text").display_string();
-        let char_count = text.chars().count();
-        let start = start.min(char_count);
-        let end = end.min(char_count).max(start);
-        let cursor = cursor.min(char_count);
-        let selected = if start < end {
-            let start_byte = char_byte_index(&text, start);
-            let end_byte = char_byte_index(&text, end);
-            text[start_byte..end_byte].to_string()
-        } else {
-            String::new()
-        };
-        let has_selection = start < end;
-        let mut state = self.state.borrow_mut();
-        state.set_property_value(
-            node,
-            "cursorPosition",
-            Value::Number(cursor as f64),
-            false,
-            true,
-        )?;
-        state.set_property_value(
-            node,
-            "selectionStart",
-            Value::Number(if has_selection { start as f64 } else { -1.0 }),
-            false,
-            true,
-        )?;
-        state.set_property_value(
-            node,
-            "selectionEnd",
-            Value::Number(if has_selection { end as f64 } else { -1.0 }),
-            false,
-            true,
-        )?;
-        state.set_property_value(node, "selectedText", Value::String(selected), false, true)?;
-        Ok(())
+    /// Returns the current text clipboard contents.
+    ///
+    /// The window host connects this to the OS clipboard; headless engines keep
+    /// an in-process clipboard so copy/paste can be exercised in tests and
+    /// embedded usage.
+    pub fn clipboard_text(&self) -> String {
+        self.state.borrow_mut().clipboard_text()
     }
 
-    #[cfg(feature = "renderer")]
-    fn set_text_cursor(&mut self, node: &QmlObject, cursor: usize, extend: bool) -> Result<()> {
-        let char_count = node.property("text").display_string().chars().count();
-        let cursor = cursor.min(char_count);
-        let old_cursor = node
-            .property("cursorPosition")
-            .as_i64()
-            .unwrap_or(cursor as i64)
-            .clamp(0, char_count as i64) as usize;
-        if extend {
-            let anchor = *self
-                .selection_anchors
-                .entry(node.node_id())
-                .or_insert(old_cursor);
-            let (start, end) = (anchor.min(cursor), anchor.max(cursor));
-            self.update_text_selection(node, start, end, cursor)
-        } else {
-            self.selection_anchors.remove(&node.node_id());
-            self.update_text_selection(node, cursor, cursor, cursor)
-        }
+    /// Replaces the clipboard contents used by text inputs.
+    pub fn set_clipboard_text(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.state.borrow_mut().set_clipboard_text(&text);
     }
 
-    #[cfg(feature = "renderer")]
-    fn edit_text(
-        &mut self,
-        node: &QmlObject,
-        start: usize,
-        end: usize,
-        replacement: &str,
-    ) -> Result<()> {
-        let mut text = node.property("text").display_string();
-        let char_count = text.chars().count();
-        let start = start.min(char_count);
-        let end = end.min(char_count).max(start);
-        let start_byte = char_byte_index(&text, start);
-        let end_byte = char_byte_index(&text, end);
-        text.replace_range(start_byte..end_byte, replacement);
-        let cursor = start + replacement.chars().count();
-        let node_id = node.node_id();
-        self.state.borrow_mut().set_property_value(
-            node,
-            "text",
-            Value::String(text),
-            false,
-            true,
-        )?;
-        self.selection_anchors.remove(&node_id);
-        self.update_text_selection(node, cursor, cursor, cursor)?;
-        self.flush()
+    pub(crate) fn set_clipboard_backend(&mut self, backend: Box<dyn ClipboardBackend>) {
+        self.state.borrow_mut().set_clipboard_backend(backend);
     }
 
     #[cfg(feature = "renderer")]
@@ -4738,15 +4882,48 @@ impl QmlEngine {
         if node.property("readOnly").as_bool().unwrap_or(false) {
             return Ok(false);
         }
-        let value = node.property("text").display_string();
-        let cursor = node
-            .property("cursorPosition")
-            .as_i64()
-            .unwrap_or(value.chars().count() as i64)
-            .clamp(0, value.chars().count() as i64) as usize;
-        let (start, end) = text_selection_range(&node).unwrap_or((cursor, cursor));
-        self.edit_text(&node, start, end, text)?;
+        self.state.borrow_mut().replace_selection(&node, text)?;
+        self.flush()?;
         Ok(true)
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn copy_selection(&mut self) -> Result<bool> {
+        let Some(node) = self.focused_text_input() else {
+            return Ok(false);
+        };
+        Ok(self.state.borrow_mut().copy_selection(&node))
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn cut_selection(&mut self) -> Result<bool> {
+        let Some(node) = self.focused_text_input() else {
+            return Ok(false);
+        };
+        let changed = self.state.borrow_mut().cut_selection(&node)?;
+        if changed {
+            self.flush()?;
+        }
+        Ok(changed)
+    }
+
+    #[cfg(feature = "renderer")]
+    pub fn paste_clipboard(&mut self) -> Result<bool> {
+        let Some(node) = self.focused_text_input() else {
+            return Ok(false);
+        };
+        let changed = self.state.borrow_mut().paste_clipboard(&node)?;
+        if changed {
+            self.flush()?;
+        }
+        Ok(changed)
+    }
+
+    #[cfg(feature = "renderer")]
+    fn focused_text_input(&self) -> Option<QmlObject> {
+        let node_id = self.keyboard_focus?;
+        let node = self.state.borrow().node(node_id)?;
+        matches!(node.type_name().as_str(), "TextInput" | "TextEdit").then_some(node)
     }
 
     #[cfg(feature = "renderer")]
@@ -4796,23 +4973,52 @@ impl QmlEngine {
             .clamp(0, char_count as i64) as usize;
         let selection = text_selection_range(&node);
 
-        if control && (key == "SelectAll" || key.eq_ignore_ascii_case("a")) {
-            self.selection_anchors.insert(node_id, 0);
-            self.set_text_cursor(&node, char_count, true)?;
+        if key == "SelectAll" || (control && key.eq_ignore_ascii_case("a")) {
+            self.state.borrow_mut().select_all_text(&node)?;
             self.flush()?;
             return Ok(true);
         }
 
+        let is_text_input = matches!(node.type_name().as_str(), "TextInput" | "TextEdit");
+        if is_text_input {
+            let copy = key == "Copy" || (control && key.eq_ignore_ascii_case("c"));
+            let cut = key == "Cut" || (control && key.eq_ignore_ascii_case("x"));
+            let paste = key == "Paste" || (control && key.eq_ignore_ascii_case("v"));
+            if copy {
+                let copied = self.state.borrow_mut().copy_selection(&node);
+                return Ok(copied);
+            }
+            if cut {
+                let cut = self.state.borrow_mut().cut_selection(&node)?;
+                if cut {
+                    self.flush()?;
+                }
+                return Ok(cut);
+            }
+            if paste {
+                let pasted = self.state.borrow_mut().paste_clipboard(&node)?;
+                if pasted {
+                    self.flush()?;
+                }
+                return Ok(pasted);
+            }
+        }
+
         if control && matches!(key, "Home" | "End") {
             let target = if key == "Home" { 0 } else { char_count };
-            self.set_text_cursor(&node, target, shift)?;
+            self.state
+                .borrow_mut()
+                .set_text_cursor(&node, target, shift)?;
             self.flush()?;
             return Ok(true);
         }
 
         if matches!(key, "Tab") && node.type_name() == "TextEdit" {
             let (start, end) = selection.unwrap_or((cursor, cursor));
-            self.edit_text(&node, start, end, "    ")?;
+            self.state
+                .borrow_mut()
+                .edit_text(&node, start, end, "    ")?;
+            self.flush()?;
             return Ok(true);
         }
 
@@ -4831,7 +5037,10 @@ impl QmlEngine {
                 } else {
                     ""
                 };
-                self.edit_text(&node, start, end, replacement)?;
+                self.state
+                    .borrow_mut()
+                    .edit_text(&node, start, end, replacement)?;
+                self.flush()?;
                 return Ok(true);
             }
             return Ok(false);
@@ -4865,7 +5074,9 @@ impl QmlEngine {
             }
             _ => return Ok(false),
         };
-        self.set_text_cursor(&node, new_cursor, shift)?;
+        self.state
+            .borrow_mut()
+            .set_text_cursor(&node, new_cursor, shift)?;
         self.flush()?;
         Ok(true)
     }
@@ -5764,7 +5975,6 @@ fn collect_focusable(node: &QmlObject, parent_active: bool, out: &mut Vec<QmlObj
     }
 }
 
-#[cfg(feature = "renderer")]
 fn text_selection_range(node: &QmlObject) -> Option<(usize, usize)> {
     let start = node.property("selectionStart").as_i64().unwrap_or(-1);
     let end = node.property("selectionEnd").as_i64().unwrap_or(-1);
@@ -5772,12 +5982,20 @@ fn text_selection_range(node: &QmlObject) -> Option<(usize, usize)> {
         .then_some((start.min(end) as usize, start.max(end) as usize))
 }
 
-#[cfg(feature = "renderer")]
 fn char_byte_index(text: &str, char_index: usize) -> usize {
     text.char_indices()
         .nth(char_index)
         .map(|(index, _)| index)
         .unwrap_or(text.len())
+}
+
+fn sanitize_pasted_text(node: &QmlObject, text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    if node.type_name() == "TextInput" {
+        text.replace('\n', " ")
+    } else {
+        text
+    }
 }
 
 #[cfg(feature = "renderer")]

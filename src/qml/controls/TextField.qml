@@ -35,6 +35,18 @@ Control {
         root.text = "";
     }
 
+    function copy() {
+        input.copy();
+    }
+
+    function cut() {
+        input.cut();
+    }
+
+    function paste() {
+        input.paste();
+    }
+
     function selectAll() {
         input.selectionStart = 0;
         input.selectionEnd = root.text.length;

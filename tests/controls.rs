@@ -152,6 +152,54 @@ fn controls_render_and_respond_to_input() {
 }
 
 #[test]
+fn text_field_supports_clipboard_shortcuts_and_methods() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            import QtQuick 2.15
+            import QtQuick.Controls 2.15
+            Item {
+                width: 260
+                height: 80
+                TextField {
+                    id: field
+                    x: 10
+                    y: 10
+                    width: 220
+                    text: "hello"
+                }
+            }
+            "##,
+        )
+        .unwrap();
+    let field = find_by_id(&root, "field").unwrap();
+    let input = find_child_of_type(&field, "TextInput").unwrap();
+    engine.focus_node(input.node_id()).unwrap();
+
+    engine.invoke(&field, "selectAll", &[]).unwrap();
+    engine.invoke(&field, "copy", &[]).unwrap();
+    assert_eq!(engine.clipboard_text(), "hello");
+    engine.invoke(&field, "cut", &[]).unwrap();
+    assert_eq!(
+        engine.get_property(&field, "text"),
+        Value::String(String::new())
+    );
+    assert!(engine.handle_key_with_modifiers("v", false, true).unwrap());
+    assert_eq!(
+        engine.get_property(&field, "text"),
+        Value::String("hello".into())
+    );
+    engine.set_clipboard_text("world");
+    engine.invoke(&field, "selectAll", &[]).unwrap();
+    engine.invoke(&field, "paste", &[]).unwrap();
+    assert_eq!(
+        engine.get_property(&field, "text"),
+        Value::String("world".into())
+    );
+}
+
+#[test]
 fn disabled_controls_do_not_receive_pointer_input() {
     let mut engine = QmlEngine::new();
     let root = engine

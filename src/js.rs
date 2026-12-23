@@ -72,6 +72,18 @@ unsafe impl Trace for WebViewMethodCapture {
 }
 
 #[derive(Clone)]
+struct TextInputMethodCapture {
+    state: StateCapture,
+    node: u64,
+    method: String,
+}
+
+impl Finalize for TextInputMethodCapture {}
+unsafe impl Trace for TextInputMethodCapture {
+    empty_trace!();
+}
+
+#[derive(Clone)]
 enum ScopeSource {
     Property {
         node: u64,
@@ -1286,6 +1298,12 @@ fn build_object_bridge(
             names.insert(name.to_string());
         }
     }
+    let is_text_input = matches!(type_name.as_str(), "TextInput" | "TextEdit");
+    if is_text_input {
+        for name in ["copy", "cut", "paste", "selectAll"] {
+            names.insert(name.to_string());
+        }
+    }
 
     for name in names {
         let is_function = functions.iter().any(|n| n == &name);
@@ -1301,6 +1319,8 @@ fn build_object_bridge(
                 name.as_str(),
                 "goBack" | "goForward" | "loadHtml" | "reload" | "runJavaScript" | "stop"
             );
+        let is_text_input_method =
+            is_text_input && matches!(name.as_str(), "copy" | "cut" | "paste" | "selectAll");
         let capture = PropertyCapture {
             state: StateCapture(state.clone()),
             node: node_id,
@@ -1318,6 +1338,7 @@ fn build_object_bridge(
             && !is_model_method
             && !is_timer_method
             && !is_webview_method
+            && !is_text_input_method
             && !matches!(name.as_str(), "parent" | "children" | "id" | "type")
             && node.inner.borrow().properties.contains_key(&name);
         let setter = if writable {
@@ -1395,6 +1416,13 @@ fn object_bridge_get(context: &mut Context, capture: &PropertyCapture) -> JsResu
     {
         drop(data);
         let function = make_webview_method(context, &capture.state.0, &object, name)?;
+        return Ok(function.into());
+    }
+    if matches!(data.type_name.as_str(), "TextInput" | "TextEdit")
+        && matches!(name, "copy" | "cut" | "paste" | "selectAll")
+    {
+        drop(data);
+        let function = make_text_input_method(context, &capture.state.0, &object, name)?;
         return Ok(function.into());
     }
     drop(data);
@@ -1923,6 +1951,43 @@ fn make_webview_method(
         capture,
     )
     .to_js_function(context.realm()))
+}
+
+fn make_text_input_method(
+    context: &mut Context,
+    state: &Rc<RefCell<EngineState>>,
+    node: &QmlObject,
+    method: &str,
+) -> JsResult<JsFunction> {
+    let capture = TextInputMethodCapture {
+        state: StateCapture(state.clone()),
+        node: node.node_id(),
+        method: method.to_string(),
+    };
+    Ok(NativeFunction::from_copy_closure_with_captures(
+        |_this, _args, capture: &TextInputMethodCapture, _context| text_input_method(capture),
+        capture,
+    )
+    .to_js_function(context.realm()))
+}
+
+fn text_input_method(capture: &TextInputMethodCapture) -> JsResult<JsValue> {
+    let Some(node) = capture.state.0.borrow().node(capture.node) else {
+        return Ok(JsValue::undefined());
+    };
+    let mut state = capture.state.0.borrow_mut();
+    let result = match capture.method.as_str() {
+        "copy" => {
+            state.copy_selection(&node);
+            Ok(())
+        }
+        "cut" => state.cut_selection(&node).map(|_| ()),
+        "paste" => state.paste_clipboard(&node).map(|_| ()),
+        "selectAll" => state.select_all_text(&node),
+        _ => Ok(()),
+    };
+    result.map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
+    Ok(JsValue::undefined())
 }
 
 fn webview_method(

@@ -572,3 +572,175 @@ fn page_keys_fall_back_to_document_bounds() {
     assert!(engine.handle_key("PageDown").unwrap());
     assert_eq!(cursor(&engine), short.chars().count() as i64);
 }
+
+#[test]
+fn copy_cut_and_paste_edit_text_input() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            Item {
+                width: 300
+                height: 60
+                TextInput {
+                    id: input
+                    x: 10
+                    y: 10
+                    width: 280
+                    height: 40
+                    text: "hello world"
+                    font.pixelSize: 20
+                }
+            }
+            "##,
+        )
+        .unwrap();
+    let input = child_with_id(&root, "input");
+    engine.focus_node(input.node_id()).unwrap();
+
+    // Ctrl+C copies the selection without modifying the text.
+    assert!(engine.handle_key_with_modifiers("a", false, true).unwrap());
+    assert!(engine.handle_key_with_modifiers("c", false, true).unwrap());
+    assert_eq!(engine.clipboard_text(), "hello world");
+    assert_eq!(
+        engine.get_property(&input, "text"),
+        Value::String("hello world".into())
+    );
+
+    // Ctrl+X copies and removes the selected range.
+    assert!(engine.handle_key_with_modifiers("x", false, true).unwrap());
+    assert_eq!(engine.clipboard_text(), "hello world");
+    assert_eq!(
+        engine.get_property(&input, "text"),
+        Value::String(String::new())
+    );
+    assert_eq!(
+        engine.get_property(&input, "cursorPosition"),
+        Value::Number(0.0)
+    );
+    assert_eq!(
+        engine.get_property(&input, "selectedText"),
+        Value::String(String::new())
+    );
+
+    // Ctrl+V inserts the clipboard at the caret.
+    assert!(engine.handle_key_with_modifiers("v", false, true).unwrap());
+    assert_eq!(
+        engine.get_property(&input, "text"),
+        Value::String("hello world".into())
+    );
+    assert_eq!(
+        engine.get_property(&input, "cursorPosition"),
+        Value::Number(11.0)
+    );
+
+    // Pasting over a selection replaces it.
+    engine
+        .handle_key_with_modifiers("Left", false, true)
+        .unwrap();
+    assert!(engine
+        .handle_key_with_modifiers("End", true, false)
+        .unwrap());
+    assert_eq!(
+        engine.get_property(&input, "selectedText"),
+        Value::String("world".into())
+    );
+    engine.set_clipboard_text("there");
+    assert!(engine.handle_key_with_modifiers("v", false, true).unwrap());
+    assert_eq!(
+        engine.get_property(&input, "text"),
+        Value::String("hello there".into())
+    );
+
+    // Cut with no selection is a no-op.
+    assert!(!engine.handle_key_with_modifiers("x", false, true).unwrap());
+    assert_eq!(engine.clipboard_text(), "there");
+    assert_eq!(
+        engine.get_property(&input, "text"),
+        Value::String("hello there".into())
+    );
+}
+
+#[test]
+fn copy_paste_respects_read_only_and_preserves_newlines_in_text_edit() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            Item {
+                width: 300
+                height: 100
+                TextEdit {
+                    id: input
+                    x: 10
+                    y: 10
+                    width: 280
+                    height: 80
+                    text: "one\ntwo"
+                    font.pixelSize: 16
+                }
+            }
+            "##,
+        )
+        .unwrap();
+    let input = child_with_id(&root, "input");
+    engine.focus_node(input.node_id()).unwrap();
+
+    engine.invoke(&input, "selectAll", &[]).unwrap();
+    engine.invoke(&input, "copy", &[]).unwrap();
+    assert_eq!(engine.clipboard_text(), "one\ntwo");
+    engine.invoke(&input, "cut", &[]).unwrap();
+    assert_eq!(
+        engine.get_property(&input, "text"),
+        Value::String(String::new())
+    );
+    engine.invoke(&input, "paste", &[]).unwrap();
+    assert_eq!(
+        engine.get_property(&input, "text"),
+        Value::String("one\ntwo".into())
+    );
+
+    engine
+        .set_property(&input, "readOnly", Value::Bool(true))
+        .unwrap();
+    engine.invoke(&input, "selectAll", &[]).unwrap();
+    engine.invoke(&input, "copy", &[]).unwrap();
+    assert_eq!(engine.clipboard_text(), "one\ntwo");
+    engine.set_clipboard_text("changed");
+    assert!(!engine.handle_key_with_modifiers("x", false, true).unwrap());
+    assert!(!engine.handle_key_with_modifiers("v", false, true).unwrap());
+    assert_eq!(
+        engine.get_property(&input, "text"),
+        Value::String("one\ntwo".into())
+    );
+}
+
+#[test]
+fn text_input_paste_flattens_line_breaks() {
+    let mut engine = QmlEngine::new();
+    let root = engine
+        .load_str(
+            r##"
+            Item {
+                width: 300
+                height: 60
+                TextInput {
+                    id: input
+                    x: 10
+                    y: 10
+                    width: 280
+                    height: 40
+                }
+            }
+            "##,
+        )
+        .unwrap();
+    let input = child_with_id(&root, "input");
+    engine.focus_node(input.node_id()).unwrap();
+    engine.set_clipboard_text("first\r\nsecond");
+    assert!(engine.handle_key_with_modifiers("v", false, true).unwrap());
+    assert_eq!(
+        engine.get_property(&input, "text"),
+        Value::String("first second".into())
+    );
+}
