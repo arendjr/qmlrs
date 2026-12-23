@@ -360,7 +360,10 @@ engine.load_str(r#"
 "#)?;
 ```
 
-Every field is exposed unless marked `#[qobject(skip)]`. Property types must
+Every field is exposed unless marked `#[qobject(skip)]`. Rust snake_case field
+and method names are camel-cased for QML by default (`item_count` becomes
+`itemCount`, `reset_all` becomes `resetAll`); use the explicit rename forms to
+override this. Property types must
 implement `Clone + Into<Value>` and, when writable, `FromValue`; implementations
 for booleans, numbers, strings, colors, options, lists, QML objects and models
 are provided. A field annotated with `#[qobject(handle = "todos")]` is exposed

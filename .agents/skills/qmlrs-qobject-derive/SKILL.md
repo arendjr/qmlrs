@@ -44,7 +44,9 @@ impl Backend {
 
 - Every field is a writable property by default. Use `#[qobject(readonly)]` or
   `#[qobject(skip)]` to exclude it from writes or from QML entirely.
-- Rename a property with `#[qobject(name = "qmlName")]`.
+- Field and method names are camel-cased for QML by default (`item_count` →
+  `itemCount`, `set_root` → `setRoot`). Rename a property with
+  `#[qobject(name = "qmlName")]` or a method with `rust_name = "qmlName"`.
 - Use `#[qobject(handle = "todos")]` on an `Rc<RefCell<T>>` field
   (`T: ListModel`) to expose it as a `ModelHandle` property named `todos`. The
   macro generates `mark_todos_changed()`, which directly sets the property's

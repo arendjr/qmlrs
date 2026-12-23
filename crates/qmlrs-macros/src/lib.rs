@@ -173,7 +173,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             let qml_name = field_config
                 .handle
                 .or(field_config.name)
-                .unwrap_or_else(|| LitStr::new(&ident.to_string(), ident.span()));
+                .unwrap_or_else(|| LitStr::new(&to_camel_case(&ident.to_string()), ident.span()));
             if !property_names.insert(qml_name.value()) {
                 return Err(Error::new_spanned(
                     &qml_name,
@@ -523,6 +523,23 @@ fn setter_ident(ident: &Ident) -> Ident {
     format_ident!("set_{}", name, span = ident.span())
 }
 
+fn to_camel_case(name: &str) -> String {
+    let name = name.strip_prefix("r#").unwrap_or(name);
+    let mut result = String::with_capacity(name.len());
+    let mut capitalize = false;
+    for ch in name.chars() {
+        if ch == '_' {
+            capitalize = true;
+        } else if capitalize {
+            result.extend(ch.to_uppercase());
+            capitalize = false;
+        } else {
+            result.push(ch);
+        }
+    }
+    result
+}
+
 fn mark_ident(qml_name: &str, span: proc_macro2::Span) -> Ident {
     let mut snake = String::new();
     for (index, ch) in qml_name.chars().enumerate() {
@@ -583,7 +600,7 @@ fn parse_struct_attrs(attrs: &[Attribute]) -> syn::Result<Config> {
                     let qml = if inner.input.peek(Token![=]) {
                         inner.value()?.parse()?
                     } else {
-                        LitStr::new(&rust.to_string(), rust.span())
+                        LitStr::new(&to_camel_case(&rust.to_string()), rust.span())
                     };
                     config.methods.push(Method { rust, qml });
                     Ok(())

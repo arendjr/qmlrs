@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use qmlrs::{Color, FromValue, QObject, QmlEngine, Value};
 
 #[derive(QObject)]
-#[qobject(methods(increment, reset = "resetAll"))]
+#[qobject(methods(increment, reset_all))]
 struct Counter {
     #[qobject(changed_properties)]
     changes: u32,
@@ -14,7 +14,7 @@ struct Counter {
     #[qobject(readonly)]
     label: String,
     items: Vec<String>,
-    optional: Option<String>,
+    optional_note: Option<String>,
     #[qobject(skip)]
     ignored: PathBuf,
 }
@@ -26,7 +26,7 @@ impl Counter {
         Ok(Value::Number(self.count as f64))
     }
 
-    fn reset(&mut self, _args: &[Value]) -> Result<Value, String> {
+    fn reset_all(&mut self, _args: &[Value]) -> Result<Value, String> {
         self.set_count(0);
         Ok(Value::Undefined)
     }
@@ -38,7 +38,7 @@ fn counter() -> Counter {
         count: 10,
         label: "Count".into(),
         items: vec!["a".into()],
-        optional: Some("x".into()),
+        optional_note: Some("x".into()),
         ignored: PathBuf::new(),
     }
 }
@@ -54,7 +54,7 @@ fn derive_qobject_exposes_properties_and_methods() {
     assert_eq!(external.type_name(), "Counter");
     assert_eq!(
         external.property_names(),
-        ["value", "label", "items", "optional"]
+        ["value", "label", "items", "optionalNote"]
     );
     assert_eq!(external.method_names(), ["increment", "resetAll"]);
     assert_eq!(external.get_property("value"), Some(Value::Number(10.0)));
@@ -67,17 +67,17 @@ fn derive_qobject_exposes_properties_and_methods() {
     assert!(!external.set_property("label", Value::String("changed".into())));
     assert!(external.set_property("value", Value::Number(5.0)));
     assert!(external.set_property("items", Value::List(vec![Value::String("b".into())])));
-    assert!(external.set_property("optional", Value::Null));
+    assert!(external.set_property("optionalNote", Value::Null));
     assert_eq!(
         external.take_changed_properties(),
-        ["value", "items", "optional"]
+        ["value", "items", "optionalNote"]
     );
     {
         let borrowed = counter.borrow();
         assert_eq!(borrowed.count, 5);
         assert_eq!(borrowed.label, "Count");
         assert_eq!(borrowed.items, ["b"]);
-        assert_eq!(borrowed.optional, None);
+        assert_eq!(borrowed.optional_note, None);
         assert!(borrowed.ignored.as_os_str().is_empty());
     }
 

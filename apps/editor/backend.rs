@@ -56,58 +56,32 @@ enum HoverSource {
 struct EditorBackend {
     #[qobject(changed_properties)]
     changes: u32,
-    #[qobject(name = "rootPath")]
     root_path: String,
-    #[qobject(name = "currentFile")]
     current_file: String,
     status: String,
-    #[qobject(name = "lastError")]
     last_error: String,
-    #[qobject(name = "previewImage")]
     preview_image: String,
-    #[qobject(name = "previewError")]
     preview_error: String,
-    #[qobject(name = "previewWarning")]
     preview_warning: String,
-    #[qobject(name = "previewAvailable")]
     preview_available: bool,
-    #[qobject(name = "previewPending")]
     preview_pending: bool,
-    #[qobject(name = "previewWidth")]
     preview_width: u32,
-    #[qobject(name = "previewHeight")]
     preview_height: u32,
-    #[qobject(name = "selectionType")]
     selection_type: String,
-    #[qobject(name = "selectionId")]
     selection_id: String,
-    #[qobject(name = "selectionLine")]
     selection_line: usize,
-    #[qobject(name = "selectionFile")]
     selection_file: String,
-    #[qobject(name = "selectionEditable")]
     selection_editable: bool,
-    #[qobject(name = "selectionContainer")]
     selection_container: bool,
-    #[qobject(name = "selectionBounds")]
     selection_bounds: Vec<f64>,
-    #[qobject(name = "selectionRevision")]
     selection_revision: u64,
-    #[qobject(name = "propertyRows")]
     property_rows: Vec<Value>,
-    #[qobject(name = "selectedIndex")]
     selected_index: i64,
-    #[qobject(name = "hierarchyRows")]
     hierarchy_rows: Vec<Value>,
-    #[qobject(name = "hierarchyRevision")]
     hierarchy_revision: u64,
-    #[qobject(name = "hoverBounds")]
     hover_bounds: Vec<f64>,
-    #[qobject(name = "hoverType")]
     hover_type: String,
-    #[qobject(name = "hoverId")]
     hover_id: String,
-    #[qobject(name = "hoverRevision")]
     hover_revision: u64,
     #[qobject(skip)]
     root: PathBuf,

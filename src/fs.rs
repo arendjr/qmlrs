@@ -16,20 +16,20 @@ use crate::QObject;
 #[qobject(
     name = "FileSystem",
     methods(
-        home_directory = "homeDirectory",
-        current_directory = "currentDirectory",
+        home_directory,
+        current_directory,
         list,
         join,
         parent,
-        file_name = "fileName",
-        is_directory = "isDirectory",
+        file_name,
+        is_directory,
         exists,
-        native_open_file = "nativeOpenFile",
-        native_save_file = "nativeSaveFile"
+        native_open_file,
+        native_save_file
     )
 )]
 pub(crate) struct FileSystemApi {
-    #[qobject(name = "nativeDialogs", readonly)]
+    #[qobject(readonly)]
     native_dialogs: bool,
 }
 
