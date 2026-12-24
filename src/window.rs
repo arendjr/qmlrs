@@ -1,5 +1,6 @@
 //! Window hosting for QML applications using winit.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,9 +9,9 @@ use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, Icon, Window, WindowId};
 
-use crate::engine::{ClipboardBackend, QmlEngine};
+use crate::engine::{ClipboardBackend, QmlEngine, WindowProperties};
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone)]
@@ -18,6 +19,14 @@ pub struct RunOptions {
     pub title: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Default window icon (PNG, JPEG or ICO), used when the QML root does not
+    /// set `Window.icon`.  Relative paths are resolved against the engine's
+    /// QML base directory.
+    pub icon: Option<PathBuf>,
+    /// Application ID used for Wayland `app_id` and X11 `WM_CLASS`.  Desktop
+    /// environments match this against `<app_id>.desktop` to find the icon on
+    /// Wayland.
+    pub app_id: Option<String>,
     /// Redraw cadence while timers or animations are active.  Defaults to 120.
     pub target_fps: Option<u32>,
 }
@@ -28,6 +37,8 @@ impl Default for RunOptions {
             title: None,
             width: None,
             height: None,
+            icon: None,
+            app_id: None,
             target_fps: Some(120),
         }
     }
@@ -115,6 +126,7 @@ pub(crate) fn run(engine: QmlEngine, options: RunOptions) -> Result<()> {
         last_frame: Instant::now(),
         frame_interval: Duration::from_secs_f64(1.0 / target_fps as f64),
         window_title: String::new(),
+        window_icon: None,
         error: None,
     };
     event_loop
@@ -147,6 +159,7 @@ struct App {
     last_frame: Instant,
     frame_interval: Duration,
     window_title: String,
+    window_icon: Option<PathBuf>,
     error: Option<Error>,
 }
 
@@ -195,6 +208,151 @@ impl App {
         self.window_title = title.clone();
         window.set_title(&title);
     }
+
+    fn sync_window_icon(&mut self, window: &Window) {
+        let effective = {
+            let Some(engine) = self.engine.as_ref() else {
+                return;
+            };
+            let properties = engine.window_properties();
+            resolve_effective_icon(&properties, &self.options, engine.base_dir())
+        };
+        if effective == self.window_icon {
+            return;
+        }
+        let loaded = effective.as_deref().and_then(load_window_icon);
+        apply_window_icon(window, loaded.as_ref());
+        self.window_icon = effective;
+    }
+}
+
+struct LoadedWindowIcon {
+    icon: Icon,
+    #[cfg(target_os = "macos")]
+    encoded: Vec<u8>,
+}
+
+fn resolve_effective_icon(
+    properties: &WindowProperties,
+    options: &RunOptions,
+    base_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(icon) = &properties.icon {
+        return Some(icon.clone());
+    }
+    options.icon.as_ref().map(|path| {
+        if path.is_absolute() {
+            path.clone()
+        } else {
+            base_dir.join(path)
+        }
+    })
+}
+
+fn load_window_icon(path: &Path) -> Option<LoadedWindowIcon> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!(
+                "qmlrs: failed to read window icon '{}': {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let decoded = match image::load_from_memory(&bytes) {
+        Ok(image) => image.to_rgba8(),
+        Err(error) => {
+            eprintln!(
+                "qmlrs: failed to decode window icon '{}': {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let (width, height) = decoded.dimensions();
+    if width == 0 || height == 0 {
+        eprintln!(
+            "qmlrs: window icon '{}' has zero dimensions",
+            path.display()
+        );
+        return None;
+    }
+    let icon = match Icon::from_rgba(decoded.into_raw(), width, height) {
+        Ok(icon) => icon,
+        Err(error) => {
+            eprintln!(
+                "qmlrs: failed to create window icon from '{}': {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    Some(LoadedWindowIcon {
+        icon,
+        #[cfg(target_os = "macos")]
+        encoded: bytes,
+    })
+}
+
+fn apply_window_icon(window: &Window, loaded: Option<&LoadedWindowIcon>) {
+    window.set_window_icon(loaded.map(|loaded| loaded.icon.clone()));
+    #[cfg(target_os = "macos")]
+    set_macos_application_icon(loaded.map(|loaded| loaded.encoded.as_slice()));
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_application_icon(bytes: Option<&[u8]>) {
+    use objc2::ClassType;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSData};
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let image = bytes.and_then(|bytes| {
+        let data = NSData::with_bytes(bytes);
+        NSImage::initWithData(NSImage::alloc(), &data)
+    });
+    // SAFETY: winit owns the shared NSApplication on the main thread.
+    unsafe { app.setApplicationIconImage(image.as_deref()) };
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "emscripten",
+        target_os = "redox"
+    ))
+))]
+fn apply_app_id(
+    attributes: winit::window::WindowAttributes,
+    app_id: &str,
+) -> winit::window::WindowAttributes {
+    use winit::platform::x11::WindowAttributesExtX11;
+    let instance = app_id.to_ascii_lowercase();
+    WindowAttributesExtX11::with_name(attributes, app_id.to_string(), instance)
+}
+
+#[cfg(not(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "emscripten",
+        target_os = "redox"
+    ))
+)))]
+fn apply_app_id(
+    attributes: winit::window::WindowAttributes,
+    app_id: &str,
+) -> winit::window::WindowAttributes {
+    let _ = app_id;
+    attributes
 }
 
 impl ApplicationHandler for App {
@@ -206,7 +364,9 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         };
-        let properties = engine.window_properties();
+        let (properties, base_dir) = (engine.window_properties(), engine.base_dir().to_path_buf());
+        let icon_path = resolve_effective_icon(&properties, &self.options, &base_dir);
+        let loaded_icon = icon_path.as_deref().and_then(load_window_icon);
         let title = self
             .options
             .title
@@ -231,9 +391,13 @@ impl ApplicationHandler for App {
         } else {
             winit::dpi::Size::Logical(LogicalSize::new(width as f64, height as f64))
         };
-        let attributes = Window::default_attributes()
+        let mut attributes = Window::default_attributes()
             .with_title(title.clone())
-            .with_inner_size(size);
+            .with_inner_size(size)
+            .with_window_icon(loaded_icon.as_ref().map(|icon| icon.icon.clone()));
+        if let Some(app_id) = self.options.app_id.as_deref().filter(|id| !id.is_empty()) {
+            attributes = apply_app_id(attributes, app_id);
+        }
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
@@ -241,6 +405,7 @@ impl ApplicationHandler for App {
                 return;
             }
         };
+        apply_window_icon(&window, loaded_icon.as_ref());
         let gpu = match GpuState::new(window.clone()) {
             Ok(gpu) => gpu,
             Err(error) => {
@@ -259,6 +424,7 @@ impl ApplicationHandler for App {
         }
         self.gpu = Some(gpu);
         self.window_title = title;
+        self.window_icon = icon_path;
         self.sync_root_size();
         window.request_redraw();
     }
@@ -318,6 +484,7 @@ impl ApplicationHandler for App {
                     }
                 }
                 self.sync_window_title(&window);
+                self.sync_window_icon(&window);
                 let result = self.render();
                 if let Err(error) = result {
                     self.fail(event_loop, error);
@@ -809,5 +976,57 @@ fn cursor_icon(shape: u32) -> CursorIcon {
         20 => CursorIcon::Move,
         21 => CursorIcon::Alias,
         _ => CursorIcon::Default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_png_window_icon() {
+        let mut bytes = Vec::new();
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("qmlrs-icon-test-{}.png", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let loaded = load_window_icon(&path).expect("PNG icon decodes");
+        let _ = loaded.icon;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn qml_icon_overrides_manifest_icon() {
+        let properties = WindowProperties {
+            icon: Some(PathBuf::from("/qml/icon.png")),
+            ..WindowProperties::default()
+        };
+        let options = RunOptions {
+            icon: Some(PathBuf::from("manifest.png")),
+            ..RunOptions::default()
+        };
+        assert_eq!(
+            resolve_effective_icon(&properties, &options, Path::new("/project")),
+            Some(PathBuf::from("/qml/icon.png"))
+        );
+
+        let properties = WindowProperties::default();
+        assert_eq!(
+            resolve_effective_icon(&properties, &options, Path::new("/project")),
+            Some(PathBuf::from("/project/manifest.png"))
+        );
+        let absolute = RunOptions {
+            icon: Some(PathBuf::from("/opt/icon.png")),
+            ..RunOptions::default()
+        };
+        assert_eq!(
+            resolve_effective_icon(&properties, &absolute, Path::new("/project")),
+            Some(PathBuf::from("/opt/icon.png"))
+        );
     }
 }

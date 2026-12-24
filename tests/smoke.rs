@@ -72,6 +72,45 @@ fn simple_bindings_and_tree() {
 }
 
 #[test]
+fn window_icon_resolves_relative_to_qml_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let entry = directory.path().join("Main.qml");
+    std::fs::write(
+        &entry,
+        r#"import QtQuick.Window 2.15
+Window {
+    title: "Icon test"
+    icon: "icons/app.png"
+}
+"#,
+    )
+    .unwrap();
+    let mut engine = QmlEngine::new();
+    let root = engine.load_file(&entry).expect("QML loads");
+    assert_eq!(
+        engine.get_property(&root, "icon"),
+        Value::String("icons/app.png".into())
+    );
+    assert_eq!(
+        engine.window_properties().icon,
+        Some(directory.path().join("icons/app.png"))
+    );
+
+    engine
+        .set_property(&root, "icon", "other.png")
+        .expect("icon is writable");
+    assert_eq!(
+        engine.window_properties().icon,
+        Some(directory.path().join("other.png"))
+    );
+
+    engine
+        .set_property(&root, "icon", "")
+        .expect("icon can be cleared");
+    assert_eq!(engine.window_properties().icon, None);
+}
+
+#[test]
 fn signal_handler_updates_property() {
     let mut engine = QmlEngine::new();
     let root = engine

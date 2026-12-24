@@ -15,8 +15,21 @@ default = ["engine", "compiler", "renderer", "window", "images"]
 native-dialogs = ["dep:ashpd", "dep:pollster", "file-dialog"]
 engine = ["dep:boa_engine"]
 compiler = ["engine", "qml-parser", "file-dialog"]
-renderer = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:cosmic-text", "dep:swash"]
-window = ["dep:winit", "dep:arboard"]
+renderer = [
+    "dep:wgpu",
+    "dep:pollster",
+    "dep:bytemuck",
+    "dep:cosmic-text",
+    "dep:swash",
+]
+window = [
+    "dep:winit",
+    "dep:arboard",
+    "dep:image",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-foundation",
+]
 qml-parser = []
 file-dialog = []
 images = ["dep:image"]
@@ -48,6 +61,7 @@ swash = { version = "0.2.10", optional = true, default-features = false, feature
 image = { version = "0.25", default-features = false, features = [
     "png",
     "jpeg",
+    "ico",
 ], optional = true }
 toml = "0.8"
 indexmap = "2.7"
@@ -92,6 +106,15 @@ url = { version = "2.5", optional = true }
 ashpd = { version = "0.11", optional = true, default-features = false, features = [
     "async-std",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.5.2", optional = true }
+objc2-app-kit = { version = "0.2.2", optional = true, features = [
+    "NSApplication",
+    "NSImage",
+    "NSResponder",
+] }
+objc2-foundation = { version = "0.2.2", optional = true, features = ["NSData"] }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = [

@@ -176,6 +176,7 @@ pub(crate) fn default_properties(type_name: &str) -> PropertyMap {
         }
         "Window" | "ApplicationWindow" => {
             props.insert("title".into(), string("qmlrs"));
+            props.insert("icon".into(), string(""));
             props.insert("width".into(), number(640.0));
             props.insert("height".into(), number(480.0));
             props.insert("color".into(), color(Color::WHITE));

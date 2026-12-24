@@ -134,9 +134,25 @@ class Element {
 
 const documentRoot = new Element("div");
 documentRoot.id = "qmlrs-root";
+const documentHead = new Element("head");
 const documentListeners = new Map();
 const documentStub = {
   title: "",
+  head: documentHead,
+  querySelector(selector) {
+    if (selector === 'link[rel~="icon"]') {
+      return (
+        documentHead.children.find(
+          (child) =>
+            child.tagName === "LINK" &&
+            String(child.getAttribute("rel") || "")
+              .split(/\s+/)
+              .includes("icon"),
+        ) || null
+      );
+    }
+    return null;
+  },
   getElementById(id) {
     return id === "qmlrs-root" ? documentRoot : null;
   },
@@ -261,6 +277,16 @@ if (mode === "smoke") {
     throw new Error(`runtime errors:\n${runtimeErrors.join("\n")}`);
   }
   console.log("ok");
+  process.exit(0);
+}
+
+if (mode === "favicon") {
+  Qml.flush();
+  if (runtimeErrors.length) {
+    throw new Error(`runtime errors:\n${runtimeErrors.join("\n")}`);
+  }
+  const link = documentStub.querySelector('link[rel~="icon"]');
+  console.log(JSON.stringify({ href: link ? link.getAttribute("href") : null }));
   process.exit(0);
 }
 

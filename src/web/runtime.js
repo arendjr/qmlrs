@@ -278,6 +278,8 @@ const QmlRs = (() => {
   let wasmModels = null;
   let rootNode = null;
   let documentRoot = null;
+  let lastFavicon = "";
+  let defaultFavicon = "";
   let nextUid = 1;
 
   let tracking = null;
@@ -2021,6 +2023,23 @@ const QmlRs = (() => {
     documentRoot.style.overflow = "hidden";
     documentRoot.style.background = colorToCss(node.props.color || "#ffffff");
     if (node.cssClass) documentRoot.classList.add(node.cssClass);
+    syncFavicon(node);
+  }
+
+  function syncFavicon(node) {
+    const icon = text(node.props.icon) || defaultFavicon;
+    if (!icon || icon === lastFavicon) return;
+    const doc = globalThis.document;
+    if (!doc) return;
+    let link = doc.querySelector ? doc.querySelector('link[rel~="icon"]') : null;
+    if (!link) {
+      if (!doc.head || typeof doc.createElement !== "function") return;
+      link = doc.createElement("link");
+      link.setAttribute("rel", "icon");
+      doc.head.appendChild(link);
+    }
+    if (link.getAttribute("href") !== icon) link.setAttribute("href", icon);
+    lastFavicon = icon;
   }
 
   function renderRectangle(node, style) {
@@ -3545,6 +3564,10 @@ const QmlRs = (() => {
     wasmExports = options.wasm || null;
     wasmContext = wasmExports ? installWasmBackend(wasmExports) : null;
     documentRoot = globalThis.document ? globalThis.document.getElementById("qmlrs-root") : null;
+    if (globalThis.document && globalThis.document.querySelector) {
+      const link = globalThis.document.querySelector('link[rel~="icon"]');
+      if (link) defaultFavicon = link.getAttribute("href") || "";
+    }
     if (options.title && globalThis.document) globalThis.document.title = options.title;
     if (!keyListenerAttached && globalThis.document && globalThis.document.addEventListener) {
       globalThis.document.addEventListener("keydown", handleGlobalKeydown, true);

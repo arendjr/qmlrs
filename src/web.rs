@@ -49,6 +49,8 @@ pub struct WebBuildOptions {
     pub import_mode: WebImportMode,
     /// Optional document title for `index.html`.
     pub title: Option<String>,
+    /// Optional window icon (favicon) path, relative to the project directory.
+    pub icon: Option<PathBuf>,
     /// Optional Rust crate compiled to a WebAssembly bundle.
     pub wasm_crate: Option<PathBuf>,
     /// Whether unknown QML types may be application-defined Rust components.
@@ -69,6 +71,7 @@ impl WebBuildOptions {
             minify: false,
             import_mode: WebImportMode::Esm,
             title: None,
+            icon: None,
             wasm_crate: None,
             custom_components: false,
             import_paths: Vec::new(),
@@ -118,6 +121,7 @@ pub fn build_web_project(options: &WebBuildOptions) -> Result<WebBuildReport> {
         css_rules: Vec::new(),
         node_counter: 0,
         title: options.title.clone(),
+        icon: None,
         wasm: options.wasm_crate.clone(),
         custom_components: options.custom_components,
         global_import_paths: options
@@ -132,7 +136,30 @@ pub fn build_web_project(options: &WebBuildOptions) -> Result<WebBuildReport> {
             })
             .collect(),
     };
+    let manifest_icon = match &options.icon {
+        Some(icon) => {
+            let resolved = if icon.is_absolute() {
+                icon.clone()
+            } else {
+                project_dir.join(icon)
+            };
+            if !resolved.exists() {
+                return Err(Error::io(&resolved, "window icon does not exist"));
+            }
+            let relative = resolved.strip_prefix(&project_dir).map_err(|_| {
+                Error::runtime(format!(
+                    "window icon '{}' is outside the project directory '{}'",
+                    resolved.display(),
+                    project_dir.display()
+                ))
+            })?;
+            compiler.assets.insert(relative.to_path_buf());
+            Some(path_to_url(relative))
+        }
+        None => None,
+    };
     let root_id = compiler.compile_component_file(&entry)?;
+    let favicon = compiler.icon.clone().or(manifest_icon);
     let title = options
         .title
         .clone()
@@ -170,7 +197,7 @@ pub fn build_web_project(options: &WebBuildOptions) -> Result<WebBuildReport> {
     write_output(&output_dir, "styles.css", &css, &mut files)?;
 
     let title = options.title.clone().unwrap_or_else(|| "qmlrs".to_string());
-    let html = index_html(&title);
+    let html = index_html(&title, favicon.as_deref());
     write_output(&output_dir, "index.html", &html, &mut files)?;
 
     fs::write(
@@ -213,8 +240,16 @@ fn write_output(
     Ok(())
 }
 
-fn index_html(title: &str) -> String {
+fn index_html(title: &str, icon: Option<&str>) -> String {
     let title = html_escape(title);
+    let icon_link = icon
+        .map(|icon| {
+            format!(
+                "         <link rel=\"icon\" href=\"{}\">\n",
+                html_escape(icon)
+            )
+        })
+        .unwrap_or_default();
     format!(
         "<!doctype html>\n\
          <html lang=\"en\">\n\
@@ -222,6 +257,7 @@ fn index_html(title: &str) -> String {
          <meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <title>{title}</title>\n\
+         {icon_link}\
          <link rel=\"stylesheet\" href=\"./styles.css\">\n\
          </head>\n\
          <body>\n\
@@ -255,6 +291,7 @@ struct Compiler {
     css_rules: Vec<String>,
     node_counter: usize,
     title: Option<String>,
+    icon: Option<String>,
     wasm: Option<PathBuf>,
     custom_components: bool,
     global_import_paths: Vec<PathBuf>,
@@ -355,6 +392,23 @@ impl Compiler {
             base_dir,
             search_paths,
         };
+        if id == 0
+            && matches!(
+                document.root.type_name.as_str(),
+                "Window" | "ApplicationWindow"
+            )
+        {
+            if let Some(assignment) = document.root.assignment("icon") {
+                if let ValueExpr::Binding(source) = &assignment.value {
+                    if let Some(Literal::Str(path)) = parse_literal(source) {
+                        let resolved = self.local_asset_url(&path, &context)?;
+                        if resolved.is_some() || !path.is_empty() {
+                            self.icon = Some(resolved.unwrap_or(path));
+                        }
+                    }
+                }
+            }
+        }
         let root_js = self.compile_node(&document.root, &context)?;
         if let Some(assignment) = document.root.assignment("title") {
             if let ValueExpr::Binding(source) = &assignment.value {
@@ -573,33 +627,43 @@ impl Compiler {
         source: &str,
         context: &NodeContext,
     ) -> Result<String> {
-        if decl.type_name != "Image" || name != "source" {
+        let is_icon =
+            matches!(decl.type_name.as_str(), "Window" | "ApplicationWindow") && name == "icon";
+        if !(decl.type_name == "Image" && name == "source") && !is_icon {
             return Ok(source.to_string());
         }
         let Some(Literal::Str(path)) = parse_literal(source) else {
             return Ok(source.to_string());
         };
+        let Some(url) = self.local_asset_url(&path, context)? else {
+            return Ok(source.to_string());
+        };
+        Ok(js_string(&url))
+    }
+
+    fn local_asset_url(&mut self, path: &str, context: &NodeContext) -> Result<Option<String>> {
         if path.starts_with("http:")
             || path.starts_with("https:")
             || path.starts_with("data:")
             || path.starts_with("qrc:")
+            || path.starts_with("file:")
             || path.starts_with('/')
         {
-            return Ok(source.to_string());
+            return Ok(None);
         }
-        let resolved = context.base_dir.join(&path);
+        let resolved = context.base_dir.join(path);
         if !resolved.exists() {
-            return Ok(source.to_string());
+            return Ok(None);
         }
         let relative = resolved.strip_prefix(&self.project_dir).map_err(|_| {
             Error::runtime(format!(
-                "image '{}' is outside the project directory '{}'",
+                "asset '{}' is outside the project directory '{}'",
                 resolved.display(),
                 self.project_dir.display()
             ))
         })?;
         self.assets.insert(relative.to_path_buf());
-        Ok(js_string(&path_to_url(relative)))
+        Ok(Some(path_to_url(relative)))
     }
 
     fn resolve_component(&self, type_name: &str, context: &NodeContext) -> Result<PathBuf> {

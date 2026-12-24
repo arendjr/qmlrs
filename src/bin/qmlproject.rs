@@ -111,6 +111,7 @@ fn print_help() {
            name = \"todo\"\n\
            entry = \"Main.qml\"\n\
            title = \"qmlrs — Todo\"\n\
+           icon = \"assets/icon.png\"        # optional window icon\n\
            backend = \"backend.rs\"            # optional models/IO\n\
            components = \"components.rs\"      # optional QML types in Rust\n\
          \n\

@@ -5640,6 +5640,10 @@ impl QmlEngine {
                 .as_str()
                 .map(str::to_string)
                 .unwrap_or_else(|| "qmlrs".to_string());
+            properties.icon = root
+                .property("icon")
+                .as_str()
+                .and_then(|source| resolve_window_icon(source, &self.base_dir));
             properties.width = root.property("width").as_f64().unwrap_or(640.0).max(1.0) as u32;
             properties.height = root.property("height").as_f64().unwrap_or(480.0).max(1.0) as u32;
             properties.color = match root.property("color") {
@@ -5680,6 +5684,21 @@ pub struct WindowProperties {
     pub width: u32,
     pub height: u32,
     pub color: Color,
+    /// Resolved `Window.icon` path, if the root sets one.
+    pub icon: Option<PathBuf>,
+}
+
+fn resolve_window_icon(source: &str, base_dir: &Path) -> Option<PathBuf> {
+    let source = source.trim();
+    let source = source.strip_prefix("file://").unwrap_or(source);
+    let path = Path::new(source);
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    if source.is_empty() || source.contains(":/") {
+        return None;
+    }
+    Some(base_dir.join(path))
 }
 
 enum RowSource {

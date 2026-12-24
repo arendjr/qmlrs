@@ -19,6 +19,7 @@ pub struct QmlProject {
     pub name: String,
     pub entry: PathBuf,
     pub title: Option<String>,
+    pub icon: Option<PathBuf>,
     pub output: PathBuf,
     pub minify: bool,
     pub import_mode: WebImportMode,
@@ -66,6 +67,10 @@ pub fn load_project(project_dir: &Path) -> Result<QmlProject> {
         .get("title")
         .and_then(toml::Value::as_str)
         .map(str::to_string);
+    let icon = project
+        .get("icon")
+        .and_then(toml::Value::as_str)
+        .map(PathBuf::from);
     let web = table.get("web").and_then(toml::Value::as_table);
     let output = web
         .and_then(|web| web.get("output"))
@@ -113,6 +118,7 @@ pub fn load_project(project_dir: &Path) -> Result<QmlProject> {
         name,
         entry: PathBuf::from(entry),
         title,
+        icon,
         output,
         minify,
         import_mode,
@@ -122,6 +128,9 @@ pub fn load_project(project_dir: &Path) -> Result<QmlProject> {
     };
     if project.entry.is_absolute() {
         return Err(Error::runtime("project.entry must be relative"));
+    }
+    if project.icon.as_ref().is_some_and(|icon| icon.is_absolute()) {
+        return Err(Error::runtime("project.icon must be relative"));
     }
     Ok(project)
 }
@@ -140,6 +149,7 @@ pub fn build_web(
     options.minify = minify_override.unwrap_or(manifest.minify);
     options.import_mode = manifest.import_mode;
     options.title = manifest.title.clone();
+    options.icon = manifest.icon.clone();
     options.import_paths = manifest.import_paths.clone();
     options.custom_components = manifest.components.is_some();
     if manifest.backend.is_some() || manifest.components.is_some() {
@@ -229,8 +239,9 @@ pub fn generate_native_host(project_dir: &Path) -> Result<PathBuf> {
         source.push_str("    components::install(&mut engine);\n");
     }
     source.push_str(&format!(
-        "    engine.load_file(\"{}\")?;\n    engine.run()\n}}\n",
-        rust_path(&entry)
+        "    engine.load_file(\"{}\")?;\n    {}\n}}\n",
+        rust_path(&entry),
+        native_run_call(&project_dir, &manifest)
     ));
     let main = src.join("main.rs");
     write_generated(&main, source.as_bytes())?;
@@ -358,7 +369,10 @@ fn generate_native_precompiled_host_with_report(
     if manifest.components.is_some() {
         source.push_str("    components::install(&mut engine);\n");
     }
-    source.push_str("    engine.load_precompiled(PRECOMPILED)?;\n    engine.run()\n}\n");
+    source.push_str(&format!(
+        "    engine.load_precompiled(PRECOMPILED)?;\n    {}\n}}\n",
+        native_run_call(&project_dir, &manifest)
+    ));
     let main = src.join("main.rs");
     write_generated(&main, source.as_bytes())?;
     let report = NativePrecompiledReport {
@@ -529,7 +543,31 @@ fn toml_path(path: &Path) -> String {
 }
 
 fn rust_path(path: &Path) -> String {
-    path.to_string_lossy()
+    rust_string(&path.to_string_lossy())
+}
+
+fn rust_string(value: &str) -> String {
+    value
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn native_run_call(project_dir: &Path, manifest: &QmlProject) -> String {
+    let mut fields = vec![format!(
+        "app_id: Some(\"{}\".to_string())",
+        rust_string(&manifest.name)
+    )];
+    if let Some(icon) = &manifest.icon {
+        let icon = project_dir.join(icon);
+        fields.push(format!(
+            "icon: Some(std::path::PathBuf::from(\"{}\"))",
+            rust_path(&icon)
+        ));
+    }
+    format!(
+        "engine.run_with_options(qmlrs::RunOptions {{\n        {},\n        ..qmlrs::RunOptions::default()\n    }})",
+        fields.join(",\n        ")
+    )
 }

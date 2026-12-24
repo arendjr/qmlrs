@@ -73,7 +73,7 @@ fn main() -> Result<()> {
 | `WebView`                                                                                                                                                                                                                        | Servo-backed native web view (optional `webview` feature) and `<iframe>` on web; navigation, `loadHtml`, `runJavaScript`, zoom and signals; see [`docs/WEBVIEW.md`](docs/WEBVIEW.md)                                                                                                                                                                        |
 | `Timer`                                                                                                                                                                                                                          | interval, repeat, running, `triggeredOnStart`, `start()` / `stop()` / `restart()`                                                                                                                                                                                                                                                                           |
 | `Shortcut`                                                                                                                                                                                                                       | `sequence`/`sequences` (Ctrl/Alt/Shift/F-keys), `enabled`, `autoRepeat`, `activated`/`activatedAmbiguously`                                                                                                                                                                                                                                                 |
-| `Window` / `ApplicationWindow`                                                                                                                                                                                                   | native window, title, size, background color                                                                                                                                                                                                                                                                                                                |
+| `Window` / `ApplicationWindow`                                                                                                                                                                                                   | native window, title, icon, size, background color                                                                                                                                                                                                                                                                                                          |
 | `Control`, `Label`, `Button`, `ToolButton`, `RoundButton`, `CheckBox`, `RadioButton`, `Switch`, `Slider`, `ProgressBar`, `ScrollBar`, `TabBar`/`TabButton`, `Menu`/`MenuItem`/`MenuSeparator`, `Dialog`, `TextField`, `TextArea` | embedded Basic-style `QtQuick.Controls` subset: `palette` (including palette maps), `font`, padding, hover/press/checked state, auto-exclusive radio groups, slider drag/step snapping, progress values, scrollbars, tabs, menus and modal dialogs, multiline text area, `clicked`/`toggled`/`moved`/`triggered`/`accepted`/`rejected`, Tab focus traversal |
 | `SystemPalette`                                                                                                                                                                                                                  | system colours from KDE `kdeglobals` on native Linux, neutral light fallback elsewhere and `prefers-color-scheme` on web                                                                                                                                                                                                                                    |
 | `Component`                                                                                                                                                                                                                      | inline delegate and reusable object templates                                                                                                                                                                                                                                                                                                               |
@@ -440,6 +440,7 @@ declares the entry point, import paths and an optional Rust backend:
 name = "todo"
 entry = "Main.qml"
 title = "qmlrs — Todo"
+icon = "assets/icon.png"     # optional window icon (PNG/JPEG/ICO)
 backend = "backend.rs"       # optional shared Rust source
 components = "components.rs" # optional application QML types in Rust
 
@@ -458,10 +459,17 @@ QML automatically enable the `native-dialogs` feature, which links the XDG
 Desktop Portal client on Linux; projects without `FileDialog` do not pay for
 that dependency.
 
-Generated native hosts use an optimized development profile (`opt-level = 2`)
-so `qmlproject run` is interactive without paying the release LTO build cost.
-The first build after changing the profile is slower; subsequent runs are
-cached. Pass `--release` when the smallest possible binary is preferred.
+### Window icons
+
+Window icons can be configured in two places:
+
+- `Window.icon` on the root QML item (for example `Window { icon: "assets/icon.png" }`).
+  Relative paths resolve against the QML file's directory and the binding may
+  change at runtime.
+- `[project] icon` in `qml-project.toml` as the default icon when the QML root does
+  not set `Window.icon`. Relative paths resolve against the project directory.
+
+PNG, JPEG and ICO formats are supported.
 
 ### Hot reload
 

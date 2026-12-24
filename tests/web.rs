@@ -212,6 +212,7 @@ fn project_manifest_parses_all_fields() {
 name = "Demo Project"
 entry = "Main.qml"
 title = "Demo"
+icon = "assets/icon.png"
 backend = "backend.rs"
 components = "components.rs"
 
@@ -229,6 +230,7 @@ js-imports = "qt"
     assert_eq!(manifest.name, "Demo Project");
     assert_eq!(manifest.entry, PathBuf::from("Main.qml"));
     assert_eq!(manifest.title.as_deref(), Some("Demo"));
+    assert_eq!(manifest.icon, Some(PathBuf::from("assets/icon.png")));
     assert_eq!(manifest.output, PathBuf::from("build/web"));
     assert!(manifest.minify);
     assert_eq!(manifest.import_mode, WebImportMode::QtStyle);
@@ -1583,6 +1585,82 @@ fn generated_native_host_wires_backend_import_paths_and_entry() {
         "import paths are not forwarded to the native engine"
     );
     assert!(main.contains("common"), "common import path missing");
+}
+
+#[test]
+fn window_icons_flow_through_manifest_qml_and_native_hosts() {
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("qml-project.toml"),
+        "[project]\nname = \"icon-fixture\"\nentry = \"Main.qml\"\nicon = \"assets/manifest.png\"\n",
+    );
+    write(
+        &project.path().join("Main.qml"),
+        "import QtQuick 2.15\nimport QtQuick.Window 2.15\nWindow { icon: \"assets/window.png\" }\n",
+    );
+    write(&project.path().join("assets/manifest.png"), "manifest-icon");
+    write(&project.path().join("assets/window.png"), "window-icon");
+
+    let manifest = load_project(project.path()).expect("manifest parses");
+    assert_eq!(manifest.icon, Some(PathBuf::from("assets/manifest.png")));
+
+    let output = tempfile::tempdir().unwrap();
+    let report = build_web(
+        project.path(),
+        Some(output.path().join("dist")),
+        Some(false),
+    )
+    .expect("web bundle builds");
+    assert!(report.output_dir.join("assets/manifest.png").exists());
+    assert!(report.output_dir.join("assets/window.png").exists());
+    let html = fs::read_to_string(report.output_dir.join("index.html")).unwrap();
+    assert!(
+        html.contains("<link rel=\"icon\" href=\"assets/window.png\">"),
+        "QML Window.icon should override the manifest favicon: {html}"
+    );
+    let project_js = fs::read_to_string(report.output_dir.join("project.js")).unwrap();
+    assert!(
+        project_js.contains(r#""icon", {e: "\"assets/window.png\""}"#),
+        "compiled Window.icon should point at the copied asset: {project_js}"
+    );
+    if let Some(output) = run_harness(&report.output_dir, "favicon") {
+        assert!(
+            output.contains("\"href\":\"assets/window.png\""),
+            "web runtime should apply Window.icon as the favicon: {output}"
+        );
+    }
+
+    let generated = generate_native_host(project.path()).expect("native host generates");
+    let main = fs::read_to_string(generated.join("src/main.rs")).unwrap();
+    assert!(
+        main.contains("app_id: Some(\"icon-fixture\".to_string())"),
+        "native host should set the application ID: {main}"
+    );
+    assert!(
+        main.contains("icon: Some(std::path::PathBuf::from(")
+            && main.contains("assets/manifest.png"),
+        "native host should pass the manifest icon: {main}"
+    );
+
+    let generated = generate_native_precompiled_host(project.path())
+        .expect("precompiled native host generates");
+    let main = fs::read_to_string(generated.join("src/main.rs")).unwrap();
+    assert!(
+        main.contains("icon: Some(std::path::PathBuf::from(")
+            && main.contains("assets/manifest.png"),
+        "precompiled native host should pass the manifest icon: {main}"
+    );
+}
+
+#[test]
+fn manifest_icon_must_be_relative() {
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("qml-project.toml"),
+        "[project]\nname = \"icon-fixture\"\nentry = \"Main.qml\"\nicon = \"/tmp/icon.png\"\n",
+    );
+    let error = load_project(project.path()).expect_err("absolute icon is rejected");
+    assert!(error.to_string().contains("must be relative"));
 }
 
 #[test]

@@ -8,6 +8,7 @@ Window {
     height: 1120
     visible: true
     title: "qmlrs — Controls gallery"
+    icon: "assets/qmlrs-logo.png"
     color: system.window
 
     property int clicks: 0
