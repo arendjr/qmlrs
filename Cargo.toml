@@ -29,6 +29,10 @@ window = [
     "dep:objc2",
     "dep:objc2-app-kit",
     "dep:objc2-foundation",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:raw-window-handle",
+    "dep:libc",
 ]
 qml-parser = []
 file-dialog = []
@@ -106,6 +110,16 @@ url = { version = "2.5", optional = true }
 ashpd = { version = "0.11", optional = true, default-features = false, features = [
     "async-std",
 ] }
+wayland-client = { version = "0.31.10", optional = true, features = [
+    "dlopen",
+    "system",
+] }
+wayland-protocols = { version = "0.32.8", optional = true, features = [
+    "client",
+    "staging",
+] }
+raw-window-handle = { version = "0.6", optional = true }
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.5.2", optional = true }

@@ -64,6 +64,19 @@ mod renderer;
 #[cfg(feature = "window")]
 mod window;
 
+#[cfg(all(
+    feature = "window",
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "emscripten",
+        target_os = "redox"
+    ))
+))]
+mod wayland_icon;
+
 #[cfg(all(feature = "webview", not(target_arch = "wasm32")))]
 mod webview;
 

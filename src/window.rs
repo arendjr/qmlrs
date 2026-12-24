@@ -127,6 +127,17 @@ pub(crate) fn run(engine: QmlEngine, options: RunOptions) -> Result<()> {
         frame_interval: Duration::from_secs_f64(1.0 / target_fps as f64),
         window_title: String::new(),
         window_icon: None,
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "emscripten",
+                target_os = "redox"
+            ))
+        ))]
+        wayland_icon: None,
         error: None,
     };
     event_loop
@@ -160,6 +171,17 @@ struct App {
     frame_interval: Duration,
     window_title: String,
     window_icon: Option<PathBuf>,
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "emscripten",
+            target_os = "redox"
+        ))
+    ))]
+    wayland_icon: Option<crate::wayland_icon::WaylandIcon>,
     error: Option<Error>,
 }
 
@@ -221,6 +243,29 @@ impl App {
             return;
         }
         let loaded = effective.as_deref().and_then(load_window_icon);
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "emscripten",
+                target_os = "redox"
+            ))
+        ))]
+        {
+            self.wayland_icon = apply_window_icon(window, loaded.as_ref());
+        }
+        #[cfg(not(all(
+            unix,
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "emscripten",
+                target_os = "redox"
+            ))
+        )))]
         apply_window_icon(window, loaded.as_ref());
         self.window_icon = effective;
     }
@@ -230,6 +275,39 @@ struct LoadedWindowIcon {
     icon: Icon,
     #[cfg(target_os = "macos")]
     encoded: Vec<u8>,
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "emscripten",
+            target_os = "redox"
+        ))
+    ))]
+    rgba: Vec<u8>,
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "emscripten",
+            target_os = "redox"
+        ))
+    ))]
+    width: u32,
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "emscripten",
+            target_os = "redox"
+        ))
+    ))]
+    height: u32,
 }
 
 fn resolve_effective_icon(
@@ -278,7 +356,19 @@ fn load_window_icon(path: &Path) -> Option<LoadedWindowIcon> {
         );
         return None;
     }
-    let icon = match Icon::from_rgba(decoded.into_raw(), width, height) {
+    let rgba = decoded.into_raw();
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "emscripten",
+            target_os = "redox"
+        ))
+    ))]
+    let wayland_rgba = rgba.clone();
+    let icon = match Icon::from_rgba(rgba, width, height) {
         Ok(icon) => icon,
         Err(error) => {
             eprintln!(
@@ -292,9 +382,72 @@ fn load_window_icon(path: &Path) -> Option<LoadedWindowIcon> {
         icon,
         #[cfg(target_os = "macos")]
         encoded: bytes,
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "emscripten",
+                target_os = "redox"
+            ))
+        ))]
+        rgba: wayland_rgba,
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "emscripten",
+                target_os = "redox"
+            ))
+        ))]
+        width,
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "emscripten",
+                target_os = "redox"
+            ))
+        ))]
+        height,
     })
 }
 
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "emscripten",
+        target_os = "redox"
+    ))
+))]
+fn apply_window_icon(
+    window: &Window,
+    loaded: Option<&LoadedWindowIcon>,
+) -> Option<crate::wayland_icon::WaylandIcon> {
+    window.set_window_icon(loaded.map(|loaded| loaded.icon.clone()));
+    loaded.and_then(|loaded| {
+        crate::wayland_icon::set_wayland_icon(window, &loaded.rgba, loaded.width, loaded.height)
+    })
+}
+
+#[cfg(not(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "emscripten",
+        target_os = "redox"
+    ))
+)))]
 fn apply_window_icon(window: &Window, loaded: Option<&LoadedWindowIcon>) {
     window.set_window_icon(loaded.map(|loaded| loaded.icon.clone()));
     #[cfg(target_os = "macos")]
@@ -405,6 +558,29 @@ impl ApplicationHandler for App {
                 return;
             }
         };
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "emscripten",
+                target_os = "redox"
+            ))
+        ))]
+        {
+            self.wayland_icon = apply_window_icon(&window, loaded_icon.as_ref());
+        }
+        #[cfg(not(all(
+            unix,
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "emscripten",
+                target_os = "redox"
+            ))
+        )))]
         apply_window_icon(&window, loaded_icon.as_ref());
         let gpu = match GpuState::new(window.clone()) {
             Ok(gpu) => gpu,
