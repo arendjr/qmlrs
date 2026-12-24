@@ -100,7 +100,7 @@ fn xft_scale_factor() -> Option<f64> {
 pub(crate) fn run(engine: QmlEngine, options: RunOptions) -> Result<()> {
     #[cfg(feature = "webview")]
     let mut engine = engine;
-    let event_loop = EventLoop::with_user_event()
+    let mut event_loop = EventLoop::with_user_event()
         .build()
         .map_err(|error| Error::Window(error.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -140,9 +140,19 @@ pub(crate) fn run(engine: QmlEngine, options: RunOptions) -> Result<()> {
         wayland_icon: None,
         error: None,
     };
-    event_loop
-        .run_app(&mut app)
-        .map_err(|error| Error::Window(error.to_string()))?;
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    {
+        use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
+        event_loop
+            .run_app_on_demand(&mut app)
+            .map_err(|error| Error::Window(error.to_string()))?;
+    }
+    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+    {
+        event_loop
+            .run_app(&mut app)
+            .map_err(|error| Error::Window(error.to_string()))?;
+    }
     if let Some(error) = app.error {
         return Err(error);
     }
