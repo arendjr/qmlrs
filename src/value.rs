@@ -4,7 +4,7 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 
 use crate::model::ModelHandle;
-use crate::object::{ExternalObject, QmlObject};
+use crate::object::{ExternalObject, QObjectRef, QmlObject};
 
 /// A color in premultiplied-independent sRGB space.
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -216,6 +216,7 @@ pub enum Value {
     Map(IndexMap<String, Value>),
     Object(QmlObject),
     Model(ModelHandle),
+    ObjectRef(QObjectRef),
     External(ExternalObject),
     Component(crate::component::Component),
 }
@@ -240,6 +241,7 @@ impl PartialEq for Value {
                 }
                 _ => false,
             },
+            (Self::ObjectRef(a), Self::ObjectRef(b)) => a == b,
             (Self::External(a), Self::External(b)) => a.id == b.id,
             (Self::Component(a), Self::Component(b)) => Rc::ptr_eq(&a.decl, &b.decl),
             _ => false,
@@ -260,6 +262,7 @@ impl fmt::Debug for Value {
             Self::Map(v) => f.debug_map().entries(v).finish(),
             Self::Object(v) => write!(f, "QmlObject({})", v.type_name()),
             Self::Model(v) => write!(f, "Model({} rows)", v.row_count()),
+            Self::ObjectRef(v) => write!(f, "QObjectRef({})", v.type_name()),
             Self::External(v) => write!(f, "RustObject({})", v.type_name()),
             Self::Component(v) => write!(f, "Component({})", v.type_name()),
         }
@@ -343,6 +346,7 @@ impl Value {
             }
             Self::Object(v) => format!("QmlObject({})", v.type_name()),
             Self::Model(v) => format!("Model({} rows)", v.row_count()),
+            Self::ObjectRef(v) => format!("QObjectRef({})", v.type_name()),
             Self::External(v) => format!("RustObject({})", v.type_name()),
             Self::Component(v) => format!("Component({})", v.type_name()),
         }
@@ -446,6 +450,11 @@ impl From<QmlObject> for Value {
 impl From<ModelHandle> for Value {
     fn from(value: ModelHandle) -> Self {
         Self::Model(value)
+    }
+}
+impl From<QObjectRef> for Value {
+    fn from(value: QObjectRef) -> Self {
+        Self::ObjectRef(value)
     }
 }
 impl<T: Into<Value>> From<Option<T>> for Value {

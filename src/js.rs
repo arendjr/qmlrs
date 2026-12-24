@@ -1062,7 +1062,7 @@ fn scope_get(context: &mut Context, capture: &ScopeCapture) -> JsResult<JsValue>
             }
         }
         ScopeSource::External(id) => {
-            let external = capture.state.0.borrow().externals.get(id).cloned();
+            let external = capture.state.0.borrow().external(*id);
             match external {
                 Some(external) => {
                     Ok(cached_external_bridge(context, &capture.state.0, &external)?.into())
@@ -1724,20 +1724,10 @@ fn build_external_bridge(
                     let external = capture.external.upgrade().ok_or_else(|| {
                         JsNativeError::typ().with_message("host object is no longer available")
                     })?;
-                    let external_id = external.id;
                     let result = external
                         .invoke(&capture.method, &values)
                         .map_err(|message| JsNativeError::typ().with_message(message))?;
-                    let changed = external.take_changed_properties();
-                    {
-                        let mut state = capture.state.0.borrow_mut();
-                        for name in changed {
-                            state.mark_dependents_dirty(external_id, name);
-                            if let Some(Value::Model(model)) = external.get_property(name) {
-                                state.mark_model_views_dirty(&model);
-                            }
-                        }
-                    }
+                    capture.state.0.borrow_mut().apply_external_changes();
                     value_to_js(context, &capture.state.0, &result)
                 },
                 capture,
@@ -1796,7 +1786,7 @@ fn build_external_bridge(
                         .state
                         .0
                         .borrow_mut()
-                        .mark_dependents_dirty(external.id, &capture.property);
+                        .apply_external_object_changes(&external, Some(&capture.property));
                     Ok(JsValue::undefined())
                 },
                 capture,
@@ -2252,6 +2242,10 @@ pub(crate) fn value_to_js(
             object.into()
         }
         Value::Object(object) => cached_object_bridge(context, state, object)?.into(),
+        Value::ObjectRef(object) => {
+            let external = state.borrow_mut().register_nested_external(object.rc());
+            cached_external_bridge(context, state, &external)?.into()
+        }
         Value::External(external) => cached_external_bridge(context, state, external)?.into(),
         Value::Model(model) => build_model_bridge(context, state, model)?.into(),
         Value::Component(component) => {
@@ -2313,7 +2307,7 @@ pub(crate) fn js_to_value(
         }
     }
     if let Some(id) = numeric_hidden_property(&object, "__qmlrs_external_id", context)? {
-        if let Some(external) = state.borrow().externals.get(&(id as u64)).cloned() {
+        if let Some(external) = state.borrow().external(id as u64) {
             return Ok(Value::External(external));
         }
     }

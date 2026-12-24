@@ -28,10 +28,13 @@ use syn::{
 /// - `#[qobject(handle = "propertyName")]` exposes a field such as
 ///   `Rc<RefCell<T>>` (where `T: ListModel`) as a `ModelHandle` property under
 ///   the given name and generates a `mark_<property>_changed` method that sets
-///   its change bit.
+///   its bit.
+/// - `#[qobject(object = "propertyName")]` exposes a nested `QObject` field
+///   (`Rc<RefCell<T>>`, `T: QObject`) as a read-only QML object and generates a
+///   `set_<field>` setter for replacing the nested object from Rust.
 /// - `#[qobject(changed_properties)]` marks the private unsigned integer field
 ///   used as a change bitmask. Exactly one such field is required whenever the
-///   struct has a writable or handle property; by convention it is `changes: u32`
+///   struct has a writable, object, or handle property; by convention it is `changes: u32`
 ///   (`u64` is available if more than 32 writable properties are needed).
 /// - `#[qobject(property(...))]` is accepted as an explicit form of the above.
 ///
@@ -66,16 +69,21 @@ struct Property {
     ty: Type,
     readonly: bool,
     handle: bool,
+    object: bool,
     bit: usize,
 }
 
 impl Property {
     fn writable(&self) -> bool {
-        !self.handle && !self.readonly
+        !self.handle && !self.object && !self.readonly
+    }
+
+    fn settable(&self) -> bool {
+        self.writable() || self.object
     }
 
     fn tracked(&self) -> bool {
-        self.handle || !self.readonly
+        self.handle || self.object || !self.readonly
     }
 }
 
@@ -91,6 +99,8 @@ struct FieldConfig {
     skip: bool,
     changed_properties: bool,
     handle: Option<LitStr>,
+    object: bool,
+    object_name: Option<LitStr>,
 }
 
 fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
@@ -133,10 +143,11 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     || field_config.readonly
                     || field_config.name.is_some()
                     || field_config.handle.is_some()
+                    || field_config.object
                 {
                     return Err(Error::new_spanned(
                         &ident,
-                        "a changed_properties field cannot be renamed, skipped, readonly, or a handle",
+                        "a changed_properties field cannot be renamed, skipped, readonly, a handle, or an object",
                     ));
                 }
                 if !matches!(field.vis, Visibility::Inherited) {
@@ -164,14 +175,26 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 continue;
             }
             let handle = field_config.handle.is_some();
-            if handle && (field_config.readonly || field_config.name.is_some()) {
+            if handle
+                && (field_config.readonly || field_config.name.is_some() || field_config.object)
+            {
                 return Err(Error::new_spanned(
                     &ident,
-                    "a handle field cannot be renamed or readonly; use handle = \"propertyName\"",
+                    "a handle field cannot be renamed, readonly, or also an object; use handle = \"propertyName\"",
                 ));
             }
+            if field_config.object
+                && (field_config.readonly || field_config.name.is_some() || field_config.skip)
+            {
+                return Err(Error::new_spanned(
+                    &ident,
+                    "an object field cannot be renamed, readonly, or skipped; use object = \"propertyName\"",
+                ));
+            }
+            let object = field_config.object;
             let qml_name = field_config
                 .handle
+                .or(field_config.object_name)
                 .or(field_config.name)
                 .unwrap_or_else(|| LitStr::new(&to_camel_case(&ident.to_string()), ident.span()));
             if !property_names.insert(qml_name.value()) {
@@ -186,6 +209,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 ty: field.ty,
                 readonly: field_config.readonly,
                 handle,
+                object,
                 bit: 0,
             });
         }
@@ -225,7 +249,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             if tracked_count > 0 {
                 return Err(Error::new_spanned(
                     &input.ident,
-                    "QObject structs with writable or handle properties must declare exactly one private field annotated with #[qobject(changed_properties)] (for example `changes: u32`)",
+                    "QObject structs with writable, object, or handle properties must declare exactly one private field annotated with #[qobject(changed_properties)] (for example `changes: u32`)",
                 ));
             }
         }
@@ -248,7 +272,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
         for property in &properties {
             let ty = &property.ty;
-            if property.handle {
+            if property.handle || property.object {
                 where_clause
                     .predicates
                     .push(parse_quote!(#ty: ::core::clone::Clone));
@@ -286,6 +310,12 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 quote! {
                     #qml_name => ::core::option::Option::Some(::qmlrs::Value::Model(
                         ::qmlrs::ModelHandle::from_model(::core::clone::Clone::clone(&self.#ident)),
+                    )),
+                }
+            } else if property.object {
+                quote! {
+                    #qml_name => ::core::option::Option::Some(::qmlrs::Value::ObjectRef(
+                        ::qmlrs::QObjectRef::new(::core::clone::Clone::clone(&self.#ident)),
                     )),
                 }
             } else {
@@ -435,11 +465,14 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
     let mut inherent_methods = Vec::new();
-    if !writable_properties.is_empty() || properties.iter().any(|property| property.handle) {
+    if properties
+        .iter()
+        .any(|property| property.settable() || property.handle)
+    {
         let changes_ident = changes_ident
             .as_ref()
-            .expect("validated: writable and handle properties require a changes field");
-        for property in &writable_properties {
+            .expect("validated: writable, object, and handle properties require a changes field");
+        for property in properties.iter().filter(|property| property.settable()) {
             let field_ident = &property.ident;
             let setter = setter_ident(field_ident);
             let ty = &property.ty;
@@ -631,6 +664,12 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldConfig> {
                 Ok(())
             } else if meta.path.is_ident("handle") {
                 config.handle = Some(meta.value()?.parse()?);
+                Ok(())
+            } else if meta.path.is_ident("object") {
+                config.object = true;
+                if meta.input.peek(Token![=]) {
+                    config.object_name = Some(meta.value()?.parse()?);
+                }
                 Ok(())
             } else if meta.path.is_ident("name") {
                 config.name = Some(meta.value()?.parse()?);

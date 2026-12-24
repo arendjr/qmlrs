@@ -1,0 +1,5 @@
+[project]
+name = "nested-objects-fixture"
+entry = "Main.qml"
+title = "qmlrs nested objects"
+backend = "backend.rs"

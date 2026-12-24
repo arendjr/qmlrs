@@ -804,6 +804,113 @@ if (mode === "todo") {
   process.exit(0);
 }
 
+if (mode === "nested") {
+  const root = Qml.findById("root");
+  assert(root, "root id was not registered");
+  const expect = (actual, expected, label) => {
+    assert(actual === expected, `${label}: expected ${expected}, got ${actual}`);
+  };
+
+  expect(root.bar, 10, "initial bar");
+  expect(root.qux, 20, "initial qux");
+  expect(root.barEvals, 1, "initial barEvals");
+  expect(root.quxEvals, 1, "initial quxEvals");
+  expect(root.heldBar, -1, "initial heldBar");
+  expect(root.heldBarEvals, 1, "initial heldBarEvals");
+
+  let barEvals = root.barEvals;
+  let quxEvals = root.quxEvals;
+  root.bumpParentChildQux(5);
+  Qml.flush();
+  expect(root.qux, 25, "parent mutating child qux");
+  expect(root.quxEvals, quxEvals + 1, "qux binding re-evaluated once");
+  expect(root.bar, 10, "bar unchanged after qux change");
+  expect(root.barEvals, barEvals, "bar binding not re-evaluated for qux change");
+
+  barEvals = root.barEvals;
+  quxEvals = root.quxEvals;
+  root.bumpChildBar(3);
+  Qml.flush();
+  expect(root.bar, 13, "child method bumpBar");
+  expect(root.barEvals, barEvals + 1, "bar binding re-evaluated once");
+  expect(root.qux, 25, "qux unchanged after bar change");
+  expect(root.quxEvals, quxEvals, "qux binding not re-evaluated for bar change");
+
+  barEvals = root.barEvals;
+  quxEvals = root.quxEvals;
+  root.setChildBar(15);
+  Qml.flush();
+  expect(root.bar, 15, "assignment to nested child property");
+  expect(root.barEvals, barEvals + 1, "assignment invalidated once without stale bits");
+  expect(root.quxEvals, quxEvals, "assignment did not invalidate qux");
+
+  barEvals = root.barEvals;
+  quxEvals = root.quxEvals;
+  root.replaceBackendChild(100, 200);
+  Qml.flush();
+  expect(root.bar, 100, "replacement bar");
+  expect(root.qux, 200, "replacement qux");
+  expect(root.barEvals, barEvals + 1, "traversing bar binding re-evaluated once");
+  expect(root.quxEvals, quxEvals + 1, "traversing qux binding re-evaluated once");
+
+  barEvals = root.barEvals;
+  quxEvals = root.quxEvals;
+  let heldBarEvals = root.heldBarEvals;
+  root.captureChild();
+  Qml.flush();
+  expect(root.heldBar, 100, "captured child bar");
+  expect(root.heldBarEvals, heldBarEvals + 1, "held binding re-evaluated once");
+  expect(root.barEvals, barEvals, "capturing did not invalidate parent bindings");
+
+  root.replaceBackendChild(7, 8);
+  Qml.flush();
+  expect(root.bar, 7, "new child bar");
+  expect(root.qux, 8, "new child qux");
+  expect(root.barEvals, barEvals + 1, "bar binding re-evaluated for replacement");
+  expect(root.quxEvals, quxEvals + 1, "qux binding re-evaluated for replacement");
+  expect(root.heldBar, 100, "held child survived replacement");
+  expect(root.heldBarEvals, heldBarEvals + 1, "held binding unaffected by replacement");
+
+  barEvals = root.barEvals;
+  quxEvals = root.quxEvals;
+  heldBarEvals = root.heldBarEvals;
+  root.bumpHeldChildBar(5);
+  Qml.flush();
+  expect(root.heldBar, 105, "released child still reports its own changes");
+  expect(root.heldBarEvals, heldBarEvals + 1, "held binding updated for held child");
+  expect(root.bar, 7, "parent child bar unchanged by held child");
+  expect(root.barEvals, barEvals, "parent binding unaffected by held child");
+  expect(root.quxEvals, quxEvals, "parent qux binding unaffected by held child");
+
+  heldBarEvals = root.heldBarEvals;
+  root.releaseChild();
+  Qml.flush();
+  expect(root.heldBar, -1, "released held child");
+  expect(root.heldBarEvals, heldBarEvals + 1, "release re-evaluated held binding once");
+
+  barEvals = root.barEvals;
+  quxEvals = root.quxEvals;
+  root.bumpParentChildQux(5);
+  Qml.flush();
+  expect(root.qux, 13, "new child qux after held release");
+  expect(root.quxEvals, quxEvals + 1, "new child qux binding re-evaluated once");
+  expect(root.barEvals, barEvals, "new child bar binding unaffected");
+
+  if (runtimeErrors.length) {
+    throw new Error(`runtime errors:\n${runtimeErrors.join("\n")}`);
+  }
+  console.log(
+    JSON.stringify({
+      bar: root.bar,
+      qux: root.qux,
+      barEvals: root.barEvals,
+      quxEvals: root.quxEvals,
+      heldBarEvals: root.heldBarEvals,
+    }),
+  );
+  process.exit(0);
+}
+
 if (mode === "esm" || mode === "qt") {
   const root = Qml.findById("root");
   assert(root, "root id was not registered");

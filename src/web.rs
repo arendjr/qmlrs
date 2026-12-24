@@ -998,9 +998,11 @@ fn value_to_js(value: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Value::Object(_) | Value::Model(_) | Value::External(_) | Value::Component(_) => {
-            "null".into()
-        }
+        Value::Object(_)
+        | Value::Model(_)
+        | Value::ObjectRef(_)
+        | Value::External(_)
+        | Value::Component(_) => "null".into(),
     }
 }
 

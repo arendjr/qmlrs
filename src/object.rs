@@ -529,6 +529,55 @@ impl fmt::Debug for WeakExternalObject {
     }
 }
 
+/// An unregistered handle to a nested Rust [`QObject`].
+///
+/// Unlike [`ExternalObject`], this handle has no engine-assigned id yet. The
+/// engine interns it on first exposure to QML and gives it a stable external
+/// id for dependency tracking.
+#[derive(Clone)]
+pub struct QObjectRef {
+    pub(crate) inner: Rc<RefCell<dyn QObject>>,
+}
+
+impl fmt::Debug for QObjectRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "QObjectRef({})", self.inner.borrow().type_name())
+    }
+}
+
+impl PartialEq for QObjectRef {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for QObjectRef {}
+
+impl QObjectRef {
+    pub fn new<T: QObject>(object: Rc<RefCell<T>>) -> Self {
+        let inner: Rc<RefCell<dyn QObject>> = object;
+        Self { inner }
+    }
+
+    /// Low-level access to the underlying reference-counted `QObject`.
+    ///
+    /// Hosts such as the wasm bridge use this to register nested objects.
+    pub fn rc(&self) -> Rc<RefCell<dyn QObject>> {
+        self.inner.clone()
+    }
+
+    pub fn type_name(&self) -> &'static str {
+        let name = self.inner.borrow().type_name();
+        name
+    }
+}
+
+impl<T: QObject> From<Rc<RefCell<T>>> for QObjectRef {
+    fn from(object: Rc<RefCell<T>>) -> Self {
+        Self::new(object)
+    }
+}
+
 /// A Rust object exposed through an engine context property.
 #[derive(Clone)]
 pub struct ExternalObject {

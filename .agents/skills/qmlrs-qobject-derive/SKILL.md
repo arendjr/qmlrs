@@ -51,6 +51,14 @@ impl Backend {
   (`T: ListModel`) to expose it as a `ModelHandle` property named `todos`. The
   macro generates `mark_todos_changed()`, which directly sets the property's
   change bit. Do not also store a separate `ModelHandle` field.
+- Use `#[qobject(object = "child")]` (or bare `#[qobject(object)]`) on an
+  `Rc<RefCell<T>>` field (`T: QObject`) to expose it as a read-only nested QML
+  object. Bindings through the child depend on the child's own properties, so
+  changing `backend.child.qux` does not re-evaluate `backend.child.bar`. The
+  generated `set_<field>` replaces the nested object and invalidates bindings
+  traversing it; both the native engine and the wasm bridge track nested objects
+  weakly so replacing or releasing them drops old children, while QML-held
+  references keep the old object alive until released.
 - Set the struct-level `name = "..."` only when the QML type name differs from
   the Rust struct name. Never repeat an identical name.
 - Expose inherent methods through `methods(rust_name, other = "qmlName")`. Each
@@ -59,12 +67,13 @@ impl Backend {
 
 ## `changed_properties` and generated setters
 
-- A struct with at least one writable or handle property must have exactly one
-  private unsigned-integer field annotated with `#[qobject(changed_properties)]`.
-  By convention this is `changes: u32`; use `u64` when more than 32 tracked
-  fields are needed. The field must never be public.
-- A struct with no writable or handle properties may omit the field, but then
-  every field must be `readonly` or `skip`.
+- A struct with at least one writable, object, or handle property must have
+  exactly one private unsigned-integer field annotated with
+  `#[qobject(changed_properties)]`. By convention this is `changes: u32`; use
+  `u64` when more than 32 tracked fields are needed. The field must never be
+  public.
+- A struct with no writable, object, or handle properties may omit the field,
+  but then every field must be `readonly` or `skip`.
 - The macro treats the field as a bitmask with one bit per tracked property and
   generates `take_changed_properties()` to return and clear the changed names.
 - For every writable field `foo`, the macro generates an `#[inline]` setter
@@ -91,6 +100,8 @@ Run at least:
 ```sh
 cargo test --test derive
 cargo test --test bindings
+cargo test --test nested_objects
+cargo test --test web nested_object_web_bundle_invalidates_leaf_properties
 cargo test --test editor
 cargo clippy --all-targets --all-features -- -D warnings
 ```

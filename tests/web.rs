@@ -606,6 +606,26 @@ fn todo_web_bundle_runs_the_shared_rust_backend() {
 }
 
 #[test]
+fn nested_object_web_bundle_invalidates_leaf_properties() {
+    if !wasm_target_installed() {
+        eprintln!("skipping WASM nested test: wasm32-unknown-unknown target is unavailable");
+        return;
+    }
+    let project = manifest_dir().join("tests/fixtures/nested-objects");
+    let output = tempfile::tempdir().expect("tempdir");
+    let report = build_web(&project, Some(output.path().join("dist")), Some(false))
+        .expect("nested objects fixture builds for web");
+    assert!(report.wasm.is_some(), "wasm artifact was not reported");
+    let Some(output) = run_harness(&report.output_dir, "nested") else {
+        return;
+    };
+    assert!(
+        output.contains("\"barEvals\":5") && output.contains("\"quxEvals\":5"),
+        "nested object backend result was {output}"
+    );
+}
+
+#[test]
 fn editor_application_builds_for_web_and_boots() {
     if !wasm_target_installed() {
         eprintln!("skipping WASM editor test: wasm32-unknown-unknown target is unavailable");

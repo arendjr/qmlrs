@@ -325,10 +325,22 @@ const QmlRs = (() => {
     if (!set.size) dependencyMap.delete(key);
   }
 
-  function notify(node, name) {
-    const set = dependencyMap.get(keyFor(node, name));
+  function notifyKey(key) {
+    const set = dependencyMap.get(key);
     if (set) for (const binding of set) dirtyBindings.add(binding);
     requestFlush();
+  }
+
+  function wasmKeyFor(object, property) {
+    return "wasm\u0000" + object + "\u0000" + property;
+  }
+
+  function trackWasm(object, property) {
+    if (tracking) tracking.add(wasmKeyFor(object, property));
+  }
+
+  function notify(node, name) {
+    notifyKey(keyFor(node, name));
   }
 
   function requestFlush() {
@@ -882,16 +894,9 @@ const QmlRs = (() => {
       for (let index = 0; index < fn.params.length; index += 1) {
         defineValue(scope, fn.params[index], args[index]);
       }
-      const previous = tracking;
-      tracking = null;
-      try {
-        return fn.compiled.call(this.proxy, scope);
-      } catch (error) {
-        reportError(error, `in ${this.type}.${name}`);
-        return undefined;
-      } finally {
-        tracking = previous;
-      }
+      // Keep the active dependency tracker: QML helpers called from bindings
+      // must record the properties they read just like native bindings do.
+      return fn.compiled.call(this.proxy, scope);
     }
 
     scope(extra, instanceOverride) {
@@ -1268,6 +1273,11 @@ const QmlRs = (() => {
   // -------------------------------------------------------------------------
 
   function evaluateBinding(binding) {
+    // Drop old dependencies before running the binding so side effects during
+    // evaluation (for example an evaluation counter incremented by a helper
+    // function) cannot re-dirty this binding while it is running.
+    for (const dep of binding.deps) removeDependency(dep, binding);
+    binding.deps = new Set();
     const previous = tracking;
     tracking = new Set();
     let value;
@@ -1287,7 +1297,6 @@ const QmlRs = (() => {
     const deps = tracking;
     tracking = previous;
     if (!failed) binding.evaluationError = null;
-    for (const dep of binding.deps) removeDependency(dep, binding);
     binding.deps = deps;
     for (const dep of deps) addDependency(dep, binding);
     if (!Object.is(binding.value, value)) {
@@ -3255,6 +3264,7 @@ const QmlRs = (() => {
     }
 
     get rows() {
+      trackWasm(this.__qmlrsModel, "\u0000model");
       if (!this._rows) {
         this._rows = this._callBackend({ op: "model_rows", model: this.__qmlrsModel });
       }
@@ -3274,13 +3284,27 @@ const QmlRs = (() => {
     }
   }
 
-  function invalidateWasm() {
-    if (wasmModels) {
-      for (const model of wasmModels.values()) model.invalidate();
+  function notifyWasmChanges(changes, fallback) {
+    let sawFallback = false;
+    let modelsChanged = false;
+    for (const change of changes || []) {
+      if (fallback && fallback.object === change.object && fallback.property === change.property) {
+        sawFallback = true;
+      }
+      if (change.model) modelsChanged = true;
+      notifyKey(wasmKeyFor(change.object, change.property));
     }
-    for (const binding of allBindings) dirtyBindings.add(binding);
+    if (fallback && !sawFallback) {
+      notifyKey(wasmKeyFor(fallback.object, fallback.property));
+    }
+    if (modelsChanged && wasmModels) {
+      for (const model of wasmModels.values()) {
+        model.invalidate();
+        notifyKey(wasmKeyFor(model.__qmlrsModel, "\u0000model"));
+      }
+    }
     flushBindings();
-    refreshModels();
+    if (modelsChanged) refreshModels();
     requestRender();
   }
 
@@ -3314,6 +3338,40 @@ const QmlRs = (() => {
     for (const name of descriptor.models || []) {
       models.set(name, new WasmModel(name, call));
     }
+
+    const hasWeakRefs = typeof WeakRef === "function" && typeof FinalizationRegistry === "function";
+    const objectCache = new Map();
+    let nextObjectToken = 1;
+    const finalizer = hasWeakRefs
+      ? new FinalizationRegistry(({ name, token }) => {
+          const entry = objectCache.get(name);
+          if (entry && entry.token === token) objectCache.delete(name);
+          try {
+            call({ op: "release", object: name });
+          } catch (_) {
+            // The host may already be disposed.
+          }
+        })
+      : null;
+    const cacheObject = (name, proxy, retained) => {
+      const token = nextObjectToken;
+      nextObjectToken += 1;
+      if (!retained) {
+        objectCache.set(name, { token, proxy });
+      } else if (hasWeakRefs) {
+        objectCache.set(name, { token, ref: new WeakRef(proxy) });
+        finalizer.register(proxy, { name, token });
+      } else {
+        objectCache.set(name, { token, proxy });
+      }
+    };
+    const cachedObject = (name) => {
+      const entry = objectCache.get(name);
+      if (!entry) return null;
+      if (entry.ref) return entry.ref.deref() || null;
+      return entry.proxy;
+    };
+
     const fromWasm = (value) => {
       if (value && typeof value === "object" && value.__model) {
         let model = models.get(value.__model);
@@ -3323,31 +3381,51 @@ const QmlRs = (() => {
         }
         return model;
       }
+      if (value && typeof value === "object" && typeof value.__qmlrsObject === "string") {
+        return getWasmObject(value.__qmlrsObject);
+      }
       return value;
     };
 
-    const context = Object.create(null);
-    for (const object of descriptor.objects || []) {
+    const buildWasmObject = (objectDescriptor, retained) => {
+      const name = objectDescriptor.name;
       const proxy = Object.create(null);
-      for (const property of object.properties || []) {
+      for (const property of objectDescriptor.properties || []) {
         Object.defineProperty(proxy, property, {
-          get: () => fromWasm(call({ op: "get", object: object.name, property })),
+          get: () => {
+            trackWasm(name, property);
+            return fromWasm(call({ op: "get", object: name, property }));
+          },
           set: (value) => {
-            call({ op: "set", object: object.name, property, value });
-            invalidateWasm();
+            const response = call({ op: "set", object: name, property, value });
+            notifyWasmChanges(response.__qmlrsChanged, { object: name, property });
           },
           configurable: true,
           enumerable: true,
         });
       }
-      for (const method of object.methods || []) {
+      for (const method of objectDescriptor.methods || []) {
         proxy[method] = (...args) => {
-          const result = fromWasm(call({ op: "call", object: object.name, method, args }));
-          invalidateWasm();
-          return result;
+          const response = call({ op: "call", object: name, method, args });
+          notifyWasmChanges(response.__qmlrsChanged);
+          return fromWasm(response.__qmlrsResult);
         };
       }
-      context[object.name] = proxy;
+      if (retained) call({ op: "retain", object: name });
+      cacheObject(name, proxy, retained);
+      return proxy;
+    };
+
+    const getWasmObject = (name) => {
+      const cached = cachedObject(name);
+      if (cached) return cached;
+      const objectDescriptor = call({ op: "object", object: name });
+      return buildWasmObject(objectDescriptor, true);
+    };
+
+    const context = Object.create(null);
+    for (const object of descriptor.objects || []) {
+      context[object.name] = buildWasmObject(object, false);
     }
     return context;
   }

@@ -7,7 +7,8 @@
 //! runtime.
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
 use qmlrs::Value as QmlValue;
 use qmlrs::{
@@ -20,16 +21,131 @@ type DynamicObject = Rc<RefCell<dyn QObject>>;
 #[derive(Default)]
 pub struct Host {
     objects: Vec<(String, DynamicObject)>,
+    nested_objects: Vec<(String, Weak<RefCell<dyn QObject>>)>,
+    nested_retains: HashMap<String, (DynamicObject, usize)>,
+    pending_objects: HashMap<String, DynamicObject>,
+    next_nested_id: u64,
     models: Vec<(String, ModelHandle)>,
     components: Vec<CustomComponent>,
 }
 
 impl Host {
-    fn object(&self, name: &str) -> Option<DynamicObject> {
+    fn prune_nested_objects(&mut self) {
+        self.nested_objects
+            .retain(|(_, weak)| weak.upgrade().is_some());
+    }
+
+    fn root_name(&self, object: &DynamicObject) -> Option<String> {
         self.objects
             .iter()
+            .find(|(_, candidate)| Rc::ptr_eq(candidate, object))
+            .map(|(name, _)| name.clone())
+    }
+
+    fn nested_name(&self, object: &DynamicObject) -> Option<String> {
+        self.nested_objects.iter().find_map(|(name, weak)| {
+            weak.upgrade()
+                .filter(|candidate| Rc::ptr_eq(candidate, object))
+                .map(|_| name.clone())
+        })
+    }
+
+    fn object(&self, name: &str) -> Option<DynamicObject> {
+        if let Some((_, object)) = self.objects.iter().find(|(candidate, _)| candidate == name) {
+            return Some(object.clone());
+        }
+        self.nested_objects
+            .iter()
             .find(|(candidate, _)| candidate == name)
-            .map(|(_, object)| object.clone())
+            .and_then(|(_, weak)| weak.upgrade())
+    }
+
+    fn register_nested_object(&mut self, requested: &str, object: DynamicObject) -> String {
+        self.prune_nested_objects();
+        if let Some(name) = self.root_name(&object) {
+            return name;
+        }
+        if let Some(name) = self.nested_name(&object) {
+            if !self.nested_retains.contains_key(&name) && !self.pending_objects.contains_key(&name)
+            {
+                self.pending_objects.insert(name.clone(), object);
+            }
+            return name;
+        }
+        let base = if requested.is_empty() {
+            "object"
+        } else {
+            requested
+        };
+        loop {
+            self.next_nested_id = self.next_nested_id.wrapping_add(1);
+            let name = format!("{base}#{}", self.next_nested_id);
+            if self.object(&name).is_some()
+                || self.pending_objects.contains_key(&name)
+                || self.nested_retains.contains_key(&name)
+            {
+                continue;
+            }
+            self.nested_objects
+                .push((name.clone(), Rc::downgrade(&object)));
+            self.pending_objects.insert(name.clone(), object);
+            return name;
+        }
+    }
+
+    fn retain_object(&mut self, name: &str) -> bool {
+        if let Some((_, count)) = self.nested_retains.get_mut(name) {
+            *count += 1;
+            return true;
+        }
+        let object = self.pending_objects.remove(name).or_else(|| {
+            self.nested_objects
+                .iter()
+                .find(|(candidate, _)| candidate == name)
+                .and_then(|(_, weak)| weak.upgrade())
+        });
+        if let Some(object) = object {
+            self.nested_retains.insert(name.to_string(), (object, 1));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_object(&mut self, name: &str) -> bool {
+        let Some((_, count)) = self.nested_retains.get_mut(name) else {
+            return false;
+        };
+        if *count > 1 {
+            *count -= 1;
+        } else {
+            self.nested_retains.remove(name);
+        }
+        true
+    }
+
+    fn take_changes(&mut self) -> Json {
+        self.prune_nested_objects();
+        let mut objects: Vec<(String, DynamicObject)> = self.objects.clone();
+        for (name, weak) in &self.nested_objects {
+            if let Some(object) = weak.upgrade() {
+                objects.push((name.clone(), object));
+            }
+        }
+        let mut changed = Vec::new();
+        for (name, object) in objects {
+            let mut object = object.borrow_mut();
+            let properties = object.take_changed_properties();
+            for property in properties {
+                let is_model = matches!(object.get_property(property), Some(QmlValue::Model(_)));
+                changed.push(json!({
+                    "object": name,
+                    "property": property,
+                    "model": is_model,
+                }));
+            }
+        }
+        Json::Array(changed)
     }
 
     fn model(&self, name: &str) -> Option<ModelHandle> {
@@ -62,7 +178,7 @@ impl Host {
         for (name, object) in &self.objects {
             let properties = object.borrow().property_names();
             for property in properties {
-                let value = object.borrow().get_property(&property);
+                let value = object.borrow().get_property(property);
                 if let Some(QmlValue::Model(handle)) = value {
                     discovered.push((format!("{name}.{property}"), handle));
                 }
@@ -108,6 +224,16 @@ fn error(message: impl Into<String>) -> Json {
     json!({ "error": message.into() })
 }
 
+fn object_descriptor(name: &str, object: &DynamicObject) -> Json {
+    let object = object.borrow();
+    json!({
+        "name": name,
+        "type": object.type_name(),
+        "properties": object.property_names(),
+        "methods": object.method_names(),
+    })
+}
+
 fn value_to_json(host: &mut Host, value: &QmlValue) -> Json {
     match value {
         QmlValue::Undefined | QmlValue::Null => Json::Null,
@@ -131,6 +257,10 @@ fn value_to_json(host: &mut Host, value: &QmlValue) -> Json {
         QmlValue::Model(model) => {
             let name = host.register_model("model", model);
             json!({ "__model": name })
+        }
+        QmlValue::ObjectRef(object) => {
+            let name = host.register_nested_object(object.type_name(), object.rc());
+            json!({ "__qmlrsObject": name })
         }
         _ => Json::Null,
     }
@@ -202,15 +332,7 @@ fn handle(host: &mut Host, request: &Json) -> Json {
             let objects = host
                 .objects
                 .iter()
-                .map(|(name, object)| {
-                    let object = object.borrow();
-                    json!({
-                        "name": name,
-                        "type": object.type_name(),
-                        "properties": object.property_names(),
-                        "methods": object.method_names(),
-                    })
-                })
+                .map(|(name, object)| object_descriptor(name, object))
                 .collect::<Vec<_>>();
             let models = host
                 .models
@@ -223,6 +345,30 @@ fn handle(host: &mut Host, request: &Json) -> Json {
                 .map(|component| component.name().to_string())
                 .collect::<Vec<_>>();
             json!({ "objects": objects, "models": models, "components": components })
+        }
+        "object" => {
+            let object_name = request
+                .get("object")
+                .and_then(Json::as_str)
+                .unwrap_or_default();
+            let Some(object) = host.object(object_name) else {
+                return error(format!("unknown object '{object_name}'"));
+            };
+            object_descriptor(object_name, &object)
+        }
+        "retain" => {
+            let object_name = request
+                .get("object")
+                .and_then(Json::as_str)
+                .unwrap_or_default();
+            json!(host.retain_object(object_name))
+        }
+        "release" => {
+            let object_name = request
+                .get("object")
+                .and_then(Json::as_str)
+                .unwrap_or_default();
+            json!(host.release_object(object_name))
         }
         "get" => {
             let object_name = request
@@ -256,7 +402,8 @@ fn handle(host: &mut Host, request: &Json) -> Json {
             };
             let value = json_to_value(request.get("value").unwrap_or(&Json::Null));
             let changed = object.borrow_mut().set_property(property, value);
-            json!(changed)
+            let changes = host.take_changes();
+            json!({ "__qmlrsSet": changed, "__qmlrsChanged": changes })
         }
         "call" => {
             let object_name = request
@@ -277,7 +424,11 @@ fn handle(host: &mut Host, request: &Json) -> Json {
                 .unwrap_or_default();
             let result = object.borrow_mut().invoke(method, &args);
             match result {
-                Ok(value) => value_to_json(host, &value),
+                Ok(value) => {
+                    let value = value_to_json(host, &value);
+                    let changes = host.take_changes();
+                    json!({ "__qmlrsResult": value, "__qmlrsChanged": changes })
+                }
                 Err(message) => error(message),
             }
         }

@@ -369,10 +369,16 @@ for booleans, numbers, strings, colors, options, lists, QML objects and models
 are provided. A field annotated with `#[qobject(handle = "todos")]` is exposed
 under that property name as a `ModelHandle` built from its `Rc<RefCell<T>>`
 value, and gets a generated `mark_todos_changed()` method that sets its change
-bit.
+bit. Similarly, `#[qobject(object = "child")]` exposes an `Rc<RefCell<T>>`
+nested `QObject` as a read-only QML object while preserving per-property
+binding invalidation through the child; its generated `set_child` setter
+replaces the nested object and invalidates bindings that traverse it. Nested
+object handles are tracked by both the native engine and the wasm backend
+bridge; both keep the same per-property binding invalidation and weak-reference
+lifetime semantics.
 
-A struct with any writable or handle property must declare exactly one private unsigned
-integer field annotated with `#[qobject(changed_properties)]`; by convention it
+A struct with any writable, object, or handle property must declare exactly one
+private unsigned integer field annotated with `#[qobject(changed_properties)]`; by convention it
 is `changes: u32` (use `u64` if more than 32 writable properties are needed).
 This field is used as a bitmask by the macro to keep track of changed
 properties. For each writable property the macro also generates an `#[inline]`
@@ -705,8 +711,8 @@ cargo test
 
 The web tests compile real bundles and drive them through a Node-based DOM
 harness. They are skipped gracefully when Node is unavailable, and the
-Rust-backed todo web test is skipped when the `wasm32-unknown-unknown` target is
-not installed.
+Rust-backed web tests (including nested object invalidation and lifetimes) are
+skipped when the `wasm32-unknown-unknown` target is not installed.
 
 ## Compatibility status
 

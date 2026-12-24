@@ -17,6 +17,7 @@ use crate::model::{model_from_value, ModelHandle, QmlListModel};
 use crate::object::{
     Binding, ComponentInstance, Dependency, ExternalObject, ExtraScope, Handler, InstantiationSite,
     ObjectData, PendingAssignment, PropertySlot, QObject, QmlFunction, QmlObject, RustObject,
+    WeakExternalObject,
 };
 use crate::parser::{self, Assignment, ObjectDecl, PropertyDeclaration, PropertyKind, ValueExpr};
 use crate::value::{coerce, Color, Value};
@@ -172,6 +173,7 @@ pub(crate) struct EngineState {
     pub nodes: HashMap<u64, QmlObject>,
     pub context_values: IndexMap<String, Value>,
     pub externals: HashMap<u64, ExternalObject>,
+    pub nested_externals: HashMap<u64, WeakExternalObject>,
     pub models: HashMap<u64, ModelHandle>,
     pub components: HashMap<u64, Component>,
     pub timer_commands: Vec<TimerCommand>,
@@ -214,6 +216,7 @@ impl Default for EngineState {
             nodes: HashMap::new(),
             context_values: IndexMap::new(),
             externals: HashMap::new(),
+            nested_externals: HashMap::new(),
             models: HashMap::new(),
             components: HashMap::new(),
             timer_commands: Vec::new(),
@@ -401,6 +404,103 @@ impl EngineState {
     /// Host objects report a model property as changed when its contents were
     /// mutated behind the handle; re-evaluating the binding yields the same
     /// handle, so the view must be refreshed explicitly.
+    /// Resolve an external host object by its engine-assigned id.
+    pub fn external(&self, id: u64) -> Option<ExternalObject> {
+        if let Some(external) = self.externals.get(&id) {
+            return Some(external.clone());
+        }
+        self.nested_externals
+            .get(&id)
+            .and_then(WeakExternalObject::upgrade)
+    }
+
+    /// Remove nested-object entries whose owners are gone.
+    pub fn prune_nested_externals(&mut self) {
+        let dead: Vec<u64> = self
+            .nested_externals
+            .iter()
+            .filter(|(_, weak)| weak.upgrade().is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dead {
+            self.nested_externals.remove(&id);
+            self.external_bridge_cache.remove(&id);
+        }
+    }
+
+    /// Intern a nested host object and return its stable external view.
+    ///
+    /// Roots keep a strong reference in `externals`, while nested objects are
+    /// only weakly tracked here; their owning Rust fields (or QML values) keep
+    /// them alive.
+    pub fn register_nested_external(&mut self, object: Rc<RefCell<dyn QObject>>) -> ExternalObject {
+        self.prune_nested_externals();
+        if let Some(external) = self
+            .externals
+            .values()
+            .find(|external| Rc::ptr_eq(&external.inner, &object))
+        {
+            return external.clone();
+        }
+        if let Some(external) = self
+            .nested_externals
+            .values()
+            .filter_map(WeakExternalObject::upgrade)
+            .find(|external| Rc::ptr_eq(&external.inner, &object))
+        {
+            return external;
+        }
+        let id = self.allocate_external_id();
+        let external = ExternalObject { id, inner: object };
+        self.nested_externals.insert(id, external.downgrade());
+        external
+    }
+
+    /// Drain changed properties from every live host object and invalidate only
+    /// the bindings that depend on them.
+    pub fn apply_external_changes(&mut self) {
+        self.prune_nested_externals();
+        let mut externals: Vec<(u64, ExternalObject)> = self
+            .externals
+            .iter()
+            .map(|(id, external)| (*id, external.clone()))
+            .collect();
+        externals.extend(
+            self.nested_externals
+                .iter()
+                .filter_map(|(id, weak)| weak.upgrade().map(|external| (*id, external))),
+        );
+        for (_, external) in externals {
+            self.apply_external_object_changes(&external, None);
+        }
+    }
+
+    /// Drain changed properties from one host object. When `fallback_property`
+    /// is supplied and the object did not report it through its change bitmask
+    /// (for example a manual `QObject::set_property` implementation), the
+    /// property is still invalidated directly.
+    pub fn apply_external_object_changes(
+        &mut self,
+        external: &ExternalObject,
+        fallback_property: Option<&str>,
+    ) {
+        let mut fallback_seen = false;
+        for name in external.take_changed_properties() {
+            if fallback_property == Some(name) {
+                fallback_seen = true;
+            }
+            self.mark_dependents_dirty(external.id, name);
+            if let Some(Value::Model(model)) = external.get_property(name) {
+                self.mark_model_views_dirty(&model);
+            }
+        }
+        if let Some(property) = fallback_property {
+            if !fallback_seen {
+                self.mark_dependents_dirty(external.id, property);
+            }
+        }
+    }
+
     pub fn mark_model_views_dirty(&mut self, model: &ModelHandle) {
         let views: Vec<u64> = self
             .nodes
@@ -972,6 +1072,7 @@ impl Drop for QmlEngine {
         if let Ok(mut state) = self.state.try_borrow_mut() {
             state.context_values.clear();
             state.externals.clear();
+            state.nested_externals.clear();
             state.models.clear();
             state.pending_signals.clear();
             state.pending_dynamic.clear();
@@ -1323,19 +1424,7 @@ impl QmlEngine {
     pub fn notify_external_changed(&mut self) {
         {
             let mut state = self.state.borrow_mut();
-            let externals: Vec<(u64, ExternalObject)> = state
-                .externals
-                .iter()
-                .map(|(id, external)| (*id, external.clone()))
-                .collect();
-            for (id, external) in externals {
-                for name in external.take_changed_properties() {
-                    state.mark_dependents_dirty(id, name);
-                    if let Some(Value::Model(model)) = external.get_property(name) {
-                        state.mark_model_views_dirty(&model);
-                    }
-                }
-            }
+            state.apply_external_changes();
             state.bump_revision();
         }
         self.flush().ok();
@@ -1640,6 +1729,7 @@ impl QmlEngine {
             state.bridge_cache.clear();
             state.group_bridge_cache.clear();
             state.external_bridge_cache.clear();
+            state.nested_externals.clear();
             state.function_cache.clear();
             state.signal_cache.clear();
             state.property_js_cache.clear();
