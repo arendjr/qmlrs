@@ -15,6 +15,7 @@ widgets.
 - property editor for geometry, colours, text, fonts and other common properties; edits are applied to the QML source and the preview is refreshed
 - component library that inserts into the selected container in the Design view (or at the cursor in Code view)
 - light and dark theme
+- zoomable design preview with fit-to-view, zoom in/out and default zoom
 
 ## Running
 
@@ -42,6 +43,9 @@ refresh action.
 | Code Mode          | Ctrl+2       |
 | Show FPS Counter   | Ctrl+Shift+F |
 | Light Theme        | Ctrl+Shift+L |
+| Zoom In            | Ctrl+=       |
+| Zoom Out           | Ctrl+-       |
+| Default Zoom       | Ctrl+Shift+0 |
 | Reset Panel Layout | Ctrl+0       |
 | About qmlrs Studio | F1           |
 | Close open menu    | Escape       |

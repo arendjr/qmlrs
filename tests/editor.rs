@@ -46,6 +46,9 @@ fn menu_action_label(action: &str) -> &str {
         "code" => "Code Mode",
         "fps" => "Show FPS Counter",
         "theme" => "Light Theme",
+        "zoomIn" => "Zoom In",
+        "zoomOut" => "Zoom Out",
+        "defaultZoom" => "Default Zoom",
         "resetLayout" => "Reset Panel Layout",
         "about" => "About qmlrs Studio",
         other => other,
@@ -2132,4 +2135,103 @@ Window {
     assert!((bounds[1] - 80.0).abs() < 0.5);
     assert!((bounds[2] - 120.0).abs() < 0.5);
     assert!((bounds[3] - 36.0).abs() < 0.5);
+}
+
+#[test]
+fn editor_view_menu_zooms_preview_and_resets() {
+    let mut engine = QmlEngine::new();
+    editor_backend::install(&mut engine);
+    editor_components::install(&mut engine);
+    engine.add_import_path("apps/editor/components");
+    let root = engine
+        .load_file("apps/editor/Main.qml")
+        .expect("editor application loads");
+
+    assert_eq!(
+        engine.get_property(&root, "previewZoom"),
+        Value::Number(1.0)
+    );
+    let preview = find_by_id(&root, "previewSurface").expect("PreviewSurface");
+    assert_eq!(engine.get_property(&preview, "zoom"), Value::Number(1.0));
+
+    engine
+        .set_property(&root, "openMenu", Value::String("view".into()))
+        .unwrap();
+    let view_menu = find_by_id(&root, "viewMenu").expect("View menu");
+
+    let zoom_in = find_menu_entry(&view_menu, "zoomIn").expect("Zoom In entry");
+    engine
+        .emit_signal(&zoom_in, "triggered", Vec::new())
+        .unwrap();
+    assert_eq!(
+        engine.get_property(&root, "previewZoom"),
+        Value::Number(1.25)
+    );
+    assert_eq!(engine.get_property(&preview, "zoom"), Value::Number(1.25));
+
+    let zoom_out = find_menu_entry(&view_menu, "zoomOut").expect("Zoom Out entry");
+    engine
+        .emit_signal(&zoom_out, "triggered", Vec::new())
+        .unwrap();
+    assert_eq!(
+        engine.get_property(&root, "previewZoom"),
+        Value::Number(1.0)
+    );
+    engine
+        .emit_signal(&zoom_out, "triggered", Vec::new())
+        .unwrap();
+    assert_eq!(
+        engine.get_property(&root, "previewZoom"),
+        Value::Number(0.75)
+    );
+
+    let default_zoom = find_menu_entry(&view_menu, "defaultZoom").expect("Default Zoom entry");
+    engine
+        .emit_signal(&default_zoom, "triggered", Vec::new())
+        .unwrap();
+    assert_eq!(
+        engine.get_property(&root, "previewZoom"),
+        Value::Number(1.0)
+    );
+
+    // Shortcuts mirror the View menu commands.
+    assert!(engine
+        .handle_shortcut("=", false, true, false, false, false)
+        .unwrap());
+    assert_eq!(
+        engine.get_property(&root, "previewZoom"),
+        Value::Number(1.25)
+    );
+    assert!(engine
+        .handle_shortcut("-", false, true, false, false, false)
+        .unwrap());
+    assert_eq!(
+        engine.get_property(&root, "previewZoom"),
+        Value::Number(1.0)
+    );
+    assert!(engine
+        .handle_shortcut("0", true, true, false, false, false)
+        .unwrap());
+    assert_eq!(
+        engine.get_property(&root, "previewZoom"),
+        Value::Number(1.0)
+    );
+
+    // Zoom is clamped to the supported range.
+    engine
+        .set_property(&root, "previewZoom", Value::Number(4.0))
+        .unwrap();
+    engine.invoke(&root, "zoomIn", &[]).unwrap();
+    assert_eq!(
+        engine.get_property(&root, "previewZoom"),
+        Value::Number(4.0)
+    );
+    engine
+        .set_property(&root, "previewZoom", Value::Number(0.25))
+        .unwrap();
+    engine.invoke(&root, "zoomOut", &[]).unwrap();
+    assert_eq!(
+        engine.get_property(&root, "previewZoom"),
+        Value::Number(0.25)
+    );
 }

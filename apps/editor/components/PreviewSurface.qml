@@ -14,6 +14,7 @@ Rectangle {
     property var selectionBounds: []
     property var hoverBounds: []
     property string selectionLabel: ""
+    property real zoom: 1.0
 
     signal selected(real sceneX, real sceneY)
     signal hovered(real sceneX, real sceneY)
@@ -22,8 +23,8 @@ Rectangle {
     function updateHover(pointerX, pointerY) {
         if (root.previewWidth <= 0 || root.errorText.length > 0)
             return;
-        const sceneX = (pointerX - stage.offsetX) / stage.fitScale;
-        const sceneY = (pointerY - stage.offsetY) / stage.fitScale;
+        const sceneX = (pointerX - stage.offsetX) / stage.drawScale;
+        const sceneY = (pointerY - stage.offsetY) / stage.drawScale;
         if (sceneX >= 0 && sceneY >= 0 && sceneX <= root.previewWidth && sceneY <= root.previewHeight)
             root.hovered(sceneX, sceneY);
         else
@@ -42,8 +43,9 @@ Rectangle {
         anchors.margins: 8
 
         property real fitScale: Math.min(width / Math.max(1, root.previewWidth), height / Math.max(1, root.previewHeight))
-        property real drawWidth: root.previewWidth * fitScale
-        property real drawHeight: root.previewHeight * fitScale
+        property real drawScale: fitScale * Math.max(0.01, root.zoom)
+        property real drawWidth: root.previewWidth * drawScale
+        property real drawHeight: root.previewHeight * drawScale
         property real offsetX: (width - drawWidth) / 2
         property real offsetY: (height - drawHeight) / 2
 
@@ -58,10 +60,10 @@ Rectangle {
         }
 
         Rectangle {
-            x: stage.offsetX + root.hoverBounds[0] * stage.fitScale
-            y: stage.offsetY + root.hoverBounds[1] * stage.fitScale
-            width: root.hoverBounds[2] * stage.fitScale
-            height: root.hoverBounds[3] * stage.fitScale
+            x: stage.offsetX + root.hoverBounds[0] * stage.drawScale
+            y: stage.offsetY + root.hoverBounds[1] * stage.drawScale
+            width: root.hoverBounds[2] * stage.drawScale
+            height: root.hoverBounds[3] * stage.drawScale
             color: "#204c8dd8"
             border.width: 2
             border.color: root.palette.accent
@@ -69,10 +71,10 @@ Rectangle {
         }
 
         Rectangle {
-            x: stage.offsetX + root.selectionBounds[0] * stage.fitScale
-            y: stage.offsetY + root.selectionBounds[1] * stage.fitScale
-            width: root.selectionBounds[2] * stage.fitScale
-            height: root.selectionBounds[3] * stage.fitScale
+            x: stage.offsetX + root.selectionBounds[0] * stage.drawScale
+            y: stage.offsetY + root.selectionBounds[1] * stage.drawScale
+            width: root.selectionBounds[2] * stage.drawScale
+            height: root.selectionBounds[3] * stage.drawScale
             color: "#00000000"
             border.width: 1
             border.color: root.palette.accent
@@ -105,8 +107,8 @@ Rectangle {
             onClicked: {
                 if (root.previewWidth <= 0 || root.errorText.length > 0)
                     return;
-                const sceneX = (mouseX - stage.offsetX) / stage.fitScale;
-                const sceneY = (mouseY - stage.offsetY) / stage.fitScale;
+                const sceneX = (mouseX - stage.offsetX) / stage.drawScale;
+                const sceneY = (mouseY - stage.offsetY) / stage.drawScale;
                 if (sceneX >= 0 && sceneY >= 0 && sceneX <= root.previewWidth && sceneY <= root.previewHeight)
                     root.selected(sceneX, sceneY);
             }
@@ -130,6 +132,28 @@ Rectangle {
             visible: root.source.length === 0 && root.errorText.length === 0
             color: root.palette.faint
             font.pixelSize: 11
+        }
+
+        Rectangle {
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.rightMargin: 6
+            anchors.bottomMargin: 6
+            width: zoomLabel.width + 14
+            height: 20
+            radius: 4
+            color: root.palette.panelRaised
+            border.width: 1
+            border.color: root.palette.border
+            visible: root.source.length > 0 && root.errorText.length === 0 && root.previewWidth > 0
+
+            Text {
+                id: zoomLabel
+                anchors.centerIn: parent
+                text: Math.round(root.zoom * 100) + "%"
+                color: root.palette.muted
+                font.pixelSize: 9
+            }
         }
     }
 }

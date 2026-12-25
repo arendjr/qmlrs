@@ -27,6 +27,10 @@ Window {
     property string viewMode: "design"
     property int previewWidth: 0
     property int previewHeight: 0
+    property real previewZoom: 1.0
+    readonly property real previewZoomMinimum: 0.25
+    readonly property real previewZoomMaximum: 4.0
+    readonly property real previewZoomStep: 0.25
     property var selectionBounds: []
     property string selectedType: ""
     property string selectedId: ""
@@ -76,6 +80,23 @@ Window {
         window.rightPanelWidth = 300;
     }
 
+    function zoomPreviewBy(delta) {
+        const next = Math.max(window.previewZoomMinimum, Math.min(window.previewZoomMaximum, window.previewZoom + delta));
+        window.previewZoom = Math.round(next * 100) / 100;
+    }
+
+    function zoomIn() {
+        window.zoomPreviewBy(window.previewZoomStep);
+    }
+
+    function zoomOut() {
+        window.zoomPreviewBy(-window.previewZoomStep);
+    }
+
+    function defaultZoom() {
+        window.previewZoom = 1.0;
+    }
+
     function runMenuAction(action) {
         window.openMenu = "";
         if (action === "new")
@@ -96,6 +117,12 @@ Window {
             window.showFps = !window.showFps;
         else if (action === "theme")
             window.toggleTheme();
+        else if (action === "zoomIn")
+            window.zoomIn();
+        else if (action === "zoomOut")
+            window.zoomOut();
+        else if (action === "defaultZoom")
+            window.defaultZoom();
         else if (action === "resetLayout")
             window.resetLayout();
         else if (action === "about")
@@ -456,6 +483,21 @@ Window {
     Shortcut {
         sequence: "Ctrl+Shift+L"
         onActivated: window.runMenuAction("theme")
+    }
+
+    Shortcut {
+        sequence: "Ctrl+="
+        onActivated: window.runMenuAction("zoomIn")
+    }
+
+    Shortcut {
+        sequence: "Ctrl+-"
+        onActivated: window.runMenuAction("zoomOut")
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Shift+0"
+        onActivated: window.runMenuAction("defaultZoom")
     }
 
     Shortcut {
@@ -891,6 +933,7 @@ Window {
         onTabClicked: window.viewMode = index === 0 ? "design" : "code"
 
         PreviewSurface {
+            id: previewSurface
             visible: window.viewMode === "design"
             anchors.left: parent.left
             anchors.right: parent.right
@@ -905,6 +948,7 @@ Window {
             emptyText: window.filePath.length === 0 ? "Open a QML file to start designing" : (window.previewPending ? "Rendering preview…" : "Preview will appear here")
             previewWidth: window.previewWidth
             previewHeight: window.previewHeight
+            zoom: window.previewZoom
             selectionBounds: window.selectionBounds
             hoverBounds: window.hoverBounds
             selectionLabel: window.selectedType
@@ -1296,6 +1340,60 @@ Window {
                 y: 0
                 height: 28
                 text: "Ctrl+2"
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
+        MenuSeparator {
+            palette: window.palette
+        }
+        MenuItem {
+            id: zoomInMenuItem
+            text: "Zoom In"
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("zoomIn")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "Ctrl+="
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
+        MenuItem {
+            id: zoomOutMenuItem
+            text: "Zoom Out"
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("zoomOut")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "Ctrl+-"
+                color: window.palette.faint
+                font.pixelSize: 10
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
+        MenuItem {
+            id: defaultZoomMenuItem
+            text: "Default Zoom"
+            font.pixelSize: 12
+            palette: window.palette
+            onTriggered: window.runMenuAction("defaultZoom")
+            Text {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                y: 0
+                height: 28
+                text: "Ctrl+Shift+0"
                 color: window.palette.faint
                 font.pixelSize: 10
                 verticalAlignment: Text.AlignVCenter
