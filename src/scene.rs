@@ -353,6 +353,9 @@ pub struct Scene {
     /// so bindings such as `contentHeight: column.implicitHeight` behave like
     /// they do in Qt.
     pub implicit_sizes: HashMap<u64, (f32, f32)>,
+    /// Content extents measured for scrollable views (Flickable/ListView).  The
+    /// engine mirrors ListView extents into `contentWidth`/`contentHeight`.
+    pub view_content_sizes: HashMap<u64, (f32, f32)>,
     pub(crate) anchor_geometry: Vec<AnchorGeometry>,
 }
 
@@ -610,6 +613,10 @@ pub(crate) fn build(
     let anchor_geometry = std::mem::take(&mut layout.anchor_geometry);
     let content_sizes = std::mem::take(&mut layout.content_sizes);
     scene.implicit_sizes = layout.implicit_sizes.drain().collect();
+    scene.view_content_sizes = content_sizes
+        .iter()
+        .map(|(node_id, size)| (*node_id, *size))
+        .collect();
     let mut painter = Painter {
         scene: &mut scene,
         map: layout.map,
@@ -759,6 +766,8 @@ impl<'a> Layout<'a> {
             .map(QmlObject::node_id)
             .collect();
         let mut cursor = node_rect.y - content_y;
+        let mut content_height = 0.0f32;
+        let mut content_width = node_rect.width;
         for child in visual_children(node) {
             if !generated.is_empty() && !generated.contains(&child.node_id()) {
                 continue;
@@ -783,7 +792,12 @@ impl<'a> Layout<'a> {
                 }
             }
             cursor += height + spacing;
+            content_height += height + spacing;
+            content_width = content_width.max(width);
         }
+        let content_height = (content_height - spacing).max(0.0);
+        self.content_sizes
+            .insert(node.node_id(), (content_width, content_height));
     }
 
     fn layout_row(&mut self, node: &QmlObject, node_rect: Rect) {
@@ -1813,6 +1827,11 @@ impl<'a> Painter<'a> {
                 }
             }
             "ListView" | "TreeView" => {
+                let (content_width, content_height) = self
+                    .content_sizes
+                    .get(&node_id)
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
                 if enabled {
                     self.scene.input_areas.push(InputArea {
                         node_id,
@@ -1820,8 +1839,8 @@ impl<'a> Painter<'a> {
                         clip,
                         kind: InputKind::ListView,
                         transform,
-                        content_width: 0.0,
-                        content_height: 0.0,
+                        content_width,
+                        content_height,
                     });
                 }
             }

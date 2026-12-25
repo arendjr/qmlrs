@@ -1287,6 +1287,31 @@ impl QmlEngine {
                     }
                 }
             }
+            for (node_id, (content_width, content_height)) in scene.view_content_sizes.clone() {
+                let node = self.state.borrow().node(node_id);
+                let Some(node) = node else {
+                    continue;
+                };
+                if !matches!(node.type_name().as_str(), "ListView" | "TreeView") {
+                    continue;
+                }
+                for (name, value) in [
+                    ("contentWidth", content_width),
+                    ("contentHeight", content_height),
+                ] {
+                    let current = node.property(name).as_f64().unwrap_or(0.0) as f32;
+                    if (current - value).abs() > 0.01 {
+                        let _ = self.state.borrow_mut().set_property_value(
+                            &node,
+                            name,
+                            Value::Number(value as f64),
+                            false,
+                            true,
+                        );
+                        changed = true;
+                    }
+                }
+            }
             if !changed || self.flush().is_err() {
                 break;
             }
