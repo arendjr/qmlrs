@@ -14,6 +14,7 @@ Window {
     property bool darkMode: true
     property var palette: window.darkMode ? Theme.dark : Theme.light
     property string filePath: ""
+    property var recentDocuments: studio.recentDocuments
     property bool dirty: false
     property bool showFps: true
     property bool basicExpanded: true
@@ -198,6 +199,15 @@ Window {
         previewTimer.stop();
         window.dirty = false;
         previewNow();
+    }
+
+    function openRecent(entry) {
+        window.closeMenu();
+        let path = entry;
+        if (typeof entry === "number")
+            path = studio.recentDocuments[entry];
+        if (path && path.length > 0)
+            window.openPath(path);
     }
 
     function newFile() {
@@ -1287,7 +1297,7 @@ Window {
         visible: window.openMenu === "file"
         anchors.top: menuBar.bottom
         anchors.left: fileMenuButton.left
-        width: 224
+        width: 360
         palette: window.palette
 
         MenuItem {
@@ -1322,6 +1332,36 @@ Window {
                 color: window.palette.faint
                 font.pixelSize: 10
                 verticalAlignment: Text.AlignVCenter
+            }
+        }
+        Repeater {
+            model: window.recentDocuments.length > 0 ? 1 : 0
+
+            delegate: MenuSeparator {
+                palette: window.palette
+            }
+        }
+        Repeater {
+            model: window.recentDocuments.length > 0 ? 1 : 0
+
+            delegate: MenuItem {
+                id: recentHeaderMenuItem
+                text: "Recent Documents"
+                enabled: false
+                font.pixelSize: 10
+                font.bold: true
+                palette: window.palette
+            }
+        }
+        Repeater {
+            model: window.recentDocuments
+
+            delegate: MenuItem {
+                id: recentMenuItem
+                text: modelData
+                font.pixelSize: 11
+                palette: window.palette
+                onTriggered: window.openRecent(modelData)
             }
         }
         MenuSeparator {

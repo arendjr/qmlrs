@@ -17,6 +17,78 @@ pub fn install<H: BackendHost>(host: &mut H) {
     host.set_context_object("studio", EditorBackend::new());
 }
 
+/// Installs the editor backend using an explicit recent-documents file.
+///
+/// Useful for tests or portable configurations that should not touch the
+/// user's normal configuration directory.
+pub fn install_with_recent_file<H: BackendHost>(host: &mut H, path: impl Into<PathBuf>) {
+    host.set_context_object(
+        "studio",
+        EditorBackend::with_recent_store(Some(path.into())),
+    );
+}
+
+const MAX_RECENT_DOCUMENTS: usize = 10;
+
+fn recent_store_path() -> Option<PathBuf> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(path) = std::env::var_os("QMLRS_STUDIO_RECENT_FILE") {
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+        let base = if let Some(path) = std::env::var_os("QMLRS_STUDIO_CONFIG_DIR") {
+            PathBuf::from(path)
+        } else {
+            #[cfg(target_os = "windows")]
+            {
+                std::env::var_os("APPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join("Library/Application Support"))
+                    .unwrap_or_else(std::env::temp_dir)
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            {
+                std::env::var_os("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+                    })
+                    .unwrap_or_else(std::env::temp_dir)
+            }
+        };
+        Some(base.join("qmlrs-studio").join("recent-documents.txt"))
+    }
+}
+
+fn load_recent_documents(path: &Path) -> Vec<String> {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut documents = Vec::new();
+    for line in contents.lines() {
+        let document = line.trim();
+        if document.is_empty() || documents.iter().any(|existing| existing == document) {
+            continue;
+        }
+        documents.push(document.to_string());
+        if documents.len() >= MAX_RECENT_DOCUMENTS {
+            break;
+        }
+    }
+    documents
+}
+
 #[derive(Default, Clone)]
 struct SelectionProperty {
     name: String,
@@ -70,6 +142,7 @@ struct EditorBackend {
     changes: u32,
     root_path: String,
     current_file: String,
+    recent_documents: Vec<Value>,
     status: String,
     last_error: String,
     preview_image: String,
@@ -126,15 +199,26 @@ struct EditorBackend {
     selection_properties: Vec<SelectionProperty>,
     #[qobject(skip)]
     preview_overrides: Vec<PreviewOverride>,
+    #[qobject(skip)]
+    recent_store: Option<PathBuf>,
 }
 
 impl EditorBackend {
     fn new() -> Self {
+        Self::with_recent_store(recent_store_path())
+    }
+
+    fn with_recent_store(recent_store: Option<PathBuf>) -> Self {
+        let recent_documents = recent_store
+            .as_deref()
+            .map(load_recent_documents)
+            .unwrap_or_default();
         let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
             changes: 0,
             root_path: root.display().to_string(),
             current_file: String::new(),
+            recent_documents: recent_documents.into_iter().map(Value::String).collect(),
             status: String::new(),
             last_error: String::new(),
             preview_image: String::new(),
@@ -178,7 +262,41 @@ impl EditorBackend {
             selection_object_key: String::new(),
             selection_properties: Vec::new(),
             preview_overrides: Vec::new(),
+            recent_store,
         }
+    }
+
+    fn recent_paths(&self) -> Vec<String> {
+        self.recent_documents
+            .iter()
+            .map(Value::display_string)
+            .collect()
+    }
+
+    fn remember_recent_document(&mut self, path: &Path) {
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let document = resolved.to_string_lossy().to_string();
+        let mut documents = self.recent_paths();
+        documents.retain(|existing| existing != &document);
+        documents.insert(0, document);
+        documents.truncate(MAX_RECENT_DOCUMENTS);
+        self.persist_recent_documents(&documents);
+        self.set_recent_documents(documents.into_iter().map(Value::String).collect());
+    }
+
+    fn persist_recent_documents(&self, documents: &[String]) {
+        let Some(store) = &self.recent_store else {
+            return;
+        };
+        if let Some(parent) = store.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut contents = String::new();
+        for document in documents {
+            contents.push_str(document);
+            contents.push('\n');
+        }
+        let _ = fs::write(store, contents);
     }
 
     fn resolve(&self, path: &str) -> PathBuf {
@@ -215,6 +333,7 @@ impl EditorBackend {
                 let relative = self.relative_path(&resolved);
                 self.preview_overrides.clear();
                 self.set_current_file(relative);
+                self.remember_recent_document(&resolved);
                 self.set_last_error(String::new());
                 self.set_status(format!("Loaded {}", resolved.display()));
                 text
@@ -249,6 +368,7 @@ impl EditorBackend {
             Ok(()) => {
                 let relative = self.relative_path(&resolved);
                 self.set_current_file(relative);
+                self.remember_recent_document(&resolved);
                 self.set_last_error(String::new());
                 self.set_status(format!(
                     "Saved {} ({} bytes)",

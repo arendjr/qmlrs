@@ -57,6 +57,10 @@ fn menu_action_label(action: &str) -> &str {
 
 fn find_menu_entry(node: &QmlObject, action: &str) -> Option<QmlObject> {
     let label = menu_action_label(action);
+    find_menu_item_by_text(node, label)
+}
+
+fn find_menu_item_by_text(node: &QmlObject, label: &str) -> Option<QmlObject> {
     if node.type_name() == "Control"
         && node.property("text") == Value::String(label.to_string())
         && node.has_property("checkable")
@@ -64,7 +68,7 @@ fn find_menu_entry(node: &QmlObject, action: &str) -> Option<QmlObject> {
         return Some(node.clone());
     }
     for child in node.children() {
-        if let Some(found) = find_menu_entry(&child, action) {
+        if let Some(found) = find_menu_item_by_text(&child, label) {
             return Some(found);
         }
     }
@@ -2532,6 +2536,144 @@ Window {
     assert!((bounds[1] - 80.0).abs() < 0.5);
     assert!((bounds[2] - 120.0).abs() < 0.5);
     assert!((bounds[3] - 36.0).abs() < 0.5);
+}
+
+#[test]
+fn editor_tracks_and_persists_recent_documents() {
+    std::env::set_var("QMLRS_DISABLE_NATIVE_DIALOGS", "1");
+    let project = tempfile::tempdir().unwrap();
+    let recent_store = project.path().join("config").join("recent-documents.txt");
+    write(
+        &project.path().join("Alpha.qml"),
+        "import QtQuick 2.15\n\nRectangle { width: 120; height: 80; color: \"#112233\" }\n",
+    );
+    write(
+        &project.path().join("Beta.qml"),
+        "import QtQuick 2.15\n\nRectangle { width: 140; height: 90; color: \"#223344\" }\n",
+    );
+    let alpha = fs::canonicalize(project.path().join("Alpha.qml"))
+        .unwrap()
+        .display()
+        .to_string();
+    let beta = fs::canonicalize(project.path().join("Beta.qml"))
+        .unwrap()
+        .display()
+        .to_string();
+
+    let mut engine = QmlEngine::new();
+    editor_backend::install_with_recent_file(&mut engine, &recent_store);
+    editor_components::install(&mut engine);
+    engine.add_import_path("apps/editor/components");
+    let root = engine
+        .load_file("apps/editor/Main.qml")
+        .expect("editor application loads");
+    engine
+        .invoke(
+            &root,
+            "setRoot",
+            &[Value::String(project.path().display().to_string())],
+        )
+        .unwrap();
+    engine
+        .invoke(&root, "openPath", &[Value::String("Alpha.qml".into())])
+        .unwrap();
+    engine
+        .invoke(&root, "openPath", &[Value::String("Beta.qml".into())])
+        .unwrap();
+
+    let recent = |engine: &mut QmlEngine| -> Vec<String> {
+        match engine.get_property(&root, "recentDocuments") {
+            Value::List(items) => items.iter().map(Value::display_string).collect(),
+            _ => Vec::new(),
+        }
+    };
+    assert_eq!(recent(&mut engine), vec![beta.clone(), alpha.clone()]);
+    let stored = fs::read_to_string(&recent_store).expect("recent store written");
+    assert_eq!(
+        stored.lines().collect::<Vec<_>>(),
+        vec![beta.as_str(), alpha.as_str()]
+    );
+
+    // Recent files are listed in the File menu and can be reopened from it.
+    engine
+        .set_property(&root, "openMenu", Value::String("file".into()))
+        .unwrap();
+    let _ = engine.scene_shared();
+    let file_menu = find_by_id(&root, "fileMenu").expect("File menu");
+    let alpha_entry = find_menu_item_by_text(&file_menu, &alpha).expect("Alpha recent menu entry");
+    assert!(find_menu_item_by_text(&file_menu, &beta).is_some());
+    engine
+        .emit_signal(&alpha_entry, "triggered", Vec::new())
+        .unwrap();
+    assert_eq!(
+        engine.get_property(&root, "filePath"),
+        Value::String("Alpha.qml".into())
+    );
+    assert_eq!(
+        engine.get_property(&root, "openMenu"),
+        Value::String(String::new())
+    );
+    assert_eq!(recent(&mut engine), vec![alpha.clone(), beta.clone()]);
+
+    // Saving a new document also tracks it and writes through to the store.
+    engine.invoke(&root, "newFile", &[]).unwrap();
+    let gamma_path = project.path().join("Gamma.qml");
+    engine
+        .invoke(
+            &root,
+            "saveFileAs",
+            &[Value::String(gamma_path.display().to_string())],
+        )
+        .unwrap();
+    let gamma = fs::canonicalize(&gamma_path).unwrap().display().to_string();
+    assert_eq!(
+        recent(&mut engine),
+        vec![gamma.clone(), alpha.clone(), beta.clone()]
+    );
+    let stored = fs::read_to_string(&recent_store).expect("recent store updated");
+    assert_eq!(
+        stored.lines().collect::<Vec<_>>(),
+        vec![gamma.as_str(), alpha.as_str(), beta.as_str()]
+    );
+
+    // A fresh backend instance restores the recent documents from disk.
+    let mut restored = QmlEngine::new();
+    editor_backend::install_with_recent_file(&mut restored, &recent_store);
+    editor_components::install(&mut restored);
+    restored.add_import_path("apps/editor/components");
+    let restored_root = restored
+        .load_file("apps/editor/Main.qml")
+        .expect("editor application reloads");
+    restored
+        .invoke(
+            &restored_root,
+            "setRoot",
+            &[Value::String(project.path().display().to_string())],
+        )
+        .unwrap();
+    let Value::List(restored_recent) = restored.get_property(&restored_root, "recentDocuments")
+    else {
+        panic!("recentDocuments is not a list");
+    };
+    let restored_recent: Vec<String> = restored_recent.iter().map(Value::display_string).collect();
+    assert_eq!(
+        restored_recent,
+        vec![gamma.clone(), alpha.clone(), beta.clone()]
+    );
+    restored
+        .set_property(&restored_root, "openMenu", Value::String("file".into()))
+        .unwrap();
+    let _ = restored.scene_shared();
+    let restored_menu = find_by_id(&restored_root, "fileMenu").expect("restored File menu");
+    let gamma_entry =
+        find_menu_item_by_text(&restored_menu, &gamma).expect("restored recent entry");
+    restored
+        .emit_signal(&gamma_entry, "triggered", Vec::new())
+        .unwrap();
+    assert_eq!(
+        restored.get_property(&restored_root, "filePath"),
+        Value::String("Gamma.qml".into())
+    );
 }
 
 #[test]
