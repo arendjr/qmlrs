@@ -1959,6 +1959,37 @@ fn find_property_field(node: &QmlObject, name: &str) -> Option<QmlObject> {
     None
 }
 
+fn find_by_text(node: &QmlObject, text: &str) -> Option<QmlObject> {
+    if node.has_property("text") && node.property("text") == Value::String(text.to_string()) {
+        return Some(node.clone());
+    }
+    for child in node.children() {
+        if let Some(found) = find_by_text(&child, text) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn property_row_index(rows: &[Value], name: &str) -> Option<usize> {
+    rows.iter().position(|row| {
+        matches!(row,
+        Value::Map(values)
+            if values.get("name").map(Value::display_string).as_deref() == Some(name))
+    })
+}
+
+fn property_row_field(rows: &[Value], name: &str, field: &str) -> Option<String> {
+    rows.iter().find_map(|row| match row {
+        Value::Map(values)
+            if values.get("name").map(Value::display_string).as_deref() == Some(name) =>
+        {
+            values.get(field).map(Value::display_string)
+        }
+        _ => None,
+    })
+}
+
 #[test]
 fn editor_edits_embedded_control_properties_at_the_call_site() {
     std::env::set_var("QMLRS_DISABLE_NATIVE_DIALOGS", "1");
@@ -2128,6 +2159,266 @@ Rectangle {
         text.contains("font.pixelSize: 14"),
         "arrow down did not decrement the numeric property:\n{text}"
     );
+}
+
+#[test]
+fn editor_custom_properties_preview_overrides_and_defaults() {
+    std::env::set_var("QMLRS_DISABLE_NATIVE_DIALOGS", "1");
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("Custom.qml"),
+        r##"import QtQuick 2.15
+
+Rectangle {
+    id: card
+    width: 240
+    height: 140
+    color: "#101820"
+
+    property string title: "Hello"
+    property color accent: "#ff8a2b"
+    property int count: 3
+    property bool active: true
+
+    Text {
+        text: card.title + " " + card.count
+    }
+}
+"##,
+    );
+
+    let mut engine = QmlEngine::new();
+    editor_backend::install(&mut engine);
+    editor_components::install(&mut engine);
+    engine.add_import_path("apps/editor/components");
+    let root = engine
+        .load_file("apps/editor/Main.qml")
+        .expect("editor application loads");
+    engine
+        .invoke(
+            &root,
+            "setRoot",
+            &[Value::String(project.path().display().to_string())],
+        )
+        .unwrap();
+    engine
+        .invoke(&root, "openPath", &[Value::String("Custom.qml".into())])
+        .unwrap();
+    assert!(poll_preview_until_ready(
+        &mut engine,
+        &root,
+        240.0,
+        std::time::Duration::from_secs(20)
+    ));
+
+    let code_editor = find_by_id(&root, "codeEditor").expect("code editor");
+    let code_input = find_by_id(&code_editor, "input").expect("code input");
+    let original = engine.get_property(&code_input, "text").display_string();
+    let Value::List(rows) = engine.get_property(&root, "propertyRows") else {
+        panic!("property rows are not a list");
+    };
+    for name in ["title", "accent", "count", "active"] {
+        assert_eq!(
+            property_row_field(&rows, name, "custom").as_deref(),
+            Some("true"),
+            "{name} was not marked as a custom property: {rows:?}"
+        );
+    }
+    assert_eq!(
+        property_row_field(&rows, "title", "value").as_deref(),
+        Some("Hello")
+    );
+    assert_eq!(
+        property_row_field(&rows, "title", "default").as_deref(),
+        Some("Hello")
+    );
+    assert_eq!(
+        property_row_field(&rows, "accent", "default").as_deref(),
+        Some("#ff8a2b")
+    );
+    assert_eq!(
+        property_row_field(&rows, "count", "default").as_deref(),
+        Some("3")
+    );
+    assert_eq!(
+        property_row_field(&rows, "title", "defaultEditable").as_deref(),
+        Some("true")
+    );
+    let last_custom = ["title", "accent", "count", "active"]
+        .iter()
+        .filter_map(|name| property_row_index(&rows, name))
+        .max()
+        .expect("custom property rows");
+    let first_inherited = property_row_index(&rows, "width").expect("inherited width row");
+    assert!(
+        last_custom < first_inherited,
+        "custom properties were not displayed above inherited properties: {rows:?}"
+    );
+
+    engine.set_property(&root, "dirty", false).unwrap();
+
+    // Editing a custom property changes the preview only; the source and its
+    // declared default stay untouched.
+    engine
+        .invoke(
+            &root,
+            "applyProperty",
+            &[
+                Value::String("title".into()),
+                Value::String("Changed".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        engine.get_property(&root, "dirty"),
+        Value::Bool(false),
+        "previewing a custom value marked the document dirty:\n{}",
+        engine.get_property(&code_input, "text").display_string()
+    );
+    assert_eq!(
+        engine.get_property(&code_input, "text").display_string(),
+        original
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        engine.invoke(&root, "pollPreview", &[]).unwrap();
+        let Value::List(rows) = engine.get_property(&root, "propertyRows") else {
+            panic!("property rows are not a list");
+        };
+        if property_row_field(&rows, "title", "value").as_deref() == Some("Changed") {
+            assert_eq!(
+                property_row_field(&rows, "title", "default").as_deref(),
+                Some("Hello"),
+                "previewing a custom value changed the displayed default"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "custom property preview override did not reach the preview"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // The custom property row renders its default and a Set default button.
+    let field = find_property_field(&root, "title").expect("title PropertyField");
+    let button = find_by_text(&field, "Set default").expect("Set default button");
+    assert_eq!(engine.get_property(&button, "visible"), Value::Bool(true));
+    assert_eq!(engine.get_property(&button, "enabled"), Value::Bool(true));
+    engine
+        .emit_signal(&button, "clicked", Vec::new())
+        .expect("Set default button clicks");
+
+    let updated = engine.get_property(&code_input, "text").display_string();
+    assert!(
+        updated.contains("property string title: \"Changed\""),
+        "Set default did not write the updated value as the declaration default:\n{updated}"
+    );
+    assert_eq!(engine.get_property(&root, "dirty"), Value::Bool(true));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        engine.invoke(&root, "pollPreview", &[]).unwrap();
+        let Value::List(rows) = engine.get_property(&root, "propertyRows") else {
+            panic!("property rows are not a list");
+        };
+        if property_row_field(&rows, "title", "default").as_deref() == Some("Changed") {
+            assert_eq!(
+                property_row_field(&rows, "title", "value").as_deref(),
+                Some("Changed")
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Set default did not refresh the preview"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn editor_custom_property_previews_after_single_enter() {
+    std::env::set_var("QMLRS_DISABLE_NATIVE_DIALOGS", "1");
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("Custom.qml"),
+        r##"import QtQuick 2.15
+
+Rectangle {
+    width: 240
+    height: 140
+    color: "#101820"
+    property string title: "Hello"
+    Text { text: title }
+}
+"##,
+    );
+
+    let mut engine = QmlEngine::new();
+    editor_backend::install(&mut engine);
+    editor_components::install(&mut engine);
+    engine.add_import_path("apps/editor/components");
+    let root = engine
+        .load_file("apps/editor/Main.qml")
+        .expect("editor application loads");
+    engine
+        .invoke(
+            &root,
+            "setRoot",
+            &[Value::String(project.path().display().to_string())],
+        )
+        .unwrap();
+    engine
+        .invoke(&root, "openPath", &[Value::String("Custom.qml".into())])
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        engine
+            .advance(std::time::Duration::from_millis(100))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let Value::List(rows) = engine.get_property(&root, "propertyRows") else {
+            continue;
+        };
+        if property_row_field(&rows, "title", "value").as_deref() == Some("Hello")
+            && engine.get_property(&root, "previewPending") == Value::Bool(false)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "initial custom property preview did not become ready"
+        );
+    }
+
+    let field = find_property_field(&root, "title").expect("title PropertyField");
+    let input = find_by_type(&field, "TextInput").expect("property field input");
+    engine.focus_node(input.node_id()).unwrap();
+    engine
+        .set_property(&input, "cursorPosition", Value::Number(5.0))
+        .unwrap();
+    engine.insert_text("!").unwrap();
+    assert!(engine.handle_key("Return").unwrap());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        engine
+            .advance(std::time::Duration::from_millis(100))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let Value::List(rows) = engine.get_property(&root, "propertyRows") else {
+            continue;
+        };
+        if property_row_field(&rows, "title", "value").as_deref() == Some("Hello!")
+            && property_row_field(&rows, "title", "default").as_deref() == Some("Hello")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a single Enter did not refresh the custom property preview"
+        );
+    }
 }
 
 #[test]

@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use qmlrs::{BackendHost, QObject, Value};
+use qmlrs::{BackendHost, Color, QObject, Value};
 
 /// Installs the editor backend into a native or generated wasm host.
 pub fn install<H: BackendHost>(host: &mut H) {
@@ -20,6 +20,17 @@ pub fn install<H: BackendHost>(host: &mut H) {
 #[derive(Default, Clone)]
 struct SelectionProperty {
     name: String,
+    kind: String,
+    custom: bool,
+    declaration_line: usize,
+    default_editable: bool,
+}
+
+#[derive(Clone, Default)]
+struct PreviewOverride {
+    key: String,
+    name: String,
+    value: String,
     kind: String,
 }
 
@@ -48,6 +59,7 @@ enum HoverSource {
     qml_clear_preview_hover = "clearPreviewHover",
     qml_clear_hover = "clearHover",
     qml_set_selected_property = "setSelectedProperty",
+    qml_set_selected_default = "setSelectedDefault",
     qml_set_selected_anchors = "setSelectedAnchors",
     qml_insert_component = "insertComponent",
     qml_parent_path = "parentPath",
@@ -109,7 +121,11 @@ struct EditorBackend {
     #[qobject(skip)]
     selection_edit_line: usize,
     #[qobject(skip)]
+    selection_object_key: String,
+    #[qobject(skip)]
     selection_properties: Vec<SelectionProperty>,
+    #[qobject(skip)]
+    preview_overrides: Vec<PreviewOverride>,
 }
 
 impl EditorBackend {
@@ -159,7 +175,9 @@ impl EditorBackend {
             selection_key: None,
             selection_edit_type: String::new(),
             selection_edit_line: 0,
+            selection_object_key: String::new(),
             selection_properties: Vec::new(),
+            preview_overrides: Vec::new(),
         }
     }
 
@@ -181,6 +199,7 @@ impl EditorBackend {
             return false;
         }
         let root = fs::canonicalize(&path).unwrap_or(path);
+        self.preview_overrides.clear();
         self.set_root_path(root.display().to_string());
         self.root = root;
         self.set_current_file(String::new());
@@ -194,6 +213,7 @@ impl EditorBackend {
         match fs::read_to_string(&resolved) {
             Ok(text) => {
                 let relative = self.relative_path(&resolved);
+                self.preview_overrides.clear();
                 self.set_current_file(relative);
                 self.set_last_error(String::new());
                 self.set_status(format!("Loaded {}", resolved.display()));
@@ -247,6 +267,7 @@ impl EditorBackend {
     }
 
     fn new_file(&mut self) -> String {
+        self.preview_overrides.clear();
         self.set_current_file(String::new());
         self.set_last_error(String::new());
         self.set_status("New QML document — save it into the project".to_string());
@@ -292,8 +313,13 @@ Window {
                 .file_stem()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            self.preview
-                .request(text.to_string(), base_dir, self.root.clone(), source_name);
+            self.preview.request(
+                text.to_string(),
+                base_dir,
+                self.root.clone(),
+                source_name,
+                self.preview_overrides.clone(),
+            );
             self.set_preview_pending(true);
             self.set_preview_error(String::new());
             self.set_preview_warning(String::new());
@@ -352,6 +378,10 @@ Window {
                 object.type_name.clone(),
             )
         });
+        self.selection_object_key = object
+            .as_ref()
+            .map(|object| object.key.clone())
+            .unwrap_or_default();
         if let Some(object) = object {
             self.set_selection_type(object.type_name.clone());
             self.selection_edit_type = object.edit_type_name.clone();
@@ -371,6 +401,17 @@ Window {
                         ("value", Value::String(property.value.clone())),
                         ("kind", Value::String(property.kind.clone())),
                         ("editable", Value::Bool(object.editable)),
+                        ("custom", Value::Bool(property.custom)),
+                        ("default", Value::String(property.default.clone())),
+                        (
+                            "defaultExpression",
+                            Value::String(property.default_expression.clone()),
+                        ),
+                        (
+                            "declarationLine",
+                            Value::Number(property.declaration_line as f64),
+                        ),
+                        ("defaultEditable", Value::Bool(property.default_editable)),
                     ])
                 })
                 .collect();
@@ -381,6 +422,9 @@ Window {
                 .map(|property| SelectionProperty {
                     name: property.name.clone(),
                     kind: property.kind.clone(),
+                    custom: property.custom,
+                    declaration_line: property.declaration_line,
+                    default_editable: property.default_editable,
                 })
                 .collect();
         } else {
@@ -582,6 +626,13 @@ Window {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(result) = self.preview.poll() {
+            // A request made while an older render was already in flight can
+            // produce an intermediate result. Keep polling until the newest
+            // request lands; otherwise the poll timer stops before the latest
+            // edit is shown.
+            if result.generation < self.preview.generation() {
+                return;
+            }
             if !result.image.is_empty() {
                 self.set_preview_image(result.image);
             }
@@ -625,12 +676,42 @@ Window {
                 self.selection_type, self.selection_file
             ));
         }
+        let selected_property = self
+            .selection_properties
+            .iter()
+            .find(|property| property.name == name)
+            .cloned();
+        if let Some(property) = &selected_property {
+            if property.custom {
+                parse_preview_value(value, &property.kind)?;
+                let key = self.selection_object_key.clone();
+                if key.is_empty() {
+                    return Err("The selected component has no preview key".into());
+                }
+                if let Some(existing) = self
+                    .preview_overrides
+                    .iter_mut()
+                    .find(|over| over.key == key && over.name == name)
+                {
+                    existing.value = value.to_string();
+                    existing.kind = property.kind.clone();
+                } else {
+                    self.preview_overrides.push(PreviewOverride {
+                        key,
+                        name: name.to_string(),
+                        value: value.to_string(),
+                        kind: property.kind.clone(),
+                    });
+                }
+                self.set_last_error(String::new());
+                self.set_status(format!("Previewing {name} = {value}"));
+                return Ok(source.to_string());
+            }
+        }
         let kind = if is_anchor_name(name) {
             "anchor".to_string()
         } else {
-            self.selection_properties
-                .iter()
-                .find(|property| property.name == name)
+            selected_property
                 .map(|property| property.kind.clone())
                 .unwrap_or_else(|| design_kind(name).to_string())
         };
@@ -639,6 +720,45 @@ Window {
         let updated = design::set_property(source, line, &type_name, name, value, &kind)?;
         self.set_last_error(String::new());
         self.set_status(format!("Updated {name}"));
+        Ok(updated)
+    }
+
+    fn edit_selected_default(
+        &mut self,
+        source: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<String, String> {
+        if self.selection_type.is_empty() {
+            return Err("Select a component in the preview first".into());
+        }
+        let property = self
+            .selection_properties
+            .iter()
+            .find(|property| property.name == name)
+            .cloned()
+            .ok_or_else(|| format!("Property '{name}' is not available on this component"))?;
+        if !property.custom {
+            return Err(format!("'{name}' is an inherited property"));
+        }
+        if !property.default_editable {
+            return Err(format!(
+                "{name} is defined in {} and its default cannot be edited here",
+                self.selection_file
+            ));
+        }
+        let updated = design::set_property_default(
+            source,
+            property.declaration_line,
+            name,
+            value,
+            &property.kind,
+        )?;
+        let key = self.selection_object_key.clone();
+        self.preview_overrides
+            .retain(|over| !(over.key == key && over.name == name));
+        self.set_last_error(String::new());
+        self.set_status(format!("Updated default for {name}"));
         Ok(updated)
     }
 
@@ -698,6 +818,46 @@ Window {
             }
         }
         None
+    }
+}
+
+fn parse_preview_value(value: &str, kind: &str) -> Result<Value, String> {
+    match kind {
+        "number" => value
+            .trim()
+            .parse::<f64>()
+            .map(Value::Number)
+            .map_err(|_| format!("'{value}' is not a number")),
+        "bool" => match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(Value::Bool(true)),
+            "false" | "0" | "no" | "off" => Ok(Value::Bool(false)),
+            _ => Err(format!("'{value}' is not a boolean")),
+        },
+        "color" => Color::parse(value)
+            .map(Value::Color)
+            .ok_or_else(|| format!("'{value}' is not a colour")),
+        "var" => {
+            let trimmed = value.trim();
+            match trimmed {
+                "true" => Ok(Value::Bool(true)),
+                "false" => Ok(Value::Bool(false)),
+                "null" => Ok(Value::Null),
+                "undefined" => Ok(Value::Undefined),
+                _ => {
+                    if let Ok(number) = trimmed.parse::<f64>() {
+                        Ok(Value::Number(number))
+                    } else if trimmed.len() >= 2
+                        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+                            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+                    {
+                        Ok(Value::String(trimmed[1..trimmed.len() - 1].to_string()))
+                    } else {
+                        Ok(Value::String(value.to_string()))
+                    }
+                }
+            }
+        }
+        _ => Ok(Value::String(value.to_string())),
     }
 }
 
@@ -882,6 +1042,20 @@ impl EditorBackend {
         }
     }
 
+    fn qml_set_selected_default(&mut self, args: &[Value]) -> Result<Value, String> {
+        let source = args.first().map(Value::display_string).unwrap_or_default();
+        let name = args.get(1).map(Value::display_string).unwrap_or_default();
+        let value = args.get(2).map(Value::display_string).unwrap_or_default();
+        match self.edit_selected_default(&source, &name, &value) {
+            Ok(updated) => Ok(Value::String(updated)),
+            Err(error) => {
+                self.set_last_error(error.clone());
+                self.set_status(error);
+                Ok(Value::String(String::new()))
+            }
+        }
+    }
+
     fn qml_set_selected_anchors(&mut self, args: &[Value]) -> Result<Value, String> {
         let source = args.first().map(Value::display_string).unwrap_or_default();
         let mode = args.get(1).map(Value::display_string).unwrap_or_default();
@@ -941,7 +1115,9 @@ mod preview {
     use std::thread::{self, JoinHandle};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use qmlrs::{Color, HeadlessRenderer, QmlEngine, QmlObject, Rect, Value};
+    use qmlrs::{Color, HeadlessRenderer, PropertyKind, QmlEngine, QmlObject, Rect, Value};
+
+    use super::{parse_preview_value, PreviewOverride};
 
     const PREVIEW_SCALE: f32 = 2.0;
     const PREVIEW_FALLBACK_WIDTH: f64 = 240.0;
@@ -956,6 +1132,7 @@ mod preview {
         base_dir: PathBuf,
         import_path: PathBuf,
         source_name: String,
+        overrides: Vec<PreviewOverride>,
     }
 
     #[derive(Clone, Default)]
@@ -963,6 +1140,11 @@ mod preview {
         pub name: String,
         pub value: String,
         pub kind: String,
+        pub custom: bool,
+        pub default: String,
+        pub default_expression: String,
+        pub declaration_line: usize,
+        pub default_editable: bool,
     }
 
     #[derive(Clone, Default)]
@@ -986,7 +1168,7 @@ mod preview {
 
     #[derive(Clone, Default)]
     pub struct RenderResult {
-        generation: u64,
+        pub generation: u64,
         pub image: String,
         pub note: String,
         pub error: String,
@@ -1035,6 +1217,7 @@ mod preview {
             base_dir: PathBuf,
             import_path: PathBuf,
             source_name: String,
+            overrides: Vec<PreviewOverride>,
         ) {
             self.generation += 1;
             let request = Request {
@@ -1043,6 +1226,7 @@ mod preview {
                 base_dir,
                 import_path,
                 source_name,
+                overrides,
             };
             if let Some(sender) = &self.sender {
                 let _ = sender.send(request);
@@ -1057,6 +1241,10 @@ mod preview {
             } else {
                 None
             }
+        }
+
+        pub fn generation(&self) -> u64 {
+            self.generation
         }
     }
 
@@ -1225,6 +1413,48 @@ mod preview {
         }
     }
 
+    fn apply_preview_overrides(
+        engine: &mut QmlEngine,
+        root: &QmlObject,
+        overrides: &[PreviewOverride],
+    ) {
+        if overrides.is_empty() {
+            return;
+        }
+        apply_preview_overrides_recursive(engine, root, "0", overrides);
+    }
+
+    fn apply_preview_overrides_recursive(
+        engine: &mut QmlEngine,
+        node: &QmlObject,
+        path: &str,
+        overrides: &[PreviewOverride],
+    ) {
+        let type_name = node.type_name();
+        if is_design_node(&type_name) {
+            let key = format!(
+                "{path}:{type_name}:{}:{}",
+                node.id().unwrap_or_default(),
+                node.source_line()
+            );
+            for over in overrides {
+                if over.key != key {
+                    continue;
+                }
+                if let Ok(value) = parse_preview_value(&over.value, &over.kind) {
+                    let _ = engine.set_property(node, &over.name, value);
+                }
+            }
+        }
+        if !recurse_children(&type_name) {
+            return;
+        }
+        for (ordinal, child) in node.children().into_iter().enumerate() {
+            let child_path = format!("{path}.{ordinal}");
+            apply_preview_overrides_recursive(engine, &child, &child_path, overrides);
+        }
+    }
+
     fn render(
         renderer: &mut Option<HeadlessRenderer>,
         width_slot: &mut u32,
@@ -1250,6 +1480,9 @@ mod preview {
         engine.add_import_path(&request.import_path);
         if let Err(error) = engine.load_str_with_base(&request.source, &request.base_dir) {
             return failed(format!("Preview error:\n{error}"));
+        }
+        if let Some(root) = engine.root() {
+            apply_preview_overrides(&mut engine, &root, &request.overrides);
         }
         collect_preview_warnings(&mut engine, &mut warnings);
 
@@ -1630,7 +1863,103 @@ mod preview {
         )
     }
 
+    fn preview_kind_name(kind: PropertyKind) -> &'static str {
+        match kind {
+            PropertyKind::Int | PropertyKind::Real => "number",
+            PropertyKind::Bool => "bool",
+            PropertyKind::Color => "color",
+            PropertyKind::Var => "var",
+            PropertyKind::String | PropertyKind::Url | PropertyKind::List | PropertyKind::Alias => {
+                "string"
+            }
+        }
+    }
+
+    fn format_property_value(value: &Value) -> Option<(String, &'static str)> {
+        match value {
+            Value::Number(value) => Some((value.to_string(), "number")),
+            Value::Bool(value) => Some((value.to_string(), "bool")),
+            Value::String(value) => Some((value.clone(), "string")),
+            Value::Color(value) => Some((value.to_css(), "color")),
+            Value::Null => Some(("null".to_string(), "var")),
+            _ => None,
+        }
+    }
+
+    fn default_display_for_kind(kind: PropertyKind) -> &'static str {
+        match kind {
+            PropertyKind::Int | PropertyKind::Real => "0",
+            PropertyKind::Bool => "false",
+            PropertyKind::Color => "#00000000",
+            PropertyKind::Var => "undefined",
+            PropertyKind::String | PropertyKind::Url | PropertyKind::List | PropertyKind::Alias => {
+                ""
+            }
+        }
+    }
+
+    fn format_declared_default(raw: Option<&str>, kind: PropertyKind) -> String {
+        let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+            return default_display_for_kind(kind).to_string();
+        };
+        if raw.len() >= 2 {
+            let first = raw.as_bytes()[0];
+            let last = raw.as_bytes()[raw.len() - 1];
+            if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+                let inner = &raw[1..raw.len() - 1];
+                let delimiter = first as char;
+                let mut escaped = false;
+                let mut single_literal = true;
+                for ch in inner.chars() {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == delimiter {
+                        single_literal = false;
+                        break;
+                    }
+                }
+                if single_literal {
+                    return inner.to_string();
+                }
+            }
+        }
+        raw.to_string()
+    }
+
     fn preview_properties(node: &QmlObject, type_name: &str) -> Vec<PreviewProperty> {
+        let declared = node.declared_properties();
+        let mut custom_names = Vec::new();
+        let mut properties = Vec::new();
+        for declaration in &declared {
+            custom_names.push(declaration.name.clone());
+            let declared_kind = preview_kind_name(declaration.kind);
+            let (value, kind) = match format_property_value(&node.property(&declaration.name)) {
+                Some((text, value_kind)) => {
+                    let kind = if declaration.kind == PropertyKind::Var {
+                        value_kind
+                    } else {
+                        declared_kind
+                    };
+                    (text, kind)
+                }
+                None => (
+                    format_declared_default(declaration.default.as_deref(), declaration.kind),
+                    declared_kind,
+                ),
+            };
+            properties.push(PreviewProperty {
+                name: declaration.name.clone(),
+                value,
+                kind: kind.to_string(),
+                custom: true,
+                default: format_declared_default(declaration.default.as_deref(), declaration.kind),
+                default_expression: declaration.default.clone().unwrap_or_default(),
+                declaration_line: declaration.line,
+                default_editable: node.source_file().is_none(),
+            });
+        }
         let candidates: &[&str] = match type_name {
             "Rectangle" => &[
                 "x",
@@ -1842,62 +2171,72 @@ mod preview {
                 "anchors.margins",
             ],
         };
-        candidates
-            .iter()
-            .filter_map(|name| {
-                if name.starts_with("anchors.") {
+        properties.extend(
+            candidates
+                .iter()
+                .filter_map(|name| {
+                    if custom_names.iter().any(|custom| custom == *name) {
+                        return None;
+                    }
+                    if name.starts_with("anchors.") {
+                        if !node.has_property(name) {
+                            return None;
+                        }
+                        let value = node.property(name);
+                        if matches!(&value, Value::Undefined | Value::Null) {
+                            return None;
+                        }
+                        let text = if *name == "anchors.margins" {
+                            value.as_f64()?.to_string()
+                        } else if let Some(target) = value.as_object() {
+                            let parent_is_target = node
+                                .parent()
+                                .is_some_and(|parent| parent.node_id() == target.node_id());
+                            if parent_is_target {
+                                "parent".to_string()
+                            } else if let Some(id) = target.id() {
+                                id
+                            } else {
+                                target.type_name()
+                            }
+                        } else {
+                            "undefined".to_string()
+                        };
+                        let kind = if *name == "anchors.margins" {
+                            "number"
+                        } else {
+                            "anchor"
+                        };
+                        return Some(PreviewProperty {
+                            name: name.to_string(),
+                            value: text,
+                            kind: kind.to_string(),
+                            custom: false,
+                            default: String::new(),
+                            default_expression: String::new(),
+                            declaration_line: 0,
+                            default_editable: false,
+                        });
+                    }
                     if !node.has_property(name) {
                         return None;
                     }
                     let value = node.property(name);
-                    if matches!(&value, Value::Undefined | Value::Null) {
-                        return None;
-                    }
-                    let text = if *name == "anchors.margins" {
-                        value.as_f64()?.to_string()
-                    } else if let Some(target) = value.as_object() {
-                        let parent_is_target = node
-                            .parent()
-                            .is_some_and(|parent| parent.node_id() == target.node_id());
-                        if parent_is_target {
-                            "parent".to_string()
-                        } else if let Some(id) = target.id() {
-                            id
-                        } else {
-                            target.type_name()
-                        }
-                    } else {
-                        "undefined".to_string()
-                    };
-                    let kind = if *name == "anchors.margins" {
-                        "number"
-                    } else {
-                        "anchor"
-                    };
-                    return Some(PreviewProperty {
+                    let (text, kind) = format_property_value(&value)?;
+                    Some(PreviewProperty {
                         name: name.to_string(),
                         value: text,
                         kind: kind.to_string(),
-                    });
-                }
-                if !node.has_property(name) {
-                    return None;
-                }
-                let value = node.property(name);
-                let (text, kind) = match value {
-                    Value::Number(value) => (value.to_string(), "number"),
-                    Value::Bool(value) => (value.to_string(), "bool"),
-                    Value::String(value) => (value, "string"),
-                    Value::Color(value) => (value.to_css(), "color"),
-                    _ => return None,
-                };
-                Some(PreviewProperty {
-                    name: name.to_string(),
-                    value: text,
-                    kind: kind.to_string(),
+                        custom: false,
+                        default: String::new(),
+                        default_expression: String::new(),
+                        declaration_line: 0,
+                        default_editable: false,
+                    })
                 })
-            })
-            .collect()
+                .collect::<Vec<_>>(),
+        );
+        properties
     }
 }
 
@@ -1976,6 +2315,80 @@ mod design {
             name,
             &literal,
         )
+    }
+
+    pub fn set_property_default(
+        source: &str,
+        line: usize,
+        name: &str,
+        value: &str,
+        kind: &str,
+    ) -> Result<String, String> {
+        let literal = format_literal(value, kind)?;
+        let starts = line_starts(source);
+        if line == 0 {
+            return Err("The property declaration has no source position".into());
+        }
+        let start = starts
+            .get(line - 1)
+            .copied()
+            .ok_or_else(|| "The property declaration is outside the document".to_string())?;
+        let end = line_end(source, start);
+        let comment = comment_start(source, start, end);
+        let line_limit = comment.unwrap_or(end);
+        let colon = source[start..line_limit]
+            .find(':')
+            .map(|offset| start + offset);
+        let header_end = colon.unwrap_or(line_limit);
+        let header = source[start..header_end].trim_end();
+        let found_name = header
+            .char_indices()
+            .rev()
+            .take_while(|(_, ch)| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
+            .last()
+            .map(|(index, _)| &header[index..])
+            .unwrap_or("");
+        if found_name != name {
+            return Err(format!(
+                "Could not find the declaration for custom property '{name}'"
+            ));
+        }
+        let name_end = start + header.len();
+        if let Some(colon) = colon {
+            let mut value_start = colon + 1;
+            while value_start < line_limit && source.as_bytes()[value_start].is_ascii_whitespace() {
+                value_start += 1;
+            }
+            let mut value_end = line_limit;
+            while value_end > value_start && source.as_bytes()[value_end - 1].is_ascii_whitespace()
+            {
+                value_end -= 1;
+            }
+            let suffix = &source[value_end..end];
+            let mut updated = String::with_capacity(source.len() + literal.len());
+            updated.push_str(&source[..value_start]);
+            updated.push_str(&literal);
+            if !suffix.is_empty() {
+                if !suffix.starts_with(' ') {
+                    updated.push(' ');
+                }
+                updated.push_str(suffix);
+            }
+            updated.push_str(&source[end..]);
+            Ok(updated)
+        } else {
+            let suffix = &source[name_end..end];
+            let mut updated = String::with_capacity(source.len() + literal.len() + 2);
+            updated.push_str(&source[..name_end]);
+            updated.push_str(": ");
+            updated.push_str(&literal);
+            if !suffix.is_empty() && !suffix.starts_with(' ') {
+                updated.push(' ');
+            }
+            updated.push_str(suffix);
+            updated.push_str(&source[end..]);
+            Ok(updated)
+        }
     }
 
     pub fn set_anchor_preset(
@@ -2477,6 +2890,22 @@ Window {
     fn updates_nested_text_properties() {
         let updated = design::set_property(SOURCE, 16, "Text", "text", "hello", "string").unwrap();
         assert!(updated.contains("            text: \"hello\""));
+    }
+
+    #[test]
+    fn updates_custom_property_defaults() {
+        const DECLARATIONS: &str = r##"import QtQuick 2.15
+
+Item {
+    property string title: "Old" // keep
+    property int count
+}
+"##;
+        let updated =
+            design::set_property_default(DECLARATIONS, 4, "title", "New", "string").unwrap();
+        assert!(updated.contains("    property string title: \"New\" // keep\n"));
+        let updated = design::set_property_default(&updated, 5, "count", "7", "number").unwrap();
+        assert!(updated.contains("    property int count: 7\n"));
     }
 
     #[test]

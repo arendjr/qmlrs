@@ -37,6 +37,8 @@ Window {
     property string selectedFile: ""
     property bool selectedEditable: false
     property var propertyRows: []
+    property var customPropertyRows: []
+    property var inheritedPropertyRows: []
     property int selectedIndex: -1
     property var hoverBounds: []
     property string hoverType: ""
@@ -54,6 +56,25 @@ Window {
     property real resizeGrabY: 0
     property string openMenu: ""
     property bool aboutOpen: false
+
+    function syncPropertyGroups() {
+        const rows = window.propertyRows;
+        const custom = [];
+        const inherited = [];
+        if (rows) {
+            for (var i = 0; i < rows.length; i++) {
+                const row = rows[i];
+                if (row && row.custom === true)
+                    custom.push(row);
+                else
+                    inherited.push(row);
+            }
+        }
+        window.customPropertyRows = custom;
+        window.inheritedPropertyRows = inherited;
+    }
+
+    onPropertyRowsChanged: window.syncPropertyGroups()
 
     function toggleMenu(name) {
         window.openMenu = window.openMenu === name ? "" : name;
@@ -174,6 +195,7 @@ Window {
         }
         window.filePath = studio.currentFile;
         codeEditor.loadText(text);
+        previewTimer.stop();
         window.dirty = false;
         previewNow();
     }
@@ -302,15 +324,42 @@ Window {
         const updated = studio.setSelectedAnchors(codeEditor.content(), mode);
         if (updated.length > 0) {
             codeEditor.loadText(updated);
+            previewTimer.stop();
             window.dirty = true;
             window.previewNow();
         }
     }
 
+    function isCustomProperty(name) {
+        const rows = window.propertyRows;
+        for (var i = 0; i < rows.length; i++) {
+            const row = rows[i];
+            if (row && row.name === name && row.custom === true)
+                return true;
+        }
+        return false;
+    }
+
     function applyProperty(name, value) {
+        if (window.isCustomProperty(name)) {
+            if (studio.setSelectedProperty(codeEditor.content(), name, value).length > 0)
+                window.previewNow();
+            return;
+        }
         const updated = studio.setSelectedProperty(codeEditor.content(), name, value);
         if (updated.length > 0) {
             codeEditor.loadText(updated);
+            previewTimer.stop();
+            window.dirty = true;
+            window.previewNow();
+        }
+    }
+
+    function setPropertyDefault(name, value) {
+        const updated = studio.setSelectedDefault(codeEditor.content(), name, value);
+        if (updated.length > 0) {
+            codeEditor.loadText(updated);
+            previewTimer.stop();
             window.dirty = true;
             window.previewNow();
         }
@@ -323,6 +372,7 @@ Window {
             const updated = studio.insertComponent(codeEditor.content(), code);
             if (updated.length > 0) {
                 codeEditor.loadText(updated);
+                previewTimer.stop();
                 window.dirty = true;
                 window.previewNow();
             }
@@ -1049,6 +1099,42 @@ Window {
                         color: window.palette.border
                     }
 
+                    Text {
+                        width: parent.width
+                        height: window.customPropertyRows.length > 0 ? 18 : 0
+                        visible: window.customPropertyRows.length > 0
+                        text: "CUSTOM PROPERTIES"
+                        color: window.palette.muted
+                        font.pixelSize: 8
+                        font.bold: true
+                        font.letterSpacing: 1.1
+                        verticalAlignment: Text.AlignBottom
+                    }
+
+                    Repeater {
+                        model: window.customPropertyRows.length
+
+                        delegate: PropertyField {
+                            width: propertiesContent.width
+                            row: window.customPropertyRows[index]
+                            palette: window.palette
+                            onEdited: window.applyProperty(window.customPropertyRows[index].name, value)
+                            onDefaultRequested: window.setPropertyDefault(window.customPropertyRows[index].name, value)
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        height: window.inheritedPropertyRows.length > 0 ? 18 : 0
+                        visible: window.inheritedPropertyRows.length > 0
+                        text: "INHERITED PROPERTIES"
+                        color: window.palette.muted
+                        font.pixelSize: 8
+                        font.bold: true
+                        font.letterSpacing: 1.1
+                        verticalAlignment: Text.AlignBottom
+                    }
+
                     AnchorPresets {
                         id: anchorPresets
                         width: parent.width
@@ -1059,13 +1145,13 @@ Window {
                     }
 
                     Repeater {
-                        model: window.propertyRows.length
+                        model: window.inheritedPropertyRows.length
 
                         delegate: PropertyField {
                             width: propertiesContent.width
-                            row: window.propertyRows[index]
+                            row: window.inheritedPropertyRows[index]
                             palette: window.palette
-                            onEdited: window.applyProperty(window.propertyRows[index].name, value)
+                            onEdited: window.applyProperty(window.inheritedPropertyRows[index].name, value)
                         }
                     }
 

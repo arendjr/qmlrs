@@ -235,6 +235,20 @@ pub struct InstantiationSite {
     pub type_name: String,
 }
 
+/// A custom property declared in a QML object declaration.
+#[derive(Clone, Debug)]
+pub struct DeclaredProperty {
+    pub name: String,
+    pub type_name: String,
+    pub kind: PropertyKind,
+    /// Raw default expression as written in the QML source, if any.
+    pub default: Option<String>,
+    pub readonly: bool,
+    pub required: bool,
+    /// 1-based line of the declaration in its source file.
+    pub line: usize,
+}
+
 pub(crate) struct ObjectData {
     pub id: u64,
     pub qml_id: Option<String>,
@@ -244,6 +258,7 @@ pub(crate) struct ObjectData {
     /// Call site for the root of a reusable component instance.
     pub instantiation_site: Option<InstantiationSite>,
     pub properties: PropertyMap,
+    pub declared_properties: Vec<DeclaredProperty>,
     pub bindings: HashMap<String, Binding>,
     pub handlers: HashMap<String, Vec<Handler>>,
     pub declared_signals: IndexMap<String, Vec<String>>,
@@ -409,6 +424,11 @@ impl QmlObject {
             .keys()
             .cloned()
             .collect::<Vec<_>>()
+    }
+
+    /// Custom properties declared by this QML object declaration.
+    pub fn declared_properties(&self) -> Vec<DeclaredProperty> {
+        self.inner.borrow().declared_properties.clone()
     }
 
     pub fn children(&self) -> Vec<QmlObject> {

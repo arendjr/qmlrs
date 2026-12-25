@@ -89,7 +89,8 @@ pub use error::{Error, Result};
 pub use js::JsImportMode;
 pub use model::{ListModel, ModelHandle, QmlListModel};
 pub use object::{
-    BackendHost, ExternalObject, InstantiationSite, QObject, QObjectRef, QmlObject, RustObject,
+    BackendHost, DeclaredProperty, ExternalObject, InstantiationSite, QObject, QObjectRef,
+    QmlObject, RustObject,
 };
 #[cfg(feature = "qml-parser")]
 pub use parser::{parse_document, parse_object};

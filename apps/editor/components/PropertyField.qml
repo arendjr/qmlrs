@@ -17,8 +17,12 @@ Control {
     property bool editable: root.hasRow && root.row.editable === true
     property string valueText: root.hasRow ? String(root.row.value) : ""
     property string rowName: root.hasRow ? String(root.row.name) : ""
+    property bool custom: root.hasRow && root.row.custom === true
+    property bool defaultEditable: root.hasRow && root.row.defaultEditable === true
+    property string defaultValueText: root.hasRow && root.row.default !== undefined && root.row.default !== null ? String(root.row.default) : ""
 
     signal edited(string value)
+    signal defaultRequested(string value)
 
     function reload() {
         if (!input.activeFocus)
@@ -42,7 +46,7 @@ Control {
         root.reload();
     }
 
-    height: root.hasRow ? 30 + (root.pickerOpen && root.kind === "color" && root.editable ? 74 : 0) : 0
+    height: root.hasRow ? (root.custom ? 54 : 30) + (root.pickerOpen && root.kind === "color" && root.editable ? 74 : 0) : 0
     clip: true
 
     Rectangle {
@@ -137,9 +141,37 @@ Control {
         onClicked: root.pickerOpen = !root.pickerOpen
     }
 
+    Text {
+        x: 8
+        y: 31
+        width: parent.width - 104
+        height: 21
+        text: root.custom ? "Default: " + root.defaultValueText : ""
+        color: root.palette.faint
+        font.pixelSize: 9
+        verticalAlignment: Text.AlignVCenter
+        elide: Text.ElideRight
+        visible: root.custom
+    }
+
+    ToolButton {
+        id: setDefaultButton
+        x: parent.width - 92
+        y: 31
+        width: 84
+        height: 21
+        text: root.custom ? "Set default" : ""
+        visible: root.custom
+        enabled: root.defaultEditable && root.editable
+        autoRaise: true
+        font.pixelSize: 9
+        palette: root.palette
+        onClicked: root.defaultRequested(input.text)
+    }
+
     Rectangle {
         x: 1
-        y: 31
+        y: root.custom ? 55 : 31
         width: parent.width - 2
         height: 72
         visible: root.pickerOpen && root.kind === "color" && root.editable

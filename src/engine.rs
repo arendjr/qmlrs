@@ -15,9 +15,9 @@ use crate::error::{Error, Result};
 use crate::js;
 use crate::model::{model_from_value, ModelHandle, QmlListModel};
 use crate::object::{
-    Binding, ComponentInstance, Dependency, ExternalObject, ExtraScope, Handler, InstantiationSite,
-    ObjectData, PendingAssignment, PropertySlot, QObject, QmlFunction, QmlObject, RustObject,
-    WeakExternalObject,
+    Binding, ComponentInstance, DeclaredProperty, Dependency, ExternalObject, ExtraScope, Handler,
+    InstantiationSite, ObjectData, PendingAssignment, PropertySlot, QObject, QmlFunction,
+    QmlObject, RustObject, WeakExternalObject,
 };
 use crate::parser::{self, Assignment, ObjectDecl, PropertyDeclaration, PropertyKind, ValueExpr};
 use crate::value::{coerce, Color, Value};
@@ -1962,6 +1962,7 @@ impl QmlEngine {
             source_line: decl.line,
             instantiation_site: None,
             properties,
+            declared_properties: Vec::new(),
             bindings: HashMap::new(),
             handlers: HashMap::new(),
             declared_signals: IndexMap::new(),
@@ -2323,6 +2324,21 @@ impl QmlEngine {
         slot.readonly = declaration.readonly;
         slot.required = declaration.required;
         data.properties.insert(declaration.name.clone(), slot);
+        data.declared_properties.push(DeclaredProperty {
+            name: declaration.name.clone(),
+            type_name: declaration.type_name.clone(),
+            kind: declaration.kind,
+            default: declaration
+                .default
+                .as_ref()
+                .and_then(|default| match default {
+                    ValueExpr::Binding(source) => Some(source.trim().to_string()),
+                    _ => None,
+                }),
+            readonly: declaration.readonly,
+            required: declaration.required,
+            line: declaration.line,
+        });
         if declaration.is_default {
             data.default_property = Some(declaration.name.clone());
         }

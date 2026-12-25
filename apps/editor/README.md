@@ -13,6 +13,7 @@ widgets.
 - code editor for manual control, including syntax highlighting
 - hierarchy panel for navigating every component, including zero-size, invisible, as well as non-rendered items such as `MouseArea`
 - property editor for geometry, colours, text, fonts and other common properties; edits are applied to the QML source and the preview is refreshed
+- custom properties shown above inherited properties with their declared defaults, preview-only value overrides, and a Set default action to commit an updated value to the QML declaration
 - component library that inserts into the selected container in the Design view (or at the cursor in Code view)
 - light and dark theme
 - zoomable design preview with fit-to-view, zoom in/out and default zoom
