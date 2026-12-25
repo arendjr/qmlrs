@@ -944,6 +944,11 @@ mod preview {
     use qmlrs::{Color, HeadlessRenderer, QmlEngine, QmlObject, Rect, Value};
 
     const PREVIEW_SCALE: f32 = 2.0;
+    const PREVIEW_FALLBACK_WIDTH: f64 = 240.0;
+    const PREVIEW_FALLBACK_HEIGHT: f64 = 180.0;
+    const PREVIEW_CONTENT_PADDING: f64 = 24.0;
+    const PREVIEW_MAX_WIDTH: u32 = 960;
+    const PREVIEW_MAX_HEIGHT: u32 = 720;
 
     struct Request {
         generation: u64,
@@ -1175,6 +1180,51 @@ mod preview {
         None
     }
 
+    fn preview_dimension(root: &QmlObject, property: &str, implicit: &str) -> f64 {
+        let explicit = root.property(property).as_f64().unwrap_or(0.0);
+        if explicit >= 1.0 {
+            explicit
+        } else {
+            root.property(implicit).as_f64().unwrap_or(0.0)
+        }
+    }
+
+    fn content_extent(scene: &qmlrs::Scene, root: &QmlObject) -> (f64, f64) {
+        let root_id = root.node_id();
+        let mut bounds: Option<Rect> = None;
+        for item in &scene.items {
+            if item.node_id() == root_id {
+                continue;
+            }
+            let item_bounds = item.bounds();
+            if item_bounds.width <= 0.0 && item_bounds.height <= 0.0 {
+                continue;
+            }
+            bounds = Some(match bounds {
+                Some(existing) => union(existing, item_bounds),
+                None => item_bounds,
+            });
+        }
+        bounds
+            .map(|bounds| {
+                (
+                    bounds.width.max(bounds.right()).max(0.0) as f64,
+                    bounds.height.max(bounds.bottom()).max(0.0) as f64,
+                )
+            })
+            .unwrap_or((0.0, 0.0))
+    }
+
+    fn fallback_preview_dimension(content: f64, fallback: f64) -> u32 {
+        if content >= 1.0 {
+            (content + PREVIEW_CONTENT_PADDING * 2.0)
+                .round()
+                .max(fallback) as u32
+        } else {
+            fallback as u32
+        }
+    }
+
     fn render(
         renderer: &mut Option<HeadlessRenderer>,
         width_slot: &mut u32,
@@ -1208,40 +1258,51 @@ mod preview {
             .as_ref()
             .map(|root| matches!(root.type_name().as_str(), "Window" | "ApplicationWindow"))
             .unwrap_or(false);
+        let mut content_width = 0.0;
+        let mut content_height = 0.0;
         if !is_window {
             if let Some(root) = &root {
                 apply_preview_defaults(&mut engine, root, &request.source_name);
                 // Resolve implicit sizes (for example a container's column)
                 // before measuring the component.
-                let _ = engine.scene_shared();
+                let initial_scene = engine.scene_shared();
+                let (width, height) = content_extent(&initial_scene, root);
+                content_width = width;
+                content_height = height;
             }
             collect_preview_warnings(&mut engine, &mut warnings);
         }
 
         let window = engine.window_properties();
         let (width, height) = if is_window {
-            (window.width.clamp(240, 960), window.height.clamp(180, 720))
+            (
+                window.width.clamp(240, PREVIEW_MAX_WIDTH),
+                window.height.clamp(180, PREVIEW_MAX_HEIGHT),
+            )
         } else {
             let root = engine.root();
             let intrinsic_width = root
                 .as_ref()
-                .map(|root| root.property("width").as_f64().unwrap_or(0.0))
+                .map(|root| preview_dimension(root, "width", "implicitWidth"))
                 .unwrap_or(0.0);
             let intrinsic_height = root
                 .as_ref()
-                .map(|root| root.property("height").as_f64().unwrap_or(0.0))
+                .map(|root| preview_dimension(root, "height", "implicitHeight"))
                 .unwrap_or(0.0);
             let width = if intrinsic_width >= 1.0 {
                 intrinsic_width.round() as u32
             } else {
-                240
+                fallback_preview_dimension(content_width, PREVIEW_FALLBACK_WIDTH)
             };
             let height = if intrinsic_height >= 1.0 {
                 intrinsic_height.round() as u32
             } else {
-                180
+                fallback_preview_dimension(content_height, PREVIEW_FALLBACK_HEIGHT)
             };
-            (width.clamp(40, 960), height.clamp(24, 720))
+            (
+                width.clamp(40, PREVIEW_MAX_WIDTH),
+                height.clamp(24, PREVIEW_MAX_HEIGHT),
+            )
         };
         if let Some(root) = engine.root() {
             let current_width = root.property("width").as_f64().unwrap_or(0.0);
@@ -1272,9 +1333,10 @@ mod preview {
         let mut scene = (*scene).clone();
         if !is_window {
             if let Some(root) = engine.root() {
-                if let Some(background) = preview_background(&root) {
-                    scene.background = background;
-                }
+                // Without an explicit palette, leave the canvas transparent so
+                // translucent roots composite over the editor's own surface
+                // instead of a hard-coded white backdrop.
+                scene.background = preview_background(&root).unwrap_or(Color::TRANSPARENT);
             }
         }
         let objects = engine

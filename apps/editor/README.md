@@ -9,7 +9,7 @@ widgets.
 
 ## Features
 
-- live previews of QML documents
+- live previews of QML documents, inferring a preview canvas from child content for components without an explicit size
 - code editor for manual control, including syntax highlighting
 - hierarchy panel for navigating every component, including zero-size, invisible, as well as non-rendered items such as `MouseArea`
 - property editor for geometry, colours, text, fonts and other common properties; edits are applied to the QML source and the preview is refreshed

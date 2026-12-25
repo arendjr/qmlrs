@@ -1415,6 +1415,112 @@ fn editor_previews_component_files_with_sample_data() {
 }
 
 #[test]
+fn editor_preview_infers_size_and_transparency_for_unsized_roots() {
+    let project = tempfile::tempdir().unwrap();
+    write(
+        &project.path().join("Overlay.qml"),
+        r##"import QtQuick 2.15
+
+Rectangle {
+    color: "#cc05070b"
+
+    Rectangle {
+        width: 320
+        height: 220
+        anchors.centerIn: parent
+        color: "#ff8a2b"
+    }
+}
+"##,
+    );
+    write(
+        &project.path().join("Tiny.qml"),
+        r##"import QtQuick 2.15
+
+Rectangle {
+    Rectangle {
+        width: 40
+        height: 20
+        anchors.centerIn: parent
+        color: "#ff8a2b"
+    }
+}
+"##,
+    );
+
+    let mut engine = QmlEngine::new();
+    editor_backend::install(&mut engine);
+    editor_components::install(&mut engine);
+    engine.add_import_path("apps/editor/components");
+    let root = engine
+        .load_file("apps/editor/Main.qml")
+        .expect("editor application loads");
+    engine
+        .invoke(
+            &root,
+            "setRoot",
+            &[Value::String(project.path().display().to_string())],
+        )
+        .unwrap();
+    engine
+        .invoke(&root, "openPath", &[Value::String("Overlay.qml".into())])
+        .unwrap();
+
+    assert!(poll_preview_until_ready(
+        &mut engine,
+        &root,
+        368.0,
+        std::time::Duration::from_secs(10)
+    ));
+    assert_eq!(
+        engine
+            .get_property(&root, "previewErrorText")
+            .display_string(),
+        ""
+    );
+    assert_eq!(
+        engine.get_property(&root, "previewWidth").as_f64(),
+        Some(368.0)
+    );
+    assert_eq!(
+        engine.get_property(&root, "previewHeight").as_f64(),
+        Some(268.0)
+    );
+
+    // The root is translucent and has no palette, so the preview canvas stays
+    // transparent instead of compositing over an opaque white background.
+    let source = engine.get_property(&root, "previewSource").display_string();
+    let png = fs::read(&source).expect("preview image exists");
+    let decoded = image::load_from_memory(&png)
+        .expect("preview decodes")
+        .to_rgba8();
+    let corner = decoded.get_pixel(0, 0).0;
+    assert!(
+        corner[3] > 180 && corner[3] < 230 && corner[0] < 24 && corner[1] < 24,
+        "preview backdrop was not composited over transparency: {corner:?}"
+    );
+
+    // Small unsized roots keep the previous minimum preview dimensions.
+    engine
+        .invoke(&root, "openPath", &[Value::String("Tiny.qml".into())])
+        .unwrap();
+    assert!(poll_preview_until_ready(
+        &mut engine,
+        &root,
+        240.0,
+        std::time::Duration::from_secs(10)
+    ));
+    assert_eq!(
+        engine.get_property(&root, "previewWidth").as_f64(),
+        Some(240.0)
+    );
+    assert_eq!(
+        engine.get_property(&root, "previewHeight").as_f64(),
+        Some(180.0)
+    );
+}
+
+#[test]
 fn editor_renders_file_menu_with_cached_text() {
     let mut engine = QmlEngine::new();
     editor_backend::install(&mut engine);
